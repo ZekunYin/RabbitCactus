@@ -113,3 +113,13 @@ flowchart TD
 | **`M2` `RabbitCons` 与 `Stage D2` 单机 `10×` 达成** | `第 5–9 周` | ① 实现 `dropin/cactus_consolidated`（确定性哈希 + `FlatPinch` 内存压缩 + 并行 `CAF/Ref` + `AVX-512` `cPecan` + `BAR` LPT）；<br>② 实现 `dropin/cactus` 原生 C++ DAG 驱动器（移除 Python Toil，内嵌多线程 `Red` 与常驻 `32t` `RabbitLastz`）。 | 固定种子下与原版 Cactus 全基因组多视角（`galGal6 / taeGut2 / aquChr2`）直系同源、共直系同源、CDS、UCE、FDR **100% 等价（零精度损失）**。 | `consolidated` 降至 **`≤ 1,300 s`**（RSS `< 20 GiB`），`lastz` 降至 **`~3,800 s`**，**端到端总墙钟 `≤ 5,500 s`（`~1.5 h`，单节点正式突破 `>11×`！）**。 |
 | **`M3` x86 集群 MPI 分布式版** | `第 10–13 周` | 完成 `MPI + OpenMP` 跨分支流水线 + 单祖先内部 `Subflower` 跨节点分片调度 + `MPI-IO` `.chal/.maf.gz` 写出。 | 单节点与多节点（1 vs 16 节点）运行输出 **100% 确定性一致**。 | 16 节点 x86 集群上 10 鸟全流程 **`< 10 分钟`（`>100×`）**；百物种级测试线性强扩展效率 `>70%`。 |
 | **`M4` “灵晟” LineShine 移植与调优** | `第 14–18 周` | 完成 `ISA-HAL` 的 `ARMv9 SVE/SME` 后端（本地 QEMU SVE 预验证）、`4 Rank/节点` Chiplet 拓扑、`64 GB HBM` 热驻留与 `SDMA` 双缓冲适配。 | `ARMv9 SVE/SME` 与 `x86 AVX-512` 输出在 Tier-1/Tier-2 门禁下完全一致。 | 单台 LineShine 节点（`608C`）吞吐达双路 x86 节点的 **`2.5×–4×`**，支撑千基因组级超算大规模运行。 |
+
+---
+
+## 五、 已落地里程碑实测进展（`a5000` 双路 `Xeon Platinum 8373C` `72C`）
+
+| 里程碑 | 状态 | 核心实现 | 精度验证结果 | `a5000` 实测加速比 |
+| :--- | :---: | :--- | :--- | :--- |
+| **`M0`：`dropin/lastz` 零损加速** | **已完成 (`853c743`)** | 反向 Kogge-Stone 32 通道左向 X-drop 扫描 + Class-7 IUPAC 哨兵修复 `t_cls==NULL` 熔断 + 常驻线程池 + `/dev/shm` 128-bit 内容哈希只读 `mmap` 索引池 | `183/183` 多 ISA 单测 + `aquChr2_3 × Anc3_5` (`98.2M × 94.7M`) 全量 PAF `cmp -s` **100% 字节一致** | 单核 `3.09×` (`780.97s → 252.56s`)；`32t` 热缓存 **`39.5×`** (`19.77s`)；IUPAC `'R'` 块 **`28.4×`** (`124.77s → 4.39s`)；`72C` `18×4t` Toil 波次 **`59.8×`** (`13.05s`，内存增量 `27.25G → 16.10G`) |
+| **`M1`：方案 `3B` `.chal` 列式归档与极速 MAF** | **已完成** | 零 HDF5 追加式 SoA 列式归档 `.chal` (`CHAL0001` + 并行块级 ZSTD) + `dropin/{halAppendCactusSubtree,halAppendSubtree,halStats,halSetMetadata,hal2fasta,hal2maf}` + 3 阶段 OpenMP 区间游程（Interval-Run）MAF 导出器 + 离线无损 `chal2hal` | `chal2hal` 通过官方 `halValidate` 与 `h5py` 底层 `DNA/TOP/BOTTOM/SEQIDX` 数组 SHA-256 **100% 一致**；真实鸟类 20 MB `Anc6` 及 3 层渐进树全模式 `.maf` **100% 字节一致** | 10 物种 19 基因组 (`475 Mbp` DNA，`346.6 MiB` MAF)：归档体积缩小 **`2.59×`** (`97.2 → 37.5 MiB`)；子树追加快 **`7.9×–14.2×`**；`hal2maf` 单核快 **`54.3×`** (`105.9s → 1.95s`)、`72t` 快 **`214.7×`** (`105.9s → 0.49s`)！ |
+
