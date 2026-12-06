@@ -28,7 +28,7 @@ VERSION_DEFS := \
 	-DREVISION_DATE="\"20260928\"" \
 	-DSUBVERSION_REV="\"\""
 
-BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I $(VERSION_DEFS) -Ilz_glue -Ithird_party/libdeflate
+BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I $(VERSION_DEFS) -I../../include -Ilz_glue -Ithird_party/libdeflate
 WARN_BASE := -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-unused-but-set-variable
 
 ifeq ($(ISA),avx2)
@@ -119,13 +119,18 @@ GLUE_CLI_OBJS  = $(GLUE_CLI_SRCS:.c=.o)
 CORE_OBJS      = fast_engine.o $(GLUE_CORE_OBJS)
 LDEF_OBJS      = $(LDEF_SRCS:.c=.o)
 
+AR     ?= ar
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 
-all: rabbitlastz rabbitlastz-fill dropin bench_1core
+all: librc_lastz.a rabbitlastz rabbitlastz-fill dropin bench_1core
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
+
+librc_lastz.a: rc_lastz_lib.o
+	rm -f $@
+	$(AR) rcs $@ rc_lastz_lib.o
 
 bench_1core: bench_1core.o $(CORE_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
@@ -150,7 +155,7 @@ test: rabbitlastz rabbitlastz-fill dropin
 
 clean:
 	rm -f *.o lz_glue/*.o third_party/libdeflate/lib/*.o third_party/libdeflate/lib/x86/*.o \
-	      bench_1core rabbitlastz rabbitlastz-fill alnfill_fast fast_lastz \
+	      librc_lastz.a bench_1core rabbitlastz rabbitlastz-fill alnfill_fast fast_lastz \
 	      *.profraw *.profdata *.gcda *.gcno
 	rm -rf dropin
 

@@ -806,6 +806,9 @@ class OutputSink {
     bool stdoutSeekable = false;
     uint64_t bytesWritten = 0;
     uint64_t fileCursor = 0;
+    std::vector<char> *memVec = nullptr;
+
+    explicit OutputSink(std::vector<char> *vec) : path(":mem:"), memVec(vec) {}
 
     OutputSink(const std::string &p, bool append) : path(p) {
         if (p == "stdout") {
@@ -846,6 +849,14 @@ class OutputSink {
     }
 
     void writeBuffer(const char *data, size_t len) {
+        if (memVec != nullptr) {
+            if (len > 0) {
+                memVec->insert(memVec->end(), data, data + len);
+                bytesWritten += len;
+                fileCursor += len;
+            }
+            return;
+        }
         size_t done = 0;
         while (done < len) {
             ssize_t w = ::write(fd, data + done, len - done);
@@ -862,6 +873,9 @@ class OutputSink {
     }
 
     void closeAndFinalize() {
+        if (memVec != nullptr) {
+            return;
+        }
         if (!isStdout && fd >= 0) {
             int c = ::close(fd);
             fd = -1;
@@ -2320,6 +2334,48 @@ void runChal2Maf(ChalAlignment &aln, const ChalMafOptions &opts) {
     }
 
     sink.closeAndFinalize();
+}
+
+struct ChalMafBatchExporter::Impl {
+    ChalMafOptions opts;
+    MafContext ctx;
+    Impl(ChalAlignment &aln, const ChalMafOptions &baseOpts, int initThreads)
+        : opts(baseOpts), ctx(aln, opts) {
+        opts.numThreads = std::max(1, initThreads);
+        ctx.init();
+        opts.numThreads = 1;
+        opts.append = false;
+    }
+};
+
+ChalMafBatchExporter::ChalMafBatchExporter(ChalAlignment &aln, const ChalMafOptions &baseOpts, int initThreads) {
+    impl_ = new Impl(aln, baseOpts, initThreads);
+}
+
+ChalMafBatchExporter::~ChalMafBatchExporter() {
+    delete impl_;
+}
+
+void ChalMafBatchExporter::exportChunkToBuffer(const std::string &refSeqName,
+                                               hal_index_t start,
+                                               hal_size_t length,
+                                               int innerThreads,
+                                               std::vector<char> &outBuf) const {
+    (void)innerThreads;
+    outBuf.clear();
+    const ChalGenome &refGenome = impl_->ctx.aln.genomes[static_cast<size_t>(impl_->ctx.refGenomeIdx)];
+    const ChalSequence *seq = refGenome.getSequence(refSeqName);
+    if (!seq) {
+        throw chal_exception("Reference sequence not found: " + refSeqName);
+    }
+    OutputSink sink(&outBuf);
+    if (!impl_->opts.unique && (impl_->opts.maxRefGap == 0) && !impl_->opts.global && !impl_->opts.printTree) {
+        ExactMafBlockState fastState(impl_->ctx);
+        convertSequenceFast(impl_->ctx, fastState, sink, *seq, start, length);
+    } else {
+        GeneralMafBlock generalBlock(impl_->ctx);
+        convertSequenceGeneral(impl_->ctx, generalBlock, sink, *seq, start, length);
+    }
 }
 
 } // namespace chal

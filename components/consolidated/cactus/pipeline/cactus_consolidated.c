@@ -27,6 +27,7 @@
 #include "blockMLString.h"
 #include "hal.h"
 #include "convertAlignmentCoordinates.h"
+#include "mimalloc.h"
 
 // OpenMP
 #if defined(_OPENMP)
@@ -701,6 +702,7 @@ int main(int argc, char *argv[]) {
         st_logCritical("CACTUS_CAF_ONLY is set: stopping after caf, no output files will be written\n");
         return 0;
     }
+    mi_collect(true);
 
     //////////////////////////////////////////////
     //Call cactus bar
@@ -721,6 +723,7 @@ int main(int argc, char *argv[]) {
                    baseAligner_toString(baseAligner_constructFromCactusParams(params)), stCaf_now() - tPhase, time(NULL) - startTime);
 
         stList_destruct(leafFlowers);
+        mi_collect(true);
 
         if(runChecks) {
             flower_checkRecursive(flower);
@@ -753,6 +756,7 @@ int main(int argc, char *argv[]) {
             cactus_make_reference(flowerLayer, referenceEventString, cactusDisk, params);
         }
         st_logInfo("Ran cactus make reference (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tPhase, time(NULL) - startTime);
+        mi_collect(true);
 
         // Bottom-up reference coordinates phase
         tPhase = stCaf_now();

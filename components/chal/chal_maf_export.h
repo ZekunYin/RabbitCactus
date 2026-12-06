@@ -33,4 +33,20 @@ struct ChalMafOptions {
 
 void runChal2Maf(ChalAlignment &aln, const ChalMafOptions &opts);
 
+class ChalMafBatchExporter {
+  public:
+    ChalMafBatchExporter(ChalAlignment &aln, const ChalMafOptions &baseOpts, int initThreads);
+    ~ChalMafBatchExporter();
+
+    void exportChunkToBuffer(const std::string &refSeqName,
+                             hal_index_t start,
+                             hal_size_t length,
+                             int innerThreads,
+                             std::vector<char> &outBuf) const;
+
+  private:
+    struct Impl;
+    Impl *impl_ = nullptr;
+};
+
 } // namespace chal
