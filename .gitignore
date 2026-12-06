@@ -25,3 +25,4 @@ components/lastz/bench_1core
 components/lastz/dropin/
 components/chal/rabbit-*
 components/chal/chal2hal
+components/consolidated/build/
