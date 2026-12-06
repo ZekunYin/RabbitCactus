@@ -19,6 +19,7 @@ components/lastz/lz_glue/*.o
 components/lastz/third_party/libdeflate/lib/*.o
 components/lastz/third_party/libdeflate/lib/*/*.o
 components/lastz/rabbitlastz
+components/lastz/rabbitlastz_scalar_ref
 components/lastz/rabbitlastz-fill
 components/lastz/bench_1core
 components/lastz/dropin/
