@@ -1,22 +1,33 @@
 /*
  * Released under the MIT license, see LICENSE.txt
+ * Zero-dependency XML DOM parser for Cactus configuration files (rabbit-cactus).
  */
 
 #ifndef ST_CACTUS_PARAMS_PARSER_H_
 #define ST_CACTUS_PARAMS_PARSER_H_
 
-#include <libxml/xmlmemory.h>
-#include <libxml/parser.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct _rcXmlAttr {
+    char *name;
+    char *value;
+    struct _rcXmlAttr *next;
+} RcXmlAttr;
+
+typedef struct _rcXmlNode {
+    char *name;
+    RcXmlAttr *attrs;
+    struct _rcXmlNode *children;
+    struct _rcXmlNode *next;
+} RcXmlNode;
 
 /*
  * Cactus parameters object.
  */
 typedef struct _cactusParams {
-    xmlDocPtr doc; // The underlying xml document representing the parameters
-    xmlNodePtr root; // The root node
-    xmlNodePtr cur; // The node of the xml tree we search from to retrieve parameters.
-    // can be set by cactusParams_set_root(CactusParams *p, int, ...), by default is set
-    // to the root of the tree.
+    RcXmlNode *root; // The root node
+    RcXmlNode *cur;  // Current search root node
 } CactusParams;
 
 /*
@@ -31,14 +42,11 @@ CactusParams *cactusParams_load(char *file_name);
 
 /*
  * Set the root node of the params tree.
- * e.g. cactusParams_set_root(p, 2, "blast", "divergence") would set the root
- * to the cactusWorkflowConfig->caf->divergence node.
  */
 void cactusParams_set_root(CactusParams *p, int num, ...);
 
 /*
  * Whether the parameter is present: the node path exists and the attribute is set on it.
- * The other getters abort on a missing parameter, so check first for an optional one.
  */
 bool cactusParams_has(CactusParams *p, int, ...);
 
@@ -58,7 +66,7 @@ int64_t cactusParams_get_int(CactusParams *p, int, ...);
 double cactusParams_get_float(CactusParams *p, int, ...);
 
 /*
- * Get a sequence of integers
+ * Get a sequence of integers.
  */
 int64_t *cactusParams_get_ints(CactusParams *p, int64_t *length, int, ...);
 

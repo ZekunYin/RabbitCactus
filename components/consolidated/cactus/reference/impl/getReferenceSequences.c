@@ -13,6 +13,7 @@ static char *formatSequenceHeader(Sequence *sequence) {
 }
 
 void getReferenceSequences(FILE *fileHandle, Flower *flower, char *referenceEventString){
+    setvbuf(fileHandle, NULL, _IOFBF, 1 << 20);
     //get names of all the sequences in 'flower' for event with name 'referenceEventString'
     Sequence *sequence;
     Flower_SequenceIterator * seqIterator = flower_getSequenceIterator(flower);
@@ -25,9 +26,7 @@ void getReferenceSequences(FILE *fileHandle, Flower *flower, char *referenceEven
             !sequence_isTrivialSequence(sequence)) {
             char *sequenceHeader = formatSequenceHeader(sequence);
             st_logDebug("Sequence %s\n", sequenceHeader);
-            char *string = sequence_getString(sequence, sequence_getStart(sequence), sequence_getLength(sequence), 1);
-            fastaWrite(string, sequenceHeader, fileHandle);
-            free(string);
+            sequence_writeFasta(sequence, sequenceHeader, fileHandle);
             free(sequenceHeader);
         }
     }

@@ -17,6 +17,11 @@
 void extendFlowers(Flower *flower, stList *extendedFlowers, int64_t minFlowerSize);
 
 /*
+ * Parallel deterministic replacement for extendFlowers + compute_flower_length_hash + sort.
+ */
+stList *extendFlowersAndSortParallel(Flower *flower, int64_t minFlowerSize);
+
+/*
  * Get all the child flowers of a given flower, putting them in children.
  */
 void getChildFlowers(Flower *flower, stList *children);

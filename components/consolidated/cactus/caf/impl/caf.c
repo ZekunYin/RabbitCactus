@@ -185,8 +185,10 @@ static void printThreadSetStatistics(stPinchThreadSet *threadSet, Flower *flower
     free(supports);
 }
 
-void caf(Flower *flower, CactusParams *params, char *alignmentsFile, char *secondaryAlignmentsFile, char *constraintsFile,
-         Event *referenceEvent) {
+static void caf_impl(Flower *flower, CactusParams *params,
+                     char *alignmentsFile, char *secondaryAlignmentsFile, char *constraintsFile,
+                     const RcPafDataset *alignmentsDs, const RcPafDataset *secondaryDs, const RcPafDataset *constraintsDs,
+                     Event *referenceEvent) {
     //////////////////////////////////////////////
     //Parse the many, many necessary parameters from the params file
     //////////////////////////////////////////////
@@ -387,7 +389,9 @@ void caf(Flower *flower, CactusParams *params, char *alignmentsFile, char *secon
     ///////////////////////////////////////////////////////////////////////////
 
     stPinchIterator *pinchIteratorForConstraints = NULL;
-    if (constraintsFile != NULL) {
+    if (constraintsDs != NULL) {
+        pinchIteratorForConstraints = rcPinchIterator_constructFromDataset(constraintsDs, false);
+    } else if (constraintsFile != NULL) {
         pinchIteratorForConstraints = stPinchIterator_constructFromFile(constraintsFile);
         st_logDebug("Created an iterator for the alignment constaints from file: %s\n", constraintsFile);
     }
@@ -423,9 +427,11 @@ void caf(Flower *flower, CactusParams *params, char *alignmentsFile, char *secon
         stPinchIterator *pinchIterator = NULL;
         stPinchIterator *secondaryPinchIterator = NULL;
         stList *alignmentsList = NULL;
-        assert(alignmentsFile != NULL);
+        assert(alignmentsFile != NULL || alignmentsDs != NULL);
 
-        if (sortAlignments) {
+        if (alignmentsDs != NULL) {
+            pinchIterator = rcPinchIterator_constructFromDataset(alignmentsDs, sortAlignments);
+        } else if (sortAlignments) {
             tempFile1 = getTempFile();
             stPinchIterator_sortFileByScoreInDescendingOrder(alignmentsFile, tempFile1);
             pinchIterator = stPinchIterator_constructFromFile(tempFile1);
@@ -433,7 +439,9 @@ void caf(Flower *flower, CactusParams *params, char *alignmentsFile, char *secon
             pinchIterator = stPinchIterator_constructFromFile(alignmentsFile);
         }
 
-        if(secondaryAlignmentsFile != NULL) {
+        if (secondaryDs != NULL) {
+            secondaryPinchIterator = rcPinchIterator_constructFromDataset(secondaryDs, sortSecondaryAlignments);
+        } else if(secondaryAlignmentsFile != NULL) {
             if (sortSecondaryAlignments) {
                 tempFile2 = getTempFile();
                 stPinchIterator_sortFileByScoreInDescendingOrder(secondaryAlignmentsFile, tempFile2);
@@ -611,7 +619,7 @@ void caf(Flower *flower, CactusParams *params, char *alignmentsFile, char *secon
     free(alignmentTrims);
     free(fa);
 
-    if (constraintsFile != NULL) {
+    if (pinchIteratorForConstraints != NULL) {
         stPinchIterator_destruct(pinchIteratorForConstraints);
     }
 
@@ -621,4 +629,17 @@ void caf(Flower *flower, CactusParams *params, char *alignmentsFile, char *secon
     if (tempFile2 != NULL) {
         st_system("rm %s", tempFile2);
     }
+}
+
+void caf(Flower *flower, CactusParams *params, char *alignmentsFile, char *secondaryAlignmentsFile, char *constraintsFile,
+         Event *referenceEvent) {
+    caf_impl(flower, params, alignmentsFile, secondaryAlignmentsFile, constraintsFile, NULL, NULL, NULL, referenceEvent);
+}
+
+void caf_fromDatasets(Flower *flower, CactusParams *params,
+                      const RcPafDataset *alignmentsDs,
+                      const RcPafDataset *secondaryDs,
+                      const RcPafDataset *constraintsDs,
+                      Event *referenceEvent) {
+    caf_impl(flower, params, NULL, NULL, NULL, alignmentsDs, secondaryDs, constraintsDs, referenceEvent);
 }

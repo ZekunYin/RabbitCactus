@@ -3,6 +3,13 @@
 #include "bioioC.h"
 #include <stdio.h>
 #include <ctype.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 void checkBranchLengthsAreDefined(stTree *tree) {
     if (isinf(stTree_getBranchLength(tree))) {
@@ -83,6 +90,138 @@ void processSequence(void* destination, const char *fastaHeader, const char *str
     p->totalSequenceNumber++;
 }
 
+typedef struct {
+    const char *hdrStart;
+    int64_t hdrLen;
+    const char *bodyStart;
+    int64_t bodyLen;
+} FastaSliceRec;
+
+static void assignFastaFileFast(const char *fileName, ProcessSequenceVars *p) {
+    int fd = open(fileName, O_RDONLY);
+    if (fd < 0) {
+        FILE *fileHandle = fopen(fileName, "r");
+        fastaReadToFunction(fileHandle, p, processSequence);
+        fclose(fileHandle);
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        FILE *fileHandle = fopen(fileName, "r");
+        fastaReadToFunction(fileHandle, p, processSequence);
+        fclose(fileHandle);
+        return;
+    }
+    if (st.st_size == 0) {
+        close(fd);
+        return;
+    }
+    size_t fileSize = (size_t)st.st_size;
+    const char *map = (const char *)mmap(NULL, fileSize, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        FILE *fileHandle = fopen(fileName, "r");
+        fastaReadToFunction(fileHandle, p, processSequence);
+        fclose(fileHandle);
+        return;
+    }
+    madvise((void *)map, fileSize, MADV_SEQUENTIAL);
+    const char *end = map + fileSize;
+    const char *gt = (const char *)memchr(map, '>', fileSize);
+    if (gt == NULL) {
+        munmap((void *)map, fileSize);
+        close(fd);
+        return;
+    }
+
+    int64_t capRecs = 64, numRecs = 0;
+    FastaSliceRec *recs = st_malloc((size_t)capRecs * sizeof(FastaSliceRec));
+    while (gt != NULL) {
+        const char *hdrStart = gt + 1;
+        const char *nl = (const char *)memchr(hdrStart, '\n', (size_t)(end - hdrStart));
+        int64_t hdrLen;
+        const char *bodyStart;
+        const char *nextGt;
+        int64_t bodyLen;
+        if (nl == NULL) {
+            hdrLen = (int64_t)(end - hdrStart);
+            bodyStart = end;
+            bodyLen = 0;
+            nextGt = NULL;
+        } else {
+            hdrLen = (int64_t)(nl - hdrStart);
+            bodyStart = nl + 1;
+            nextGt = (const char *)memchr(bodyStart, '>', (size_t)(end - bodyStart));
+            const char *bodyEnd = (nextGt != NULL) ? nextGt : end;
+            bodyLen = (int64_t)(bodyEnd - bodyStart);
+        }
+        if (hdrLen + 1 >= STRING_ARRAY_SIZE) {
+            char truncHdr[256];
+            size_t cpy = hdrLen < 255 ? (size_t)hdrLen : 255;
+            memcpy(truncHdr, hdrStart, cpy);
+            truncHdr[cpy] = '\0';
+            st_errAbort("Fasta header is longer than the %" PRIi64 " characters supported: %s\n",
+                        (int64_t)STRING_ARRAY_SIZE - 1, truncHdr);
+        }
+        if (numRecs == capRecs) {
+            capRecs *= 2;
+            recs = st_realloc(recs, (size_t)capRecs * sizeof(FastaSliceRec));
+        }
+        recs[numRecs].hdrStart = hdrStart;
+        recs[numRecs].hdrLen = hdrLen;
+        recs[numRecs].bodyStart = bodyStart;
+        recs[numRecs].bodyLen = bodyLen;
+        numRecs++;
+        gt = nextGt;
+    }
+
+    void **packedArr = st_malloc((size_t)numRecs * sizeof(void *));
+    int64_t *seqLens = st_malloc((size_t)numRecs * sizeof(int64_t));
+    char **headers = st_malloc((size_t)numRecs * sizeof(char *));
+
+    if (numRecs == 1) {
+        packedArr[0] = cactusDisk_packFastaSlice(recs[0].bodyStart, recs[0].bodyLen, &seqLens[0]);
+        headers[0] = st_malloc((size_t)recs[0].hdrLen + 1);
+        memcpy(headers[0], recs[0].hdrStart, (size_t)recs[0].hdrLen);
+        headers[0][recs[0].hdrLen] = '\0';
+    } else {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+        for (int64_t r = 0; r < numRecs; r++) {
+            packedArr[r] = cactusDisk_packFastaSlice(recs[r].bodyStart, recs[r].bodyLen, &seqLens[r]);
+            char *h = st_malloc((size_t)recs[r].hdrLen + 1);
+            if (recs[r].hdrLen > 0) {
+                memcpy(h, recs[r].hdrStart, (size_t)recs[r].hdrLen);
+            }
+            h[recs[r].hdrLen] = '\0';
+            headers[r] = h;
+        }
+    }
+
+    munmap((void *)map, fileSize);
+    close(fd);
+    free(recs);
+
+    /* Register in exact sequential order so all CactusDisk Name IDs are 100% deterministic! */
+    for (int64_t r = 0; r < numRecs; r++) {
+        Sequence *sequence = sequence_constructFromPacked(2, seqLens[r], packedArr[r], headers[r], p->event, 0, p->cactusDisk);
+        free(headers[r]);
+        flower_addSequence(p->flower, sequence);
+        End *end1 = end_construct2(0, p->isComplete, p->flower);
+        End *end2 = end_construct2(1, p->isComplete, p->flower);
+        Cap *cap1 = cap_construct2(end1, 1, 1, sequence);
+        Cap *cap2 = cap_construct2(end2, seqLens[r] + 2, 1, sequence);
+        cap_makeAdjacent(cap1, cap2);
+        p->totalSequenceNumber++;
+    }
+
+    free(packedArr);
+    free(seqLens);
+    free(headers);
+}
+
 static int64_t assignSequences(CactusDisk *cactusDisk, Flower *flower, EventTree *eventTree, char *sequenceFilesAndEvents) {
     stList *sequenceFilesAndEventsList = stString_split(sequenceFilesAndEvents);
     if (stList_length(sequenceFilesAndEventsList) % 2 != 0) {
@@ -119,18 +258,14 @@ static int64_t assignSequences(CactusDisk *cactusDisk, Flower *flower, EventTree
                 char *absChildFileName = stFile_pathJoin(fileName, stList_get(filesInDir, j));
                 assert(stFile_exists(absChildFileName));
                 p.isComplete = getCompleteStatus(absChildFileName); //decide if the sequences in the file should be free or attached.
-                FILE *fileHandle = fopen(absChildFileName, "r");
-                fastaReadToFunction(fileHandle, &p, processSequence);
-                fclose(fileHandle);
+                assignFastaFileFast(absChildFileName, &p);
                 free(absChildFileName);
             }
             stList_destruct(filesInDir);
         } else {
             st_logInfo("Processing file: %s\n", fileName);
             p.isComplete = getCompleteStatus(fileName); //decide if the sequences in the file should be free or attached.
-            FILE *fileHandle = fopen(fileName, "r");
-            fastaReadToFunction(fileHandle, &p, processSequence);
-            fclose(fileHandle);
+            assignFastaFileFast(fileName, &p);
         }
     }
     stList_destruct(sequenceFilesAndEventsList);

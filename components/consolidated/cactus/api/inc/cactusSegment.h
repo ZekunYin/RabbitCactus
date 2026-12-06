@@ -109,4 +109,10 @@ Cap *segment_get3Cap(Segment *segment);
  */
 void segment_check(Segment *segment);
 
+/*
+ * Unpacks segment nibble codes (1..10) into dstCodes while accumulating upperCounts and nCounts in one pass.
+ */
+void segment_unpackCodesAndMaskCounts(Segment *segment, int64_t colOffset, int64_t sliceLen,
+        uint8_t *dstCodes, int32_t *upperCounts, int32_t *nCounts);
+
 #endif

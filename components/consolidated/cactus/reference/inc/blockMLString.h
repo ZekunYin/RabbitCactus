@@ -8,7 +8,30 @@
 #ifndef BLOCKMLSTRING_H_
 #define BLOCKMLSTRING_H_
 
+typedef struct {
+    int64_t skipsBefore;
+    int64_t pos;
+    double probs[4];
+    uint8_t makeLower;
+} MlTieSite;
+
+typedef struct {
+    MlTieSite *sites;
+    int64_t numSites;
+    int64_t capSites;
+    int64_t trailingSkips;
+} MlBlockTies;
+
 char *getMaximumLikelihoodString(stTree *tree, Block *block);
+
+void computeBlockMLIntoBufferParallel(stTree *tree, Block *block, char *dst, MlBlockTies *outTies);
+
+void computeBlockMLSliceIntoBufferParallel(stTree *tree, Block *block, int64_t colOffset, int64_t sliceLen,
+        char *dst, MlBlockTies *outTies);
+
+void resolveBlockMLTiesSequential(char *dst, const MlBlockTies *ties);
+
+void mlBlockTies_cleanup(MlBlockTies *ties);
 
 stMatrix *generateJukesCantorMatrix(double distance);
 
@@ -20,7 +43,7 @@ stMatrix *getSubMatrix(stTree *tree);
 
 void cleanupPhylogeneticTree(stTree *tree);
 
-void maskAncestralRepeatBases(Block *block, char *mlString);
+void maskAncestralRepeatBases(Block *block, stList *segments, char *mlString);
 
 /*
  * Take the branch lengths used to reconstruct the reference -- its bases (here) and its adjacencies

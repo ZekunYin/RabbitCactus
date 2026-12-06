@@ -5,6 +5,7 @@ CXX ?= g++
 
 LASTZ_DIR := components/lastz
 CHAL_DIR  := components/chal
+CONS_DIR  := components/consolidated
 
 CHAL_BINS := \
 	rabbit-halAppendCactusSubtree \
@@ -15,7 +16,7 @@ CHAL_BINS := \
 	rabbit-hal2maf \
 	chal2hal
 
-.PHONY: all lastz chal dropin test clean
+.PHONY: all lastz chal consolidated dropin test clean
 
 all: dropin
 
@@ -31,7 +32,10 @@ chal:
 	for b in $(CHAL_BINS); do cp -f $(CHAL_DIR)/$$b bin/$$b; done
 	ln -sfn rabbit-hal2maf bin/chal2maf
 
-dropin: lastz chal
+consolidated:
+	$(MAKE) -C $(CONS_DIR) CC="$(CC)" CXX="$(CXX)" ISA="$(ISA)" all
+
+dropin: lastz chal consolidated
 	mkdir -p dropin
 	ln -sfn ../bin/rabbitlastz dropin/lastz
 	ln -sfn ../bin/rabbitlastz-fill dropin/alnfill
@@ -41,13 +45,16 @@ dropin: lastz chal
 	ln -sfn ../bin/rabbit-halSetMetadata dropin/halSetMetadata
 	ln -sfn ../bin/rabbit-hal2fasta dropin/hal2fasta
 	ln -sfn ../bin/rabbit-hal2maf dropin/hal2maf
+	ln -sfn ../bin/rabbit-consolidated dropin/cactus_consolidated
 
 test: dropin
 	$(MAKE) -C $(LASTZ_DIR) CC="$(CC)" ISA="$(ISA)" test
 	@if [ -f tests/test_cactus_dropin_lastz.py ]; then python3 tests/test_cactus_dropin_lastz.py; fi
 	@if [ -f tests/test_chal_dropin.py ]; then python3 tests/test_chal_dropin.py; fi
+	@if [ -f tests/test_consolidated_dropin.py ]; then python3 tests/test_consolidated_dropin.py; fi
 
 clean:
 	$(MAKE) -C $(LASTZ_DIR) clean
 	$(MAKE) -C $(CHAL_DIR) clean
+	$(MAKE) -C $(CONS_DIR) clean
 	rm -rf bin/* dropin/*

@@ -1,12 +1,70 @@
 #include <stdio.h>
 #include <ctype.h>
+#include <string.h>
 #include "cactus.h"
 #include "sonLib.h"
+#include "blockMLString.h"
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 // OpenMP
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
+
+typedef struct {
+    double col[4][4];      /* col[j][i] = M[i*4 + j] */
+    double leafLut[16][4]; /* indexed by PackedString 4-bit nibble 1..10 */
+    int32_t subtreeDepth;
+} PhyloNodeFast;
+
+static PhyloNodeFast *phyloNodeFast_construct(stMatrix *matrix) {
+    PhyloNodeFast *fast = st_calloc(1, sizeof(PhyloNodeFast));
+    assert(stMatrix_n(matrix) == 4 && stMatrix_m(matrix) == 4);
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            fast->col[j][i] = *stMatrix_getCell(matrix, i, j);
+        }
+    }
+    static const double unitVec[5][4] = {
+        { 1.0, 0.0, 0.0, 0.0 }, /* A */
+        { 0.0, 1.0, 0.0, 0.0 }, /* C */
+        { 0.0, 0.0, 1.0, 0.0 }, /* G */
+        { 0.0, 0.0, 0.0, 1.0 }, /* T */
+        { 1.0, 1.0, 1.0, 1.0 }  /* N */
+    };
+    double out[5][4];
+    for (int u = 0; u < 5; u++) {
+        stMatrix_multiplySquareMatrixAndColumnVector2(matrix, (double *)unitVec[u], out[u]);
+    }
+    /* PackedString nibble codes: 1..5 = A,C,G,T,N; 6..10 = a,c,g,t,n */
+    for (int u = 0; u < 5; u++) {
+        memcpy(fast->leafLut[u + 1], out[u], 4 * sizeof(double));
+        memcpy(fast->leafLut[u + 6], out[u], 4 * sizeof(double));
+    }
+    fast->subtreeDepth = 1;
+    return fast;
+}
+
+static inline PhyloNodeFast *getFastNode(stTree *tree) {
+    return (PhyloNodeFast *)(((void **)stTree_getClientData(tree))[2]);
+}
+
+static int32_t updateSubtreeDepths(stTree *tree) {
+    int32_t maxChild = 0;
+    int64_t n = stTree_getChildNumber(tree);
+    for (int64_t i = 0; i < n; i++) {
+        int32_t d = updateSubtreeDepths(stTree_getChild(tree, i));
+        if (d > maxChild) {
+            maxChild = d;
+        }
+    }
+    PhyloNodeFast *fast = getFastNode(tree);
+    fast->subtreeDepth = maxChild + 1;
+    return fast->subtreeDepth;
+}
 
 /*
  * Code to calculate a maximum likelihood (ML) string for a block using Felsenstein's pruning algorithm.
@@ -76,9 +134,10 @@ static stTree *getPhylogeneticTree(Event *event, Event *eventToTreatAsParent,
     stTree *tree = stTree_construct();
     stMatrix *matrix = generateSubstitutionMatrix(
             getReconstructionBranchLength(eventToTreatAsParent == NULL ? event : eventToTreatAsParent));
-    void **attributes = st_malloc(sizeof(void *) * 2);
+    void **attributes = st_malloc(sizeof(void *) * 3);
     attributes[0] = matrix;
     attributes[1] = event;
+    attributes[2] = phyloNodeFast_construct(matrix);
     stTree_setClientData(tree, attributes);
     for (int64_t i = 0; i < event_getChildNumber(event); i++) {
         if (eventToTreatAsParent != event_getChild(event, i)) {
@@ -98,7 +157,10 @@ stTree *getPhylogeneticTreeRootedAtGivenEvent(Event *event, stMatrix *(*generate
      */
     stTree *tree = getPhylogeneticTree(event, NULL, generateSubstitutionMatrix); //This builds the subtree rooted at the given event
     stMatrix_destruct(getSubMatrix(tree)); //This cleans up the substitution matrix for the root of the remodeled tree.
-    ((void **) stTree_getClientData(tree))[0] = generateSubstitutionMatrix(0.0); //And this parameterizes the substitution matrix of
+    free(((void **) stTree_getClientData(tree))[2]);
+    stMatrix *rootMat = generateSubstitutionMatrix(0.0);
+    ((void **) stTree_getClientData(tree))[0] = rootMat; //And this parameterizes the substitution matrix of
+    ((void **) stTree_getClientData(tree))[2] = phyloNodeFast_construct(rootMat);
     //the parent branch of the root to have zero length.
 
     //The following builds out the subtree of the eventTree not represented by tree
@@ -110,6 +172,7 @@ stTree *getPhylogeneticTreeRootedAtGivenEvent(Event *event, stMatrix *(*generate
         tree2 = tree3;
         event = pEvent;
     }
+    updateSubtreeDepths(tree);
     return tree;
 }
 
@@ -118,6 +181,7 @@ void cleanupPhylogeneticTreeP(stTree *tree) {
         cleanupPhylogeneticTreeP(stTree_getChild(tree, i));
     }
     stMatrix_destruct(getSubMatrix(tree));
+    free(((void **)stTree_getClientData(tree))[2]);
     free(stTree_getClientData(tree));
 }
 
@@ -391,31 +455,411 @@ static stList *segmentsSortedByEvent(Block *block) {
     return segments;
 }
 
+static int sortByEventPtr(const void *a, const void *b) {
+    Segment *s1 = *(Segment * const *)a;
+    Segment *s2 = *(Segment * const *)b;
+    return sortByEvent(s1, s2);
+}
+
+#if !defined(__AVX2__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+static double *transformBaseProbsFast(double *baseProbs, int64_t length, const PhyloNodeFast *fast) {
+#if defined(__AVX2__)
+    __m256d c0 = _mm256_loadu_pd(fast->col[0]);
+    __m256d c1 = _mm256_loadu_pd(fast->col[1]);
+    __m256d c2 = _mm256_loadu_pd(fast->col[2]);
+    __m256d c3 = _mm256_loadu_pd(fast->col[3]);
+    for (int64_t i = 0; i < length; i++) {
+        double *p = baseProbs + i * 4;
+        /* Separate vmulpd + vaddpd matches stMatrix.c (vmulsd + vaddsd) bit-for-bit in IEEE-754! */
+        __m256d acc = _mm256_setzero_pd();
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(c0, _mm256_set1_pd(p[0])));
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(c1, _mm256_set1_pd(p[1])));
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(c2, _mm256_set1_pd(p[2])));
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(c3, _mm256_set1_pd(p[3])));
+        _mm256_storeu_pd(p, acc);
+    }
+#else
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+    for (int64_t i = 0; i < length; i++) {
+        double *p = baseProbs + i * 4;
+        double v0 = p[0], v1 = p[1], v2 = p[2], v3 = p[3];
+        for (int r = 0; r < 4; r++) {
+            double acc = 0.0;
+            acc = acc + fast->col[0][r] * v0;
+            acc = acc + fast->col[1][r] * v1;
+            acc = acc + fast->col[2][r] * v2;
+            acc = acc + fast->col[3][r] * v3;
+            p[r] = acc;
+        }
+    }
+#endif
+    return baseProbs;
+}
+
+static inline void multiplyFast(double * restrict dst, const double * restrict src, int64_t blockLength) {
+    int64_t total = blockLength * 4;
+#if defined(__AVX2__)
+    int64_t j = 0;
+    for (; j + 4 <= total; j += 4) {
+        __m256d a = _mm256_loadu_pd(dst + j);
+        __m256d b = _mm256_loadu_pd(src + j);
+        _mm256_storeu_pd(dst + j, _mm256_mul_pd(a, b));
+    }
+#else
+    for (int64_t j = 0; j < total; j++) {
+        dst[j] *= src[j];
+    }
+#endif
+}
+
+static int64_t findFirstSegmentForEvent(Segment * const *segs, int64_t numSegs, Event *event) {
+    Name targetName = event_getName(event);
+    int64_t lo = 0, hi = numSegs;
+    while (lo < hi) {
+        int64_t mid = lo + ((hi - lo) >> 1);
+        Name midName = event_getName(segment_getEvent(segs[mid]));
+        if (cactusMisc_nameCompare(midName, targetName) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < numSegs && segment_getEvent(segs[lo]) == event) {
+        return lo;
+    }
+    return -1;
+}
+
+static double *computeBaseProbsFast(stTree *tree, Segment * const *segs, int64_t numSegs,
+        const uint8_t *segCodes, int64_t blockLength, double *dpBase) {
+    int64_t nChildren = stTree_getChildNumber(tree);
+    const PhyloNodeFast *fast = getFastNode(tree);
+    if (nChildren > 0) {
+        double *baseProbs = computeBaseProbsFast(stTree_getChild(tree, 0), segs, numSegs, segCodes, blockLength, dpBase);
+        int64_t i = 1;
+        while (baseProbs == NULL && i < nChildren) {
+            baseProbs = computeBaseProbsFast(stTree_getChild(tree, i++), segs, numSegs, segCodes, blockLength, dpBase);
+        }
+        double *childScratch = dpBase + blockLength * 4;
+        while (i < nChildren) {
+            double *bp2 = computeBaseProbsFast(stTree_getChild(tree, i++), segs, numSegs, segCodes, blockLength, childScratch);
+            if (bp2 != NULL) {
+                multiplyFast(baseProbs, bp2, blockLength);
+            }
+        }
+        return baseProbs == NULL ? NULL : transformBaseProbsFast(baseProbs, blockLength, fast);
+    } else {
+        Event *event = getEvent(tree);
+        int64_t idx = findFirstSegmentForEvent(segs, numSegs, event);
+        if (idx < 0) {
+            return NULL;
+        }
+        const uint8_t *codes = segCodes + idx * blockLength;
+        double *out = dpBase;
+#if defined(__AVX2__)
+        for (int64_t k = 0; k < blockLength; k++) {
+            _mm256_storeu_pd(out + k * 4, _mm256_loadu_pd(fast->leafLut[codes[k]]));
+        }
+#else
+        for (int64_t k = 0; k < blockLength; k++) {
+            memcpy(out + k * 4, fast->leafLut[codes[k]], 4 * sizeof(double));
+        }
+#endif
+        while (++idx < numSegs && segment_getEvent(segs[idx]) == event) {
+            const uint8_t *codes2 = segCodes + idx * blockLength;
+#if defined(__AVX2__)
+            for (int64_t k = 0; k < blockLength; k++) {
+                __m256d cur = _mm256_loadu_pd(out + k * 4);
+                __m256d lv = _mm256_loadu_pd(fast->leafLut[codes2[k]]);
+                _mm256_storeu_pd(out + k * 4, _mm256_mul_pd(cur, lv));
+            }
+#else
+            for (int64_t k = 0; k < blockLength; k++) {
+                const double *lv = fast->leafLut[codes2[k]];
+                double *p = out + k * 4;
+                p[0] *= lv[0];
+                p[1] *= lv[1];
+                p[2] *= lv[2];
+                p[3] *= lv[3];
+            }
+#endif
+        }
+        return out;
+    }
+}
+
+typedef struct {
+    Segment **segs;
+    size_t capSegs;
+    uint8_t *segCodes;
+    size_t capCodes;
+    int32_t *countsBuf; /* upperCounts[L] followed by nCounts[L] */
+    size_t capCounts;
+    double *dpPool;
+    size_t capDpDoubles;
+} TlMlArena;
+
+#if defined(__GNUC__) || defined(__clang__)
+static __thread TlMlArena tlMlArena = {0};
+#else
+static TlMlArena tlMlArena = {0};
+#endif
+
+static void tlMlArena_ensure(TlMlArena *a, size_t nSegs, size_t blockLen, size_t maxDepth) {
+    if (nSegs > a->capSegs) {
+        size_t nc = a->capSegs ? a->capSegs * 2 : 32;
+        while (nc < nSegs) nc *= 2;
+        free(a->segs);
+        a->segs = st_malloc(nc * sizeof(Segment *));
+        a->capSegs = nc;
+    }
+    size_t needCodes = nSegs * blockLen;
+    if (needCodes > a->capCodes) {
+        size_t nc = a->capCodes ? a->capCodes * 2 : 65536;
+        while (nc < needCodes) nc *= 2;
+        free(a->segCodes);
+        a->segCodes = st_malloc(nc);
+        a->capCodes = nc;
+    }
+    size_t needCounts = blockLen * 2;
+    if (needCounts > a->capCounts) {
+        size_t nc = a->capCounts ? a->capCounts * 2 : 32768;
+        while (nc < needCounts) nc *= 2;
+        free(a->countsBuf);
+        a->countsBuf = st_malloc(nc * sizeof(int32_t));
+        a->capCounts = nc;
+    }
+    size_t needDp = (maxDepth + 2) * blockLen * 4;
+    if (needDp > a->capDpDoubles) {
+        size_t nc = a->capDpDoubles ? a->capDpDoubles * 2 : 131072;
+        while (nc < needDp) nc *= 2;
+        free(a->dpPool);
+        a->dpPool = st_malloc(nc * sizeof(double));
+        a->capDpDoubles = nc;
+    }
+}
+
+static void tlMlArena_trimIfHuge(TlMlArena *a) {
+    enum { MAX_RETAIN_BYTES = 32 * 1024 * 1024 };
+    if (a->capDpDoubles * sizeof(double) > MAX_RETAIN_BYTES) {
+        free(a->dpPool);
+        a->dpPool = NULL;
+        a->capDpDoubles = 0;
+    }
+    if (a->capCodes > MAX_RETAIN_BYTES) {
+        free(a->segCodes);
+        a->segCodes = NULL;
+        a->capCodes = 0;
+    }
+    if (a->capCounts * sizeof(int32_t) > MAX_RETAIN_BYTES) {
+        free(a->countsBuf);
+        a->countsBuf = NULL;
+        a->capCounts = 0;
+    }
+}
+
+static void mlBlockTies_append(MlBlockTies *ties, int64_t skipsBefore, int64_t pos, const double probs[4], uint8_t makeLower) {
+    if (ties->numSites == ties->capSites) {
+        int64_t nc = ties->capSites ? ties->capSites * 2 : 8;
+        ties->sites = st_realloc(ties->sites, (size_t)nc * sizeof(MlTieSite));
+        ties->capSites = nc;
+    }
+    MlTieSite *s = &ties->sites[ties->numSites++];
+    s->skipsBefore = skipsBefore;
+    s->pos = pos;
+    memcpy(s->probs, probs, 4 * sizeof(double));
+    s->makeLower = makeLower;
+}
+
+void mlBlockTies_cleanup(MlBlockTies *ties) {
+    if (ties->sites != NULL) {
+        free(ties->sites);
+        ties->sites = NULL;
+    }
+    ties->numSites = 0;
+    ties->capSites = 0;
+    ties->trailingSkips = 0;
+}
+
+void resolveBlockMLTiesSequential(char *dst, const MlBlockTies *ties) {
+    static const char idx2base[4] = { 'A', 'C', 'G', 'T' };
+    for (int64_t s = 0; s < ties->numSites; s++) {
+        const MlTieSite *site = &ties->sites[s];
+        for (int64_t r = 0; r < site->skipsBefore; r++) {
+            (void)st_random();
+        }
+        int k = 0;
+        double m = site->probs[0];
+        for (int j = 1; j < 4; j++) {
+            double n = site->probs[j];
+            if (n > m || (n == m && st_random() > 0.5)) {
+                k = j;
+                m = n;
+            }
+        }
+        char c = idx2base[k];
+        if (site->makeLower) {
+            c = (char)(c + ('a' - 'A'));
+        }
+        dst[site->pos] = c;
+    }
+    for (int64_t r = 0; r < ties->trailingSkips; r++) {
+        (void)st_random();
+    }
+}
+
+enum { ML_STRIPE_COLS = 2048 };
+
+void computeBlockMLSliceIntoBufferParallel(stTree *tree, Block *block, int64_t colOffset, int64_t sliceLen,
+        char *dst, MlBlockTies *outTies) {
+    if (outTies != NULL) {
+        outTies->sites = NULL;
+        outTies->numSites = 0;
+        outTies->capSites = 0;
+        outTies->trailingSkips = 0;
+    }
+    if (sliceLen <= 0) {
+        return;
+    }
+    if (block_getInstanceNumber(block) == 1 && segment_getEvent(block_getFirst(block)) == getEvent(tree)) {
+        memset(dst, 'N', (size_t)sliceLen);
+        return;
+    }
+
+    TlMlArena *a = &tlMlArena;
+    int64_t instBound = block_getInstanceNumber(block);
+    int32_t maxDepth = getFastNode(tree)->subtreeDepth;
+    size_t stripeCap = (size_t)(sliceLen < ML_STRIPE_COLS ? sliceLen : ML_STRIPE_COLS);
+    tlMlArena_ensure(a, (size_t)(instBound > 0 ? instBound : 1), stripeCap, (size_t)maxDepth);
+
+    int64_t numSegs = 0;
+    Block_InstanceIterator *segmentIt = block_getInstanceIterator(block);
+    Segment *segment;
+    while ((segment = block_getNext(segmentIt)) != NULL) {
+        if (segment_getSequence(segment) != NULL) {
+            if ((size_t)numSegs == a->capSegs) {
+                tlMlArena_ensure(a, a->capSegs * 2, stripeCap, (size_t)maxDepth);
+            }
+            a->segs[numSegs++] = segment;
+        }
+    }
+    block_destructInstanceIterator(segmentIt);
+    tlMlArena_ensure(a, (size_t)(numSegs > 0 ? numSegs : 1), stripeCap, (size_t)maxDepth);
+
+    if (numSegs > 1) {
+        if (numSegs <= 16) {
+            for (int64_t i = 1; i < numSegs; i++) {
+                Segment *cur = a->segs[i];
+                int64_t j = i;
+                while (j > 0 && sortByEvent(a->segs[j - 1], cur) > 0) {
+                    a->segs[j] = a->segs[j - 1];
+                    j--;
+                }
+                a->segs[j] = cur;
+            }
+        } else {
+            qsort(a->segs, (size_t)numSegs, sizeof(Segment *), sortByEventPtr);
+        }
+    }
+
+    static const char idx2base[4] = { 'A', 'C', 'G', 'T' };
+    int64_t halfSegs = numSegs / 2;
+    int64_t pendingSkips = 0;
+
+    for (int64_t relOff = 0; relOff < sliceLen; relOff += ML_STRIPE_COLS) {
+        int64_t curL = sliceLen - relOff;
+        if (curL > ML_STRIPE_COLS) {
+            curL = ML_STRIPE_COLS;
+        }
+        int32_t *upperCounts = a->countsBuf;
+        int32_t *nCounts = a->countsBuf + curL;
+        memset(a->countsBuf, 0, (size_t)(2 * curL) * sizeof(int32_t));
+        for (int64_t s = 0; s < numSegs; s++) {
+            segment_unpackCodesAndMaskCounts(a->segs[s], colOffset + relOff, curL,
+                    a->segCodes + s * curL, upperCounts, nCounts);
+        }
+
+        double *baseProbs = computeBaseProbsFast(tree, a->segs, numSegs, a->segCodes, curL, a->dpPool);
+        if (baseProbs == NULL) {
+            baseProbs = a->dpPool;
+            for (int64_t i = 0; i < curL * 4; i++) {
+                baseProbs[i] = 1.0;
+            }
+        }
+
+        char *subDst = dst + relOff;
+        if (outTies == NULL) {
+            for (int64_t i = 0; i < curL; i++) {
+                const double *bp = baseProbs + i * 4;
+                int k = 0;
+                double m = bp[0];
+                for (int j = 1; j < 4; j++) {
+                    double n = bp[j];
+                    if (n > m || (n == m && st_random() > 0.5)) {
+                        k = j;
+                        m = n;
+                    }
+                }
+                char c = (nCounts[i] == numSegs) ? 'N' : idx2base[k];
+                if (upperCounts[i] <= halfSegs) {
+                    c = (char)(c + ('a' - 'A'));
+                }
+                subDst[i] = c;
+            }
+        } else {
+            for (int64_t i = 0; i < curL; i++) {
+                const double *bp = baseProbs + i * 4;
+                int k = 0;
+                double m = bp[0];
+                int tiesAtPos = 0;
+                for (int j = 1; j < 4; j++) {
+                    double n = bp[j];
+                    if (n > m) {
+                        k = j;
+                        m = n;
+                    } else if (n == m) {
+                        tiesAtPos++;
+                    }
+                }
+                bool allN = (nCounts[i] == numSegs);
+                uint8_t makeLower = (uint8_t)(upperCounts[i] <= halfSegs);
+                if (tiesAtPos == 0) {
+                    char c = allN ? 'N' : idx2base[k];
+                    if (makeLower) {
+                        c = (char)(c + ('a' - 'A'));
+                    }
+                    subDst[i] = c;
+                } else if (allN) {
+                    pendingSkips += tiesAtPos;
+                    subDst[i] = makeLower ? 'n' : 'N';
+                } else {
+                    mlBlockTies_append(outTies, pendingSkips, relOff + i, bp, makeLower);
+                    pendingSkips = 0;
+                }
+            }
+        }
+    }
+
+    if (outTies != NULL) {
+        outTies->trailingSkips = pendingSkips;
+    }
+}
+
+void computeBlockMLIntoBufferParallel(stTree *tree, Block *block, char *dst, MlBlockTies *outTies) {
+    computeBlockMLSliceIntoBufferParallel(tree, block, 0, block_getLength(block), dst, outTies);
+}
+
 char *getMaximumLikelihoodString(stTree *tree, Block *block) {
     /*
      * Computes a maximum likelihood (ML) string for a given block.
      */
-    char *mlString;
-    if (block_getInstanceNumber(block) == 1
-        && segment_getEvent(block_getFirst(block)) == getEvent(tree)) {
-        // This block contains only one segment: the reference
-        // segment. This is intended to be a "scaffold gap" of sorts
-        // indicating that there is no direct support for the chosen
-        // adjacency.
-        mlString = malloc((block_getLength(block) + 1) * sizeof(char));
-        memset(mlString, 'N', block_getLength(block));
-        mlString[block_getLength(block)] = '\0';
-    } else {
-        stList *eventSortedSegments = segmentsSortedByEvent(block);
-        double *baseProbs = computeBaseProbs(tree, eventSortedSegments, block_getLength(block));
-        if(baseProbs == NULL) {
-            baseProbs = getEmptyBaseProbsString(block_getLength(block));
-        }
-        mlString = getMaxLikelihoodString(baseProbs, block_getLength(block));
-        maskAncestralRepeatBases(block, eventSortedSegments, mlString);
-        //Cleanup
-        free(baseProbs);
-        stList_destruct(eventSortedSegments);
-    }
+    int64_t L = block_getLength(block);
+    char *mlString = st_malloc((size_t)(L + 1));
+    computeBlockMLIntoBufferParallel(tree, block, mlString, NULL);
+    mlString[L] = '\0';
     return mlString;
 }

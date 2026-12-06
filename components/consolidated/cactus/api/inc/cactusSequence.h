@@ -71,4 +71,15 @@ bool sequence_isTrivialSequence(Sequence *sequence);
  */
 void sequence_setHeader(Sequence *sequence, char *newHeader);
 
+/*
+ * Constructs a meta sequence from an already-packed PackedString buffer (preserving exact Name order).
+ */
+Sequence *sequence_constructFromPacked(int64_t start, int64_t length, void *packedString, const char *header,
+        Event *event, bool isTrivialSequence, CactusDisk *cactusDisk);
+
+/*
+ * Writes sequence directly from packed 2-bit storage to fileHandle in 100-col FASTA format.
+ */
+void sequence_writeFasta(Sequence *sequence, const char *header, FILE *fileHandle);
+
 #endif

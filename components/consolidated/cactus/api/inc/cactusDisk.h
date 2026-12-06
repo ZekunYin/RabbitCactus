@@ -86,4 +86,11 @@ Sequence *cactusDisk_getSequence(CactusDisk *cactusDisk, Name sequenceName);
  */
 EventTree *cactusDisk_getEventTree(CactusDisk *cactusDisk);
 
+/*
+ * Fast 2-bit-per-nibble PackedString helpers for parallel FASTA I/O and ancestral ML.
+ */
+void *cactusDisk_packStringRaw(const char *string, int64_t length);
+void *cactusDisk_packFastaSlice(const char *raw, int64_t rawLen, int64_t *outLength);
+Name cactusDisk_registerPackedString(CactusDisk *cactusDisk, void *packedString);
+
 #endif

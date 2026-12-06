@@ -12,12 +12,22 @@
 #include <omp.h>
 #endif
 
+#define CACTUS_FLOWER_SHARDS 64
+
+typedef struct _cactusFlowerShard {
+    stSortedSet *set;
+#if defined(_OPENMP)
+    omp_lock_t lock;
+#endif
+    char pad[64];
+} CactusFlowerShard;
+
 struct _cactusDisk {
     stSortedSet *sequences;
-    stSortedSet *flowers;
+    CactusFlowerShard flowerShards[CACTUS_FLOWER_SHARDS];
     EventTree *eventTree;
 #if defined(_OPENMP)
-    omp_lock_t writelock; // This lock used to gate access to concurrently accessed variables
+    omp_lock_t writelock; // Gates rare writes to sequences / allStrings
 #endif
     stHash *allStrings; // A map of names to sequence, held packed two bases to the byte (see cactusDisk.c)
     Name currentName; // Used as a counter for issuing names
@@ -69,8 +79,11 @@ Name cactusDisk_addString(CactusDisk *cactusDisk, const char *string);
 /*
  * Retrieves a string from the bucket of sequence.
  */
-char *cactusDisk_getString(CactusDisk *cactusDisk, Name name,
-        int64_t start, int64_t length, int64_t strand, int64_t totalSequenceLength);
+const void *cactusDisk_lookupPackedString(CactusDisk *cactusDisk, Name name);
+char *cactusDisk_unpackPackedString(const void *packedPtr, int64_t start, int64_t length, int64_t strand);
+void cactusDisk_writePackedFasta(const void *packedPtr, int64_t start, int64_t length, const char *header, FILE *fileHandle);
+void cactusDisk_unpackCodesAndMaskCounts(const void *packedPtr, int64_t start, int64_t length, bool strand,
+        uint8_t *dstCodes, int32_t *upperCounts, int32_t *nCounts);
 
 /*
  * Set the event tree for this disk. (Hopefully this only happens once.)

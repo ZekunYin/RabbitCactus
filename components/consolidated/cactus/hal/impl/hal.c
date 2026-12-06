@@ -87,44 +87,110 @@ static void writeSequenceHeader(FILE *fileHandle, Sequence *sequence) {
             event_getName(event) == globalReferenceEventName);
 }
 
-static char *writeTerminalAdjacency(Cap *cap, void *extraArg) {
-    //a start length reference-segment block-orientation
+static inline char *halAppendInt64(char *dst, int64_t val) {
+    char tmp[24];
+    uint64_t u;
+    if (val < 0) {
+        *dst++ = '-';
+        u = (uint64_t)(-(val + 1)) + 1ULL;
+    } else {
+        u = (uint64_t)val;
+    }
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + (u % 10ULL));
+        u /= 10ULL;
+    } while (u > 0);
+    while (n > 0) {
+        *dst++ = tmp[--n];
+    }
+    return dst;
+}
+
+static inline size_t formatTerminalAdjacencyBuf(Cap *cap, char *buf) {
     Cap *adjacentCap = cap_getAdjacency(cap);
     assert(adjacentCap != NULL);
     int64_t adjacencyLength = cap_getCoordinate(adjacentCap) - cap_getCoordinate(cap) - 1;
     assert(adjacencyLength >= 0);
-    if (adjacencyLength > 0) {
-        Sequence *sequence = cap_getSequence(cap);
-        assert(sequence != NULL);
-        assert(cap_getEvent(cap) != NULL);
-        if (event_getName(cap_getEvent(cap)) == globalReferenceEventName) {
-            return stString_print("a\t%" PRIi64 "\t%" PRIi64 "\t%" PRIi64 "\n", cap_getName(cap), cap_getCoordinate(cap) + 1 - sequence_getStart(sequence), adjacencyLength);
-        }
-        return stString_print("a\t%" PRIi64 "\t%" PRIi64 "\n", cap_getCoordinate(cap) + 1 - sequence_getStart(sequence), adjacencyLength);
+    if (adjacencyLength <= 0) {
+        return 0;
     }
-    else {
-        return stString_copy("");
+    Sequence *sequence = cap_getSequence(cap);
+    assert(sequence != NULL);
+    assert(cap_getEvent(cap) != NULL);
+    char *p = buf;
+    *p++ = 'a';
+    *p++ = '\t';
+    if (event_getName(cap_getEvent(cap)) == globalReferenceEventName) {
+        p = halAppendInt64(p, cap_getName(cap));
+        *p++ = '\t';
     }
+    p = halAppendInt64(p, cap_getCoordinate(cap) + 1 - sequence_getStart(sequence));
+    *p++ = '\t';
+    p = halAppendInt64(p, adjacencyLength);
+    *p++ = '\n';
+    return (size_t)(p - buf);
 }
 
-static char *writeSegment(Segment *segment, void *extraArg) {
+static inline size_t formatSegmentBuf(Segment *segment, char *buf) {
     Block *block = segment_getBlock(segment);
     Segment *referenceSegment = block_getSegmentForEvent(block, globalReferenceEventName);
+    char *p = buf;
+    *p++ = 'a';
+    *p++ = '\t';
     if (referenceSegment == NULL) {
         Cap *cap5 = segment_get5Cap(segment);
         Cap *cap3 = segment_get3Cap(segment);
         Sequence *sequence = cap_getSequence(cap5);
-        return stString_print("a\t%" PRIi64 "\t%" PRIi64 "\n", cap_getCoordinate(cap5) - sequence_getStart(sequence), cap_getCoordinate(cap3) - cap_getCoordinate(cap5) + 1);
+        p = halAppendInt64(p, cap_getCoordinate(cap5) - sequence_getStart(sequence));
+        *p++ = '\t';
+        p = halAppendInt64(p, cap_getCoordinate(cap3) - cap_getCoordinate(cap5) + 1);
+        *p++ = '\n';
+        return (size_t)(p - buf);
     }
     Sequence *sequence = segment_getSequence(segment);
     assert(sequence != NULL);
     Name eventName = event_getName(segment_getEvent(segment));
-    if (referenceSegment != segment && eventName != globalReferenceEventName) { //Is a top segment
-        return stString_print("a\t%" PRIi64 "\t%" PRIi64 "\t%" PRIi64 "\t%" PRIi64 "\n", segment_getStart(segment) - sequence_getStart(sequence), segment_getLength(segment), segment_getName(referenceSegment), segment_getStrand(referenceSegment));
+    if (referenceSegment != segment && eventName != globalReferenceEventName) {
+        p = halAppendInt64(p, segment_getStart(segment) - sequence_getStart(sequence));
+        *p++ = '\t';
+        p = halAppendInt64(p, segment_getLength(segment));
+        *p++ = '\t';
+        p = halAppendInt64(p, segment_getName(referenceSegment));
+        *p++ = '\t';
+        *p++ = segment_getStrand(referenceSegment) ? '1' : '0';
+        *p++ = '\n';
     } else {
-        //Is a bottom segment
-        return stString_print("a\t%" PRIi64 "\t%" PRIi64 "\t%" PRIi64 "\n", segment_getName(segment), segment_getStart(segment) - sequence_getStart(sequence), segment_getLength(segment));
+        p = halAppendInt64(p, segment_getName(segment));
+        *p++ = '\t';
+        p = halAppendInt64(p, segment_getStart(segment) - sequence_getStart(sequence));
+        *p++ = '\t';
+        p = halAppendInt64(p, segment_getLength(segment));
+        *p++ = '\n';
     }
+    return (size_t)(p - buf);
+}
+
+static char *writeTerminalAdjacency(Cap *cap, void *extraArg) {
+    (void)extraArg;
+    char buf[128];
+    size_t len = formatTerminalAdjacencyBuf(cap, buf);
+    char *s = st_malloc(len + 1);
+    if (len > 0) {
+        memcpy(s, buf, len);
+    }
+    s[len] = '\0';
+    return s;
+}
+
+static char *writeSegment(Segment *segment, void *extraArg) {
+    (void)extraArg;
+    char buf[128];
+    size_t len = formatSegmentBuf(segment, buf);
+    char *s = st_malloc(len + 1);
+    memcpy(s, buf, len);
+    s[len] = '\0';
+    return s;
 }
 
 static int compareCaps(Cap *cap, Cap *cap2) {
@@ -194,17 +260,57 @@ void makeHalFormatNoDb(Flower *flower, RecordHolder *rh, Name referenceEventName
     if (fileHandle == NULL) {
         buildRecursiveThreadsNoDb(rh, caps, writeSegment, writeTerminalAdjacency, NULL);
     } else {
-        stList *threadStrings = buildRecursiveThreadsInListNoDb(rh, caps, writeSegment, writeTerminalAdjacency, NULL);
-        assert(stList_length(threadStrings) == stList_length(caps));
-        for (int64_t i = 0; i < stList_length(threadStrings); i++) {
+        setvbuf(fileHandle, NULL, _IOFBF, 1 << 20);
+        char buf[128];
+        int64_t nCaps = stList_length(caps);
+        for (int64_t i = 0; i < nCaps; i++) {
             Cap *cap = stList_get(caps, i);
-            if(!sequence_isTrivialSequence(cap_getSequence(cap))) {
-                char *threadString = stList_get(threadStrings, i);
-                writeSequenceHeader(fileHandle, cap_getSequence(cap));
-                fprintf(fileHandle, "%s\n", threadString);
+            Sequence *seq = cap_getSequence(cap);
+            if (sequence_isTrivialSequence(seq)) {
+                while (1) {
+                    Cap *adjacentCap = cap_getAdjacency(cap);
+                    assert(adjacentCap != NULL);
+                    Group *group = end_getGroup(cap_getEnd(cap));
+                    assert(group != NULL);
+                    if (!group_isLeaf(group)) {
+                        char *s = recordHolder_take(rh, cap_getName(cap));
+                        assert(s != NULL);
+                        free(s);
+                    }
+                    if ((cap = cap_getOtherSegmentCap(adjacentCap)) == NULL) {
+                        break;
+                    }
+                }
+            } else {
+                writeSequenceHeader(fileHandle, seq);
+                while (1) {
+                    Cap *adjacentCap = cap_getAdjacency(cap);
+                    assert(adjacentCap != NULL);
+                    Group *group = end_getGroup(cap_getEnd(cap));
+                    assert(group != NULL);
+                    if (group_isLeaf(group)) {
+                        size_t len = formatTerminalAdjacencyBuf(cap, buf);
+                        if (len > 0) {
+                            fwrite(buf, 1, len, fileHandle);
+                        }
+                    } else {
+                        char *s = recordHolder_take(rh, cap_getName(cap));
+                        assert(s != NULL);
+                        size_t sl = strlen(s);
+                        if (sl > 0) {
+                            fwrite(s, 1, sl, fileHandle);
+                        }
+                        free(s);
+                    }
+                    if ((cap = cap_getOtherSegmentCap(adjacentCap)) == NULL) {
+                        break;
+                    }
+                    size_t len = formatSegmentBuf(cap_getSegment(adjacentCap), buf);
+                    fwrite(buf, 1, len, fileHandle);
+                }
+                fputc('\n', fileHandle);
             }
         }
-        stList_destruct(threadStrings);
     }
     stList_destruct(caps);
 }

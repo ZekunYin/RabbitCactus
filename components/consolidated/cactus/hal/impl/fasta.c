@@ -35,16 +35,13 @@ static stList *getSequences(Flower *flower, Name referenceEventName) {
 }
 
 void printFastaSequences(Flower *flower, FILE *fileHandle, Name referenceEventName) {
+    setvbuf(fileHandle, NULL, _IOFBF, 1 << 20);
     stList *sequences = getSequences(flower, referenceEventName);
     for(int64_t i=0; i<stList_length(sequences); i++) {
         Sequence *sequence = stList_get(sequences, i);
         if(!sequence_isTrivialSequence(sequence)) {
-            char *string = sequence_getString(sequence, sequence_getStart(sequence),
-                    sequence_getLength(sequence), 1);
             const char *header = sequence_getHeader(sequence);
-            fastaWrite(string, (char *)header, fileHandle);
-            //fprintf(fileHandle, ">%s\n%s\n", (char *)header, string);
-            free(string);
+            sequence_writeFasta(sequence, header, fileHandle);
         }
     }
     stList_destruct(sequences);

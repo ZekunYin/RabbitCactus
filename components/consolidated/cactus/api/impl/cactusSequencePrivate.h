@@ -12,6 +12,7 @@
 struct _sequence {
 	Name name;
 	Name stringName;
+	const void *packedString;
 	int64_t start;
 	int64_t length;
 	Event *event;

@@ -179,6 +179,19 @@ char *segment_getString(Segment *segment) {
             segment_getStrand(segment));
 }
 
+void segment_unpackCodesAndMaskCounts(Segment *segment, int64_t colOffset, int64_t sliceLen,
+        uint8_t *dstCodes, int32_t *upperCounts, int32_t *nCounts) {
+    assert(cap_isSegment(segment));
+    Sequence *sequence = segment_getSequence(segment);
+    assert(sequence != NULL);
+    bool strand = segment_getStrand(segment);
+    int64_t fullLen = segment_getLength(segment);
+    assert(colOffset >= 0 && sliceLen >= 0 && colOffset + sliceLen <= fullLen);
+    int64_t start = segment_getStart(strand ? segment : segment_getReverse(segment)) - sequence_getStart(sequence);
+    int64_t subStart = strand ? (start + colOffset) : (start + (fullLen - colOffset - sliceLen));
+    cactusDisk_unpackCodesAndMaskCounts(sequence->packedString, subStart, sliceLen, strand, dstCodes, upperCounts, nCounts);
+}
+
 Cap *segment_get5Cap(Segment *segment) {
     assert(cap_isSegment(segment));
     return cap_forward(segment) ? segment-2 : segment+2;

@@ -13,11 +13,18 @@
 #include "stPinchIterator.h"
 #include "stCactusGraphs.h"
 #include "cactus.h"
+#include "rc_paf_mem.h"
 
 /*
  * The function to run the overall caf algorithm.
  */
 void caf(Flower *flower, CactusParams *params, char *alignmentsFile, char *secondaryAlignmentsFile, char *constraintsFile, Event *referenceEvent);
+
+void caf_fromDatasets(Flower *flower, CactusParams *params,
+                      const RcPafDataset *alignmentsDs,
+                      const RcPafDataset *secondaryDs,
+                      const RcPafDataset *constraintsDs,
+                      Event *referenceEvent);
 
 /*
  * Wall-clock seconds from an arbitrary origin, for the "caf-timing:" log lines.

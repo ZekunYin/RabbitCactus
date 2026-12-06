@@ -16,6 +16,7 @@ export PATH="$PWD/dropin:$PATH"
 | Drop-In / Binary | Component | Description |
 | :--- | :--- | :--- |
 | `dropin/lastz`, `dropin/alnfill` | `components/lastz` (`M0`) | Bit-exact AVX-512 / VNNI `lastz` replacement with reverse Kogge-Stone leftward X-drop, Class-7 IUPAC sentinel, persistent thread pool, and `/dev/shm` shared `mmap` index cache |
+| `dropin/cactus_consolidated` (`bin/rabbit-consolidated`) | `components/consolidated` (`M2a`) | Bit-exact `cactus_consolidated` replacement with lock-free 64-shard `CactusDisk` / $O(1)$ 2-bit `Sequence`, zero-temp-file `mmap` parallel PAF ingestion, `AVX-512` `cPecan` + zero-`stSet` `ProgressiveMsa`, 256-shard `RecordHolder`, and L2-tiled OpenMP parallel Felsenstein ancestral ML |
 | `dropin/halAppendCactusSubtree` | `components/chal` (`M1`) | Zero-HDF5 parallel `.c2h` + `.fa` $\rightarrow$ `.chal` columnar subtree builder & incremental appender |
 | `dropin/halAppendSubtree` | `components/chal` (`M1`) | Zero-HDF5 `.chal` subtree stitcher (`--merge` & `--bridgeFile`) for `cactus-prepare` workflows |
 | `dropin/hal2maf` (`bin/chal2maf`) | `components/chal` (`M1`) | OpenMP 3-phase parallel Interval-Run `.maf` exporter (`100%` byte-identical to stock `hal2maf`) |

@@ -11,6 +11,7 @@
 
 struct _group {
     void *flowerOrChain;
+    Flower *nestedFlower;
 	Link *nLink;
 	Name name;
 	End *firstEnd; // If a link, this becomes the 5end and the second is the 3end in the chain

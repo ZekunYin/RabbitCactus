@@ -8,45 +8,107 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <inttypes.h>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 #include "cactus.h"
 #include "sonLib.h"
 #include "recursiveThreadBuilder.h"
 
+#define RH_NUM_SHARDS 256
+
+typedef struct {
+    stHash *map;
+#if defined(_OPENMP)
+    omp_lock_t lock;
+#endif
+    char pad[64];
+} RhShard;
+
+struct _recordHolder {
+    RhShard shards[RH_NUM_SHARDS];
+};
+
+static inline uint32_t rhShardIndex(Name name) {
+    uint64_t h = (uint64_t)name * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 33;
+    return (uint32_t)(h & (RH_NUM_SHARDS - 1));
+}
+
 RecordHolder *recordHolder_construct() {
-    return stHash_construct2(NULL, free);
+    RecordHolder *rh = st_calloc(1, sizeof(RecordHolder));
+    for (int s = 0; s < RH_NUM_SHARDS; s++) {
+        rh->shards[s].map = stHash_construct2(NULL, free);
+#if defined(_OPENMP)
+        omp_init_lock(&(rh->shards[s].lock));
+#endif
+    }
+    return rh;
 }
 
 void recordHolder_destruct(RecordHolder *rh) {
-    stHash_destruct(rh);
+    for (int s = 0; s < RH_NUM_SHARDS; s++) {
+        stHash_destruct(rh->shards[s].map);
+#if defined(_OPENMP)
+        omp_destroy_lock(&(rh->shards[s].lock));
+#endif
+    }
+    free(rh);
 }
 
 int64_t recordHolder_size(RecordHolder *rh) {
-    return stHash_size(rh);
+    int64_t total = 0;
+    for (int s = 0; s < RH_NUM_SHARDS; s++) {
+        total += stHash_size(rh->shards[s].map);
+    }
+    return total;
 }
 
 static void recordHolder_add(RecordHolder *rh, Name name, char *string) {
-    assert(stHash_search(rh, (void *)name) == NULL);
-    stHash_insert(rh, (void *)name, string);
+    RhShard *sh = &rh->shards[rhShardIndex(name)];
+#if defined(_OPENMP)
+    omp_set_lock(&(sh->lock));
+#endif
+    assert(stHash_search(sh->map, (void *)name) == NULL);
+    stHash_insert(sh->map, (void *)name, string);
+#if defined(_OPENMP)
+    omp_unset_lock(&(sh->lock));
+#endif
 }
 
 static char *recordHolder_remove(RecordHolder *rh, Name name) {
-    char *string = stHash_remove(rh, (void *)name);
+    RhShard *sh = &rh->shards[rhShardIndex(name)];
+#if defined(_OPENMP)
+    omp_set_lock(&(sh->lock));
+#endif
+    char *string = stHash_remove(sh->map, (void *)name);
+#if defined(_OPENMP)
+    omp_unset_lock(&(sh->lock));
+#endif
     return string;
 }
 
+char *recordHolder_take(RecordHolder *rh, Name name) {
+    return recordHolder_remove(rh, name);
+}
+
 void recordHolder_transferAll(RecordHolder *rhToAddTo, RecordHolder *rhToAdd) {
-    stHashIterator *it = stHash_getIterator(rhToAdd);
-    void *name;
-    while((name = stHash_getNext(it)) != NULL) {
-        char *string = stHash_remove(rhToAdd, name);
-        assert(string != NULL);
-        assert(stHash_search(rhToAddTo, name) == NULL);
-        stHash_insert(rhToAddTo, name, string);
+    for (int s = 0; s < RH_NUM_SHARDS; s++) {
+        stHash *src = rhToAdd->shards[s].map;
+        if (stHash_size(src) > 0) {
+            stHashIterator *it = stHash_getIterator(src);
+            void *name;
+            while ((name = stHash_getNext(it)) != NULL) {
+                char *string = stHash_remove(src, name);
+                assert(string != NULL);
+                recordHolder_add(rhToAddTo, (Name)name, string);
+            }
+            stHash_destructIterator(it);
+        }
     }
-    stHash_destructIterator(it);
-    assert(stHash_size(rhToAdd) == 0);
-    stHash_destruct(rhToAdd);
+    assert(recordHolder_size(rhToAdd) == 0);
+    recordHolder_destruct(rhToAdd);
 }
 
 static void cacheNonNestedRecords(RecordHolder *rh, stList *caps, char *(*segmentWriteFn)(Segment *, void *),
@@ -171,26 +233,76 @@ static char *getThread(RecordHolder *rh, Cap *startCap, bool deleteUsedRecords) 
     /*
      * Iterate through, first calculating the length of the final record, then concatenating the results.
      */
+    (void)deleteUsedRecords;
     Cap *cap = startCap;
-    stList *strings = stList_construct3(0, free);
-    while (1) { //Calculate the size of the entries in the DB that represent the thread.
+    char *stackPtrs[64];
+    size_t stackLens[64];
+    char **ptrs = stackPtrs;
+    size_t *lens = stackLens;
+    size_t count = 0, capItems = 64, totalLen = 0;
+
+    while (1) {
         char *s = recordHolder_remove(rh, cap_getName(cap));
         assert(s != NULL);
-        stList_append(strings, s);
+        size_t sl = strlen(s);
+        if (count == capItems) {
+            capItems *= 2;
+            if (ptrs == stackPtrs) {
+                ptrs = st_malloc(capItems * sizeof(char *));
+                lens = st_malloc(capItems * sizeof(size_t));
+                memcpy(ptrs, stackPtrs, count * sizeof(char *));
+                memcpy(lens, stackLens, count * sizeof(size_t));
+            } else {
+                ptrs = st_realloc(ptrs, capItems * sizeof(char *));
+                lens = st_realloc(lens, capItems * sizeof(size_t));
+            }
+        }
+        ptrs[count] = s;
+        lens[count] = sl;
+        totalLen += sl;
+        count++;
 
         Cap *adjacentCap = cap_getAdjacency(cap);
         assert(adjacentCap != NULL);
-
         if ((cap = cap_getOtherSegmentCap(adjacentCap)) == NULL) {
             break;
         }
         s = recordHolder_remove(rh, segment_getName(cap_getSegment(adjacentCap)));
         assert(s != NULL);
-        stList_append(strings, s);
+        sl = strlen(s);
+        if (count == capItems) {
+            capItems *= 2;
+            if (ptrs == stackPtrs) {
+                ptrs = st_malloc(capItems * sizeof(char *));
+                lens = st_malloc(capItems * sizeof(size_t));
+                memcpy(ptrs, stackPtrs, count * sizeof(char *));
+                memcpy(lens, stackLens, count * sizeof(size_t));
+            } else {
+                ptrs = st_realloc(ptrs, capItems * sizeof(char *));
+                lens = st_realloc(lens, capItems * sizeof(size_t));
+            }
+        }
+        ptrs[count] = s;
+        lens[count] = sl;
+        totalLen += sl;
+        count++;
     }
-    char *string = stString_join2("", strings);
-    stList_destruct(strings);
-    return string;
+
+    char *out = st_malloc(totalLen + 1);
+    char *dst = out;
+    for (size_t i = 0; i < count; i++) {
+        if (lens[i] > 0) {
+            memcpy(dst, ptrs[i], lens[i]);
+            dst += lens[i];
+        }
+        free(ptrs[i]);
+    }
+    *dst = '\0';
+    if (ptrs != stackPtrs) {
+        free(ptrs);
+        free(lens);
+    }
+    return out;
 }
 
 void buildRecursiveThreads(stKVDatabase *database, stList *caps, char *(*segmentWriteFn)(Segment *, void *),
@@ -243,24 +355,114 @@ stList *buildRecursiveThreadsInList(stKVDatabase *database, stList *caps, char *
     return threadStrings;
 }
 
+static char *buildSingleThreadDirectNoDb(RecordHolder *rh, Cap *startCap,
+        char *(*segmentWriteFn)(Segment *, void *),
+        char *(*terminalAdjacencyWriteFn)(Cap *, void *), void *extraArg) {
+    Cap *cap = startCap;
+    char *stackPtrs[64];
+    size_t stackLens[64];
+    char **ptrs = stackPtrs;
+    size_t *lens = stackLens;
+    size_t count = 0, capItems = 64, totalLen = 0;
+
+    while (1) {
+        Cap *adjacentCap = cap_getAdjacency(cap);
+        assert(adjacentCap != NULL);
+        Group *group = end_getGroup(cap_getEnd(cap));
+        assert(group != NULL);
+        char *s = group_isLeaf(group)
+                ? terminalAdjacencyWriteFn(cap, extraArg)
+                : recordHolder_remove(rh, cap_getName(cap));
+        assert(s != NULL);
+        size_t sl = strlen(s);
+        if (count == capItems) {
+            capItems *= 2;
+            if (ptrs == stackPtrs) {
+                ptrs = st_malloc(capItems * sizeof(char *));
+                lens = st_malloc(capItems * sizeof(size_t));
+                memcpy(ptrs, stackPtrs, count * sizeof(char *));
+                memcpy(lens, stackLens, count * sizeof(size_t));
+            } else {
+                ptrs = st_realloc(ptrs, capItems * sizeof(char *));
+                lens = st_realloc(lens, capItems * sizeof(size_t));
+            }
+        }
+        ptrs[count] = s;
+        lens[count] = sl;
+        totalLen += sl;
+        count++;
+
+        if ((cap = cap_getOtherSegmentCap(adjacentCap)) == NULL) {
+            break;
+        }
+        s = segmentWriteFn(cap_getSegment(adjacentCap), extraArg);
+        assert(s != NULL);
+        sl = strlen(s);
+        if (count == capItems) {
+            capItems *= 2;
+            if (ptrs == stackPtrs) {
+                ptrs = st_malloc(capItems * sizeof(char *));
+                lens = st_malloc(capItems * sizeof(size_t));
+                memcpy(ptrs, stackPtrs, count * sizeof(char *));
+                memcpy(lens, stackLens, count * sizeof(size_t));
+            } else {
+                ptrs = st_realloc(ptrs, capItems * sizeof(char *));
+                lens = st_realloc(lens, capItems * sizeof(size_t));
+            }
+        }
+        ptrs[count] = s;
+        lens[count] = sl;
+        totalLen += sl;
+        count++;
+    }
+
+    char *out = st_malloc(totalLen + 1);
+    char *dst = out;
+    for (size_t i = 0; i < count; i++) {
+        if (lens[i] > 0) {
+            memcpy(dst, ptrs[i], lens[i]);
+            dst += lens[i];
+        }
+        free(ptrs[i]);
+    }
+    *dst = '\0';
+    if (ptrs != stackPtrs) {
+        free(ptrs);
+        free(lens);
+    }
+    return out;
+}
+
 void buildRecursiveThreadsNoDb(RecordHolder *rh, stList *caps, char *(*segmentWriteFn)(Segment *, void *),
                                char *(*terminalAdjacencyWriteFn)(Cap *, void *), void *extraArg) {
-    //Cache records
-    cacheNonNestedRecords(rh, caps, segmentWriteFn, terminalAdjacencyWriteFn, extraArg);
-
-    //Build new threads and add to cache
-    for (int64_t i = 0; i < stList_length(caps); i++) {
+    int64_t nCaps = stList_length(caps);
+    if (nCaps == 0) {
+        return;
+    }
+    char *stackOut[32];
+    char **built = (nCaps <= 32) ? stackOut : st_malloc((size_t)nCaps * sizeof(char *));
+    for (int64_t i = 0; i < nCaps; i++) {
         Cap *cap = stList_get(caps, i);
-        char *string = getThread(rh, cap, 1);
-        assert(string != NULL);
-        recordHolder_add(rh, cap_getName(cap), string);
+        built[i] = buildSingleThreadDirectNoDb(rh, cap, segmentWriteFn, terminalAdjacencyWriteFn, extraArg);
+    }
+    for (int64_t i = 0; i < nCaps; i++) {
+        Cap *cap = stList_get(caps, i);
+        recordHolder_add(rh, cap_getName(cap), built[i]);
+    }
+    if (built != stackOut) {
+        free(built);
     }
 }
 
 stList *buildRecursiveThreadsInListNoDb(RecordHolder *rh, stList *caps, char *(*segmentWriteFn)(Segment *, void *),
                                         char *(*terminalAdjacencyWriteFn)(Cap *, void *), void *extraArg) {
-    cacheNonNestedRecords(rh, caps, segmentWriteFn, terminalAdjacencyWriteFn, extraArg);
-    return buildRecursiveThreadsInListP(rh, caps, 1);
+    int64_t nCaps = stList_length(caps);
+    stList *threadStrings = stList_construct3(nCaps, free);
+    for (int64_t i = 0; i < nCaps; i++) {
+        Cap *cap = stList_get(caps, i);
+        stList_set(threadStrings, i, buildSingleThreadDirectNoDb(rh, cap, segmentWriteFn, terminalAdjacencyWriteFn, extraArg));
+    }
+    return threadStrings;
 }
 
 

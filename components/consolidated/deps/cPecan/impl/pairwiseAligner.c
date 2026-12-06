@@ -782,6 +782,9 @@ static void diagonalCalculationExpectations(StateMachine *sM, int64_t xay, DpMat
 #define PAIR_HMM_X86_AVX2
 #include <immintrin.h>
 #endif
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#define PAIR_HMM_X86_AVX512
+#endif
 #endif
 
 #define PAIR_HMM_MAX_STATES 5
@@ -799,6 +802,7 @@ typedef struct _pairHmm {
     int64_t type[PAIR_HMM_MAX_STATES]; // what a state emits: a match, a gap in y (x only) or a gap in x (y only)
     double t[PAIR_HMM_MAX_STATES][PAIR_HMM_MAX_STATES]; // transition probabilities, [from][to]
     double eMatch[SYMBOL_NUMBER * SYMBOL_NUMBER], eGapX[SYMBOL_NUMBER], eGapY[SYMBOL_NUMBER];
+    bool uniformGapX, uniformGapY; // A/C/G/T emit identical value on this side
     double start[PAIR_HMM_MAX_STATES], raggedStart[PAIR_HMM_MAX_STATES];
     double end[PAIR_HMM_MAX_STATES], raggedEnd[PAIR_HMM_MAX_STATES];
     PairHmmTerms into[PAIR_HMM_MAX_STATES], outOf[PAIR_HMM_MAX_STATES]; // t, sparse, by destination and by source
@@ -894,6 +898,9 @@ static void pairHmm_construct(PairHmm *hmm, StateMachine *sM) {
     for (int64_t i = 0; i < SYMBOL_NUMBER; i++) {
         hmm->ok = hmm->ok && hmm->eGapX[i] >= 0.0 && hmm->eGapY[i] >= 0.0;
     }
+    size_t ordinaryBytes = (SYMBOL_NUMBER_NO_N - 1) * sizeof(double);
+    hmm->uniformGapX = memcmp(hmm->eGapX, hmm->eGapX + 1, ordinaryBytes) == 0;
+    hmm->uniformGapY = memcmp(hmm->eGapY, hmm->eGapY + 1, ordinaryBytes) == 0;
     for (int64_t s = 0; s < hmm->stateNumber; s++) {
         hmm->into[s].number = 0;
         hmm->outOf[s].number = 0;
@@ -999,13 +1006,86 @@ static FastDiagonal *fastForward_add(FastForward *f, Diagonal diagonal, int64_t 
 }
 
 /*
+ * Thread-local reusable DP workspace so hundreds of thousands of pairwise alignments
+ * reuse per-thread buffers instead of hammering malloc/free and kernel page faults.
+ */
+#define FAST_TL_MAX_RETAIN_BYTES (32 * 1024 * 1024)
+
+typedef struct {
+    Diagonal *bandDiags;      size_t bandDiagsCap;
+    FastChunk *chunks;        size_t chunksCap;
+    FastDiagonal *fwdDiags;   size_t fwdDiagsCap;
+    double *cells;            size_t cellsCap;
+    double *block;            size_t blockCap;
+    double *work;             size_t workCap;
+    uint8_t *symBuf;          size_t symBufCap;
+} FastTlDpArena;
+
+static __thread FastTlDpArena g_tlDpArena = {0};
+
+static inline void *fastTl_ensure(void **ptr, size_t *capBytes, size_t needBytes) {
+    if (needBytes == 0) needBytes = 64;
+    if (*capBytes < needBytes) {
+        size_t newCap = *capBytes ? *capBytes : 4096;
+        while (newCap < needBytes) newCap *= 2;
+        *ptr = st_realloc(*ptr, newCap);
+        *capBytes = newCap;
+    }
+    return *ptr;
+}
+
+static inline void fastTl_trim(void **ptr, size_t *capBytes) {
+    if (*capBytes > FAST_TL_MAX_RETAIN_BYTES) {
+        free(*ptr);
+        *ptr = NULL;
+        *capBytes = 0;
+    }
+}
+
+static void band_fillInto(Band *band, Diagonal *diagsBuf, stList *anchorPairs, int64_t lX, int64_t lY,
+                          int64_t fixedExpansion, bool dynamicExpansion) {
+    band->diagonals = diagsBuf;
+    band->lXalY = lX + lY;
+    int64_t anchorPairIndex = 0;
+    int64_t xay = 0;
+    int64_t pxay = 0, pxmy = 0;
+    int64_t nxay = 0, nxmy = 0;
+    int64_t xL = 0, yL = 0, xU = 0, yU = 0;
+    int64_t expansion = dynamicExpansion ? 0 : fixedExpansion;
+
+    while (xay <= band->lXalY) {
+        band->diagonals[xay] = band_setCurrentDiagonal(xay, xL, yL, xU, yU);
+        if (nxay == xay++) {
+            pxay = nxay;
+            pxmy = nxmy;
+            int64_t x = lX, y = lY;
+            if (anchorPairIndex < stList_length(anchorPairs)) {
+                stIntTuple *anchorPair = stList_get(anchorPairs, anchorPairIndex++);
+                x = stIntTuple_get(anchorPair, 0) + 1;
+                y = stIntTuple_get(anchorPair, 1) + 1;
+                if (dynamicExpansion) {
+                    expansion = stIntTuple_get(anchorPair, 2);
+                }
+            }
+            nxay = x + y;
+            nxmy = x - y;
+            xL = band_boundCoordinate(diagonal_getXCoordinate(pxay, pxmy - expansion), lX);
+            yL = band_boundCoordinate(diagonal_getYCoordinate(nxay, nxmy - expansion), lY);
+            xU = band_boundCoordinate(diagonal_getXCoordinate(nxay, nxmy + expansion), lX);
+            yU = band_boundCoordinate(diagonal_getYCoordinate(pxay, pxmy + expansion), lY);
+        }
+    }
+}
+
+/*
  * Plans the chunks.  Where the tracebacks fall depends only on the band, so the chunks, and so
  * the buffers they need, are known before any dp is done: nothing is grown as the dp goes.
  */
-static FastChunk *fastForward_construct(FastForward *f, Band *band, int64_t diagonalNumber, int64_t stateNumber,
-                                        PairwiseAlignmentParameters *p, int64_t *chunkNumber) {
-    int64_t chunkCapacity = 16;
-    FastChunk *chunks = st_malloc(sizeof(FastChunk) * chunkCapacity);
+static FastChunk *fastForward_constructTl(FastForward *f, Band *band, int64_t diagonalNumber, int64_t stateNumber,
+                                          PairwiseAlignmentParameters *p, int64_t *chunkNumber, int64_t *outMaxWidth) {
+    FastTlDpArena *tl = &g_tlDpArena;
+    int64_t chunkCapacity = 64;
+    FastChunk *chunks = fastTl_ensure((void **)&tl->chunks, &tl->chunksCap, sizeof(FastChunk) * (size_t)chunkCapacity);
     *chunkNumber = 0;
     int64_t maxDiagonals = 1, maxCells = 1, maxBlockCells = 1, maxWidth = 1;
     int64_t tracedBackTo = 0, previousEnd = 0;
@@ -1040,36 +1120,25 @@ static FastChunk *fastForward_construct(FastForward *f, Band *band, int64_t diag
         maxDiagonals = c.end - c.tracedBackTo + 1 > maxDiagonals ? c.end - c.tracedBackTo + 1 : maxDiagonals;
         if (*chunkNumber == chunkCapacity) {
             chunkCapacity *= 2;
-            chunks = st_realloc(chunks, sizeof(FastChunk) * chunkCapacity);
+            chunks = fastTl_ensure((void **)&tl->chunks, &tl->chunksCap, sizeof(FastChunk) * (size_t)chunkCapacity);
         }
         chunks[(*chunkNumber)++] = c;
         tracedBackTo = c.tracedBackFrom;
         previousEnd = xay;
     }
     f->capacity = maxDiagonals + 1;
-    f->diagonals = st_malloc(sizeof(FastDiagonal) * f->capacity);
+    f->diagonals = fastTl_ensure((void **)&tl->fwdDiags, &tl->fwdDiagsCap, sizeof(FastDiagonal) * (size_t)f->capacity);
     f->cellsCapacity = maxCells * stateNumber;
-    f->cells = st_malloc(sizeof(double) * f->cellsCapacity);
-    for (int64_t i = 0; i < 3; i++) {
-        f->ring[i] = st_malloc(sizeof(double) * maxWidth * stateNumber);
-    }
+    f->cells = fastTl_ensure((void **)&tl->cells, &tl->cellsCap, sizeof(double) * (size_t)f->cellsCapacity);
     f->blockCellsCapacity = maxBlockCells * stateNumber;
-    f->block = st_malloc(sizeof(double) * f->blockCellsCapacity);
+    f->block = fastTl_ensure((void **)&tl->block, &tl->blockCap, sizeof(double) * (size_t)f->blockCellsCapacity);
     f->blockStart = -1;
     f->blockCellsLength = 0;
     f->base = 0;
     f->length = 0;
     f->cellsLength = 0;
+    *outMaxWidth = maxWidth;
     return chunks;
-}
-
-static void fastForward_destruct(FastForward *f) {
-    free(f->diagonals);
-    free(f->cells);
-    for (int64_t i = 0; i < 3; i++) {
-        free(f->ring[i]);
-    }
-    free(f->block);
 }
 
 /*
@@ -1178,9 +1247,9 @@ static double fastSum(double *restrict out, const double *restrict em, const dou
     return max;
 }
 
-static void fastZero(double *restrict out, int64_t n) {
-    for (int64_t i = 0; i < n; i++) {
-        out[i] = 0.0;
+static inline void fastZero(double *restrict out, int64_t n) {
+    if (n > 0) {
+        memset(out, 0, (size_t)n * sizeof(double));
     }
 }
 
@@ -1223,10 +1292,52 @@ static void fastDiagonal_emissions(PairHmm *hmm, int64_t type, FastSymbols *symb
                                    int64_t x0, int64_t y0, int64_t lo, int64_t hi, double scale, double *restrict em) {
     double *restrict e = em + lo;
     int64_t n = hi - lo, i = 0;
-    // Only the sequences the type emits are read: at the edge of the matrix the other one's index
-    // is off its end.  cX[i] is X[x0 - 1 + lo + i] and cY[i] is Y[y0 - 1 - lo - i].
     const uint8_t *restrict cX = type != PAIR_HMM_GAP_Y ? symbols->x + (x0 - 1 + lo) : NULL;
     const uint8_t *restrict cY = type != PAIR_HMM_GAP_X ? symbols->yReversed + (symbols->lY - y0 + lo) : NULL;
+
+    if ((type == PAIR_HMM_GAP_X && hmm->uniformGapX) || (type == PAIR_HMM_GAP_Y && hmm->uniformGapY)) {
+        const uint8_t *restrict codes = type == PAIR_HMM_GAP_X ? cX : cY;
+        const double *gap = type == PAIR_HMM_GAP_X ? hmm->eGapX : hmm->eGapY;
+        const double ordinary = gap[0], ambiguous = gap[SYMBOL_NUMBER_NO_N];
+#if defined(PAIR_HMM_X86_AVX512)
+        __m512d vOrd = _mm512_set1_pd(ordinary);
+        __m512d vAmb = _mm512_set1_pd(ambiguous);
+        __m128i vN = _mm_set1_epi8((char)SYMBOL_NUMBER_NO_N);
+        for (; i + 8 <= n; i += 8) {
+            __m128i v8 = _mm_loadl_epi64((const __m128i *)(codes + i));
+            __mmask8 mAmb = (__mmask8)_mm_cmpeq_epi8_mask(v8, vN);
+            _mm512_storeu_pd(e + i, _mm512_mask_blend_pd(mAmb, vOrd, vAmb));
+        }
+#endif
+        #pragma omp simd
+        for (int64_t j = i; j < n; j++) {
+            e[j] = codes[j] == SYMBOL_NUMBER_NO_N ? ambiguous : ordinary;
+        }
+        return;
+    }
+
+#if defined(PAIR_HMM_X86_AVX512)
+    if (type == PAIR_HMM_MATCH && SYMBOL_NUMBER == 5) {
+        /* All 25 entries of hmm->eMatch fit inside 4 ZMM registers: 2-cycle vpermt2pd, zero cache gathers! */
+        __m512d vScale512 = _mm512_set1_pd(scale);
+        __m512d vTab0 = _mm512_loadu_pd(hmm->eMatch + 0);
+        __m512d vTab1 = _mm512_loadu_pd(hmm->eMatch + 8);
+        __m512d vTab2 = _mm512_loadu_pd(hmm->eMatch + 16);
+        __m512d vTab3 = _mm512_set1_pd(hmm->eMatch[24]);
+        __m512i v16 = _mm512_set1_epi64(16);
+        for (; i + 8 <= n; i += 8) {
+            __m512i vx = _mm512_cvtepu8_epi64(_mm_loadl_epi64((const __m128i *)(cX + i)));
+            __m512i vy = _mm512_cvtepu8_epi64(_mm_loadl_epi64((const __m128i *)(cY + i)));
+            /* vx * 5 + vy == (vx << 2) + vx + vy */
+            __m512i vIdx = _mm512_add_epi64(_mm512_add_epi64(_mm512_slli_epi64(vx, 2), vx), vy);
+            __m512d vLo = _mm512_permutex2var_pd(vTab0, vIdx, vTab1);
+            __m512d vHi = _mm512_permutex2var_pd(vTab2, _mm512_sub_epi64(vIdx, v16), vTab3);
+            __mmask8 mHi = _mm512_cmpge_epi64_mask(vIdx, v16);
+            __m512d vEm = _mm512_mask_mov_pd(vLo, mHi, vHi);
+            _mm512_storeu_pd(e + i, _mm512_mul_pd(vEm, vScale512));
+        }
+    }
+#endif
 #if defined(PAIR_HMM_X86_AVX2)
     // Table lookups the compiler will not vectorise on its own
     __m256d vScale = _mm256_set1_pd(scale);
@@ -1335,7 +1446,9 @@ static void fastBackwardDiagonal(PairHmm *hmm, int64_t xay, FastDiagonal *cur, d
                 const double *restrict in = succCells + s * succ->width + shift + lo;
                 double *restrict out = ws + lo;
                 const double *restrict e = em + lo;
-                for (int64_t i = 0; i < hi - lo; i++) {
+                int64_t span = hi - lo;
+                #pragma omp simd
+                for (int64_t i = 0; i < span; i++) {
                     out[i] = e[i] * in[i];
                 }
             }
@@ -1378,8 +1491,48 @@ static void fastPosteriors(StateMachine *sM, int64_t xay, FastDiagonal *fd, cons
         // Matches and gaps in y need x > 0, i.e. i >= 1 - x0; matches and gaps in x need y > 0, i.e. i < y0
         int64_t lo = k != 2 && 1 - x0 > 0 ? 1 - x0 : 0;
         int64_t hi = k != 1 && y0 < w ? y0 : w;
-        const double *f = fCells + states[k] * w, *b = bCells + states[k] * w;
-        for (int64_t i = lo; i < hi; i++) {
+        const double *restrict f = fCells + states[k] * w, *restrict b = bCells + states[k] * w;
+        int64_t i = lo;
+#if defined(PAIR_HMM_X86_AVX512)
+        if (!everyCell) {
+            __m512d vThresh = _mm512_set1_pd(fbThreshold);
+            __m512d vZero = _mm512_setzero_pd();
+            for (; i + 8 <= hi; i += 8) {
+                __m512d vfb = _mm512_mul_pd(_mm512_loadu_pd(f + i), _mm512_loadu_pd(b + i));
+                __mmask8 m = _mm512_cmp_pd_mask(vfb, vThresh, _CMP_GE_OQ) & _mm512_cmp_pd_mask(vfb, vZero, _CMP_GT_OQ);
+                if (__builtin_expect(m != 0, 0)) {
+                    while (m != 0) {
+                        int lane = __builtin_ctz((unsigned int)m);
+                        m &= (uint8_t)(m - 1);
+                        int64_t idx = i + lane;
+                        double fb = f[idx] * b[idx];
+                        addPosteriorProb(x0 + idx, y0 - idx, direct ? fb * norm : exp(log(fb) + logNorm), lists[k], p);
+                    }
+                }
+            }
+        }
+#elif defined(PAIR_HMM_X86_AVX2)
+        if (!everyCell) {
+            __m256d vThresh = _mm256_set1_pd(fbThreshold);
+            __m256d vZero = _mm256_setzero_pd();
+            for (; i + 4 <= hi; i += 4) {
+                __m256d vfb = _mm256_mul_pd(_mm256_loadu_pd(f + i), _mm256_loadu_pd(b + i));
+                __m256d vcmp = _mm256_and_pd(_mm256_cmp_pd(vfb, vThresh, _CMP_GE_OQ),
+                                             _mm256_cmp_pd(vfb, vZero, _CMP_GT_OQ));
+                int m = _mm256_movemask_pd(vcmp);
+                if (__builtin_expect(m != 0, 0)) {
+                    while (m != 0) {
+                        int lane = __builtin_ctz((unsigned int)m);
+                        m &= (m - 1);
+                        int64_t idx = i + lane;
+                        double fb = f[idx] * b[idx];
+                        addPosteriorProb(x0 + idx, y0 - idx, direct ? fb * norm : exp(log(fb) + logNorm), lists[k], p);
+                    }
+                }
+            }
+        }
+#endif
+        for (; i < hi; i++) {
             double fb = f[i] * b[i];
             if (everyCell || (fb >= fbThreshold && fb > 0.0)) {
                 addPosteriorProb(x0 + i, y0 - i, direct ? fb * norm : (fb > 0.0 ? exp(log(fb) + logNorm) : 0.0), lists[k], p);
@@ -1439,26 +1592,47 @@ static bool getPosteriorProbsWithBandingFast(StateMachine *sM, stList *anchorPai
     __asm__ __volatile__("msr fpcr, %0" : : "r"(oldFpcr | (UINT64_C(1) << 24)));
 #endif
 
-    Band *band = p->dynamicAnchorExpansion ? band_constructDynamic(anchorPairs, sX.length, sY.length) :
-                 band_construct(anchorPairs, sX.length, sY.length, p->diagonalExpansion);
-    FastForward fwd;
-    int64_t chunkNumber;
-    FastChunk *chunks = fastForward_construct(&fwd, band, diagonalNumber, ns, p, &chunkNumber);
-    FastSymbols symbols = fastSymbols_construct(sX, sY);
+    FastTlDpArena *tl = &g_tlDpArena;
+    Band bandObj;
+    Band *band = &bandObj;
+    Diagonal *bandDiags = fastTl_ensure((void **)&tl->bandDiags, &tl->bandDiagsCap,
+                                        sizeof(Diagonal) * (size_t)(diagonalNumber + 1));
+    band_fillInto(band, bandDiags, anchorPairs, sX.length, sY.length, p->diagonalExpansion, p->dynamicAnchorExpansion);
 
-    // scratch, sized to the widest diagonal
+    FastForward fwd;
+    int64_t chunkNumber = 0;
     int64_t maxWidth = 1;
-    for (int64_t d = 0; d <= diagonalNumber; d++) {
-        int64_t w = diagonal_getWidth(band->diagonals[d]);
-        maxWidth = w > maxWidth ? w : maxWidth;
+    FastChunk *chunks = fastForward_constructTl(&fwd, band, diagonalNumber, ns, p, &chunkNumber, &maxWidth);
+
+    size_t symNeed = (size_t)(sX.length + sY.length + 16);
+    uint8_t *symBase = fastTl_ensure((void **)&tl->symBuf, &tl->symBufCap, symNeed);
+    FastSymbols symbols;
+    symbols.lX = sX.length;
+    symbols.lY = sY.length;
+    symbols.x = symBase;
+    symbols.yReversed = symBase + sX.length + 8;
+    for (int64_t i = 0; i < sX.length; i++) {
+        symbols.x[i] = (uint8_t) sX.sequence[i];
     }
-    double *em = st_malloc(sizeof(double) * maxWidth);
-    double *scratch = st_malloc(sizeof(double) * maxWidth * ns);
-    FastDiagonal back[3]; // the backward diagonals xay, xay + 1 and xay + 2, round robin
+    for (int64_t i = 0; i < sY.length; i++) {
+        symbols.yReversed[i] = (uint8_t) sY.sequence[sY.length - 1 - i];
+    }
+
+    // Combined scratch allocation: 3*ring + 3*backCells + scratch + em
+    int64_t rowDoubles = ((maxWidth * ns + 7) & ~7LL);
+    int64_t emDoubles = ((maxWidth + 7) & ~7LL);
+    double *work = fastTl_ensure((void **)&tl->work, &tl->workCap,
+                                 sizeof(double) * (size_t)(7 * rowDoubles + emDoubles));
+    for (int64_t i = 0; i < 3; i++) {
+        fwd.ring[i] = work + i * rowDoubles;
+    }
+    FastDiagonal back[3];
     double *backCells[3];
     for (int64_t i = 0; i < 3; i++) {
-        backCells[i] = st_malloc(sizeof(double) * maxWidth * ns);
+        backCells[i] = work + (3 + i) * rowDoubles;
     }
+    double *scratch = work + 6 * rowDoubles;
+    double *em = work + 7 * rowDoubles;
 
     FastDiagonal *d0 = fastForward_add(&fwd, band->diagonals[0], ns, 1);
     for (int64_t s = 0; s < ns; s++) {
@@ -1538,15 +1712,13 @@ static bool getPosteriorProbsWithBandingFast(StateMachine *sM, stList *anchorPai
         }
     }
 
-    free(chunks);
-    fastForward_destruct(&fwd);
-    fastSymbols_destruct(symbols);
-    free(em);
-    free(scratch);
-    for (int64_t i = 0; i < 3; i++) {
-        free(backCells[i]);
-    }
-    band_destruct(band);
+    // Trim any oversized thread-local buffers so peak RSS remains strictly bounded
+    fastTl_trim((void **)&tl->bandDiags, &tl->bandDiagsCap);
+    fastTl_trim((void **)&tl->fwdDiags, &tl->fwdDiagsCap);
+    fastTl_trim((void **)&tl->cells, &tl->cellsCap);
+    fastTl_trim((void **)&tl->block, &tl->blockCap);
+    fastTl_trim((void **)&tl->work, &tl->workCap);
+    fastTl_trim((void **)&tl->symBuf, &tl->symBufCap);
 #if defined(PAIR_HMM_X86_SSE2)
     _mm_setcsr(oldCsr);
 #elif defined(__aarch64__)
@@ -2990,65 +3162,103 @@ typedef struct _seedSequence {
     int32_t *masked; // masked[i] is the number of lower case bases before i
 } SeedSequence;
 
-static SeedSequence seedSequence_construct(const char *s, int64_t l) {
-    SeedSequence seq;
-    seq.codes = st_malloc(l + 1);
-    seq.masked = st_malloc(sizeof(int32_t) * (l + 1));
-    seq.masked[0] = 0;
-    for (int64_t i = 0; i < l; i++) {
-        switch (s[i]) {
-            case 'A': case 'a': seq.codes[i] = 0; break;
-            case 'C': case 'c': seq.codes[i] = 1; break;
-            case 'G': case 'g': seq.codes[i] = 2; break;
-            case 'T': case 't': seq.codes[i] = 3; break;
-            default: seq.codes[i] = 4;
-        }
-        seq.masked[i + 1] = seq.masked[i] + (islower((unsigned char) s[i]) ? 1 : 0);
-    }
-    return seq;
-}
-
-static void seedSequence_destruct(SeedSequence seq) {
-    free(seq.codes);
-    free(seq.masked);
-}
-
-/*
- * The seed word at i, over the seed's care positions.  False if the span has an N, or, when
- * repeat masking, a lower case base.
- */
-static inline bool seed_word(const SeedSequence *seq, int64_t i, bool repeatMask, uint32_t *word) {
-    if (repeatMask && seq->masked[i + SEED_SPAN] != seq->masked[i]) {
-        return 0;
-    }
-    uint32_t w = 0;
-    for (int64_t j = 0; j < SEED_WEIGHT; j++) {
-        uint8_t c = seq->codes[i + seedCare[j]];
-        if (c > 3) {
-            return 0;
-        }
-        w |= ((uint32_t) c) << (2 * j);
-    }
-    *word = w;
-    return 1;
-}
-
 typedef struct _seedEntry {
     uint32_t word;
     int32_t pos;
 } SeedEntry;
 
-static int seedEntry_cmp(const void *a, const void *b) {
-    const SeedEntry *e = a, *f = b;
-    if (e->word != f->word) {
-        return e->word < f->word ? -1 : 1;
-    }
-    return e->pos < f->pos ? -1 : (e->pos > f->pos ? 1 : 0);
-}
-
 typedef struct _seedHsp {
     int64_t x, y, length, score;
 } SeedHsp;
+
+typedef struct {
+    uint8_t *codesBuf;      size_t codesCap;
+    int32_t *maskedBuf;     size_t maskedCap;
+    SeedEntry *entries;     size_t entriesCap;
+    SeedEntry *entriesTmp;  size_t entriesTmpCap;
+    int64_t *bucketStart;   size_t bucketCap;
+    int32_t *diagEnd;       size_t diagEndCap;
+    int64_t *chainWork;     size_t chainWorkCap;
+    SeedHsp *chainOut;      size_t chainOutCap;
+} FastTlSeedArena;
+
+static __thread FastTlSeedArena g_tlSeedArena = {0};
+
+static const uint8_t seedCharToCode[256] = {
+    [0 ... 255] = 4,
+    ['A'] = 0, ['a'] = 0,
+    ['C'] = 1, ['c'] = 1,
+    ['G'] = 2, ['g'] = 2,
+    ['T'] = 3, ['t'] = 3
+};
+
+static void seedSequence_fill(SeedSequence *seq, uint8_t *codes, int32_t *masked, const char *s, int64_t l) {
+    seq->codes = codes;
+    seq->masked = masked;
+    masked[0] = 0;
+    int32_t m = 0;
+    for (int64_t i = 0; i < l; i++) {
+        unsigned char u = (unsigned char)s[i];
+        codes[i] = seedCharToCode[u];
+        m += (u >= 'a' && u <= 'z') ? 1 : 0;
+        masked[i + 1] = m;
+    }
+}
+
+static inline bool seed_word(const SeedSequence *seq, int64_t i, bool repeatMask, uint32_t *word) {
+    if (repeatMask && seq->masked[i + SEED_SPAN] != seq->masked[i]) {
+        return 0;
+    }
+    const uint8_t *c = seq->codes + i;
+    uint8_t c0 = c[0], c1 = c[1], c2 = c[2], c4 = c[4], c7 = c[7], c8 = c[8];
+    uint8_t c11 = c[11], c13 = c[13], c15 = c[15], c16 = c[16], c17 = c[17], c18 = c[18];
+    if (((c0 | c1 | c2 | c4 | c7 | c8 | c11 | c13 | c15 | c16 | c17 | c18) & 4u) != 0) {
+        return 0;
+    }
+    *word = ((uint32_t)c0) | ((uint32_t)c1 << 2) | ((uint32_t)c2 << 4) | ((uint32_t)c4 << 6) |
+            ((uint32_t)c7 << 8) | ((uint32_t)c8 << 10) | ((uint32_t)c11 << 12) | ((uint32_t)c13 << 14) |
+            ((uint32_t)c15 << 16) | ((uint32_t)c16 << 18) | ((uint32_t)c17 << 20) | ((uint32_t)c18 << 22);
+    return 1;
+}
+
+static void seedEntries_sortExact(SeedEntry *entries, SeedEntry *tmp, int64_t n) {
+    if (n <= 1) return;
+    if (n <= 64) {
+        /* Input already has strictly increasing pos, so stable insertion sort on word matches seedEntry_cmp 100%! */
+        for (int64_t i = 1; i < n; i++) {
+            SeedEntry cur = entries[i];
+            int64_t j = i;
+            while (j > 0 && entries[j - 1].word > cur.word) {
+                entries[j] = entries[j - 1];
+                j--;
+            }
+            entries[j] = cur;
+        }
+        return;
+    }
+    /* Exact 2-pass 12-bit stable counting radix sort over 24-bit seed word (pos stays ascending on ties!) */
+    int64_t countLo[4096] = {0};
+    int64_t countHi[4096] = {0};
+    for (int64_t i = 0; i < n; i++) {
+        uint32_t w = entries[i].word;
+        countLo[w & 0xFFFu]++;
+        countHi[(w >> 12) & 0xFFFu]++;
+    }
+    int64_t sumLo = 0, sumHi = 0;
+    for (int b = 0; b < 4096; b++) {
+        int64_t c0 = countLo[b], c1 = countHi[b];
+        countLo[b] = sumLo; sumLo += c0;
+        countHi[b] = sumHi; sumHi += c1;
+    }
+    for (int64_t i = 0; i < n; i++) {
+        uint32_t b = entries[i].word & 0xFFFu;
+        tmp[countLo[b]++] = entries[i];
+    }
+    for (int64_t i = 0; i < n; i++) {
+        uint32_t b = (tmp[i].word >> 12) & 0xFFFu;
+        entries[countHi[b]++] = tmp[i];
+    }
+}
 
 /*
  * Extends a seed hit at (x, y) both ways along its diagonal, stopping each way once the score
@@ -3090,8 +3300,9 @@ static SeedHsp *seed_getHsps(SeedSequence *sX, int64_t x0, int64_t x1, SeedSeque
     if (lX < SEED_SPAN || lY < SEED_SPAN) {
         return NULL;
     }
-    // Index the words of Y, sorted, with a table of where each bucket of leading word bits starts
-    SeedEntry *entries = st_malloc(sizeof(SeedEntry) * (lY - SEED_SPAN + 1));
+    FastTlSeedArena *tl = &g_tlSeedArena;
+    size_t maxEntries = (size_t)(lY - SEED_SPAN + 1);
+    SeedEntry *entries = fastTl_ensure((void **)&tl->entries, &tl->entriesCap, sizeof(SeedEntry) * maxEntries);
     int64_t entryNumber = 0;
     for (int64_t y = y0; y <= y1 - SEED_SPAN; y++) {
         uint32_t w;
@@ -3100,13 +3311,18 @@ static SeedHsp *seed_getHsps(SeedSequence *sX, int64_t x0, int64_t x1, SeedSeque
             entries[entryNumber++].pos = (int32_t) y;
         }
     }
-    qsort(entries, entryNumber, sizeof(SeedEntry), seedEntry_cmp);
+    SeedEntry *entriesTmp = entryNumber > 64
+        ? fastTl_ensure((void **)&tl->entriesTmp, &tl->entriesTmpCap, sizeof(SeedEntry) * (size_t)entryNumber)
+        : NULL;
+    seedEntries_sortExact(entries, entriesTmp, entryNumber);
+
     int64_t bucketBits = 4;
     while (bucketBits < 20 && ((int64_t) 1 << bucketBits) < entryNumber) {
         bucketBits++;
     }
     int64_t shift = 2 * SEED_WEIGHT - bucketBits;
-    int64_t *bucketStart = st_malloc(sizeof(int64_t) * (((int64_t) 1 << bucketBits) + 1));
+    int64_t *bucketStart = fastTl_ensure((void **)&tl->bucketStart, &tl->bucketCap,
+                                         sizeof(int64_t) * (size_t)(((int64_t) 1 << bucketBits) + 1));
     for (int64_t b = 0, e = 0; b <= ((int64_t) 1 << bucketBits); b++) {
         while (e < entryNumber && (int64_t) (entries[e].word >> shift) < b) {
             e++;
@@ -3114,9 +3330,7 @@ static SeedHsp *seed_getHsps(SeedSequence *sX, int64_t x0, int64_t x1, SeedSeque
         bucketStart[b] = e;
     }
 
-    // Walk X, looking up each word and the words one transition away from it.  A hit on a
-    // diagonal already extended past it is part of an HSP that has been found.
-    int32_t *diagonalEnd = st_malloc(sizeof(int32_t) * (lX + lY));
+    int32_t *diagonalEnd = fastTl_ensure((void **)&tl->diagEnd, &tl->diagEndCap, sizeof(int32_t) * (size_t)(lX + lY));
     for (int64_t i = 0; i < lX + lY; i++) {
         diagonalEnd[i] = INT32_MIN;
     }
@@ -3128,10 +3342,20 @@ static SeedHsp *seed_getHsps(SeedSequence *sX, int64_t x0, int64_t x1, SeedSeque
             continue;
         }
         for (int64_t v = 0; v <= SEED_WEIGHT; v++) {
-            uint32_t w2 = v == 0 ? w : w ^ (2u << (2 * (v - 1))); // A<->G and C<->T are the same bit flip
+            uint32_t w2 = v == 0 ? w : w ^ (2u << (2 * (v - 1)));
             int64_t b = w2 >> shift, lo = bucketStart[b], hi = bucketStart[b + 1];
-            while (lo < hi && entries[lo].word < w2) {
-                lo++;
+            if (hi - lo > 8) {
+                int64_t l2 = lo, h2 = hi;
+                while (l2 < h2) {
+                    int64_t mid = (l2 + h2) >> 1;
+                    if (entries[mid].word < w2) l2 = mid + 1;
+                    else h2 = mid;
+                }
+                lo = l2;
+            } else {
+                while (lo < hi && entries[lo].word < w2) {
+                    lo++;
+                }
             }
             int64_t e = lo;
             while (e < hi && entries[e].word == w2) {
@@ -3148,7 +3372,7 @@ static SeedHsp *seed_getHsps(SeedSequence *sX, int64_t x0, int64_t x1, SeedSeque
                 }
                 SeedHsp hsp = seed_extend(sX->codes, x0, x1, sY->codes, y0, y1, x, y, xDrop);
                 diagonalEnd[d] = hsp.x + hsp.length > x + 1 ? (int32_t) (hsp.x + hsp.length) : (int32_t) (x + 1);
-                if (hsp.length > 0 && hsp.score >= threshold) { // a zero-length "HSP", possible only with a threshold of 0, would break the chain's sweep
+                if (hsp.length > 0 && hsp.score >= threshold) {
                     if (*hspNumber == hspCapacity) {
                         hspCapacity *= 2;
                         hsps = st_realloc(hsps, sizeof(SeedHsp) * hspCapacity);
@@ -3158,9 +3382,6 @@ static SeedHsp *seed_getHsps(SeedSequence *sX, int64_t x0, int64_t x1, SeedSeque
             }
         }
     }
-    free(entries);
-    free(bucketStart);
-    free(diagonalEnd);
     return hsps;
 }
 
@@ -3326,14 +3547,22 @@ static void seed_anchorBox(SeedSequence *sX, int64_t x0, int64_t x1, SeedSequenc
 
 stList *getSeedAnchors(const char *sX, const char *sY, int64_t lX, int64_t lY, PairwiseAlignmentParameters *p) {
     stList *anchors = stList_construct3(0, (void (*)(void *)) stIntTuple_destruct);
-    if (lX >= INT32_MAX || lY >= INT32_MAX) { // the index keeps positions in 32 bits; bar never asks for more than a megabase
+    if (lX >= INT32_MAX || lY >= INT32_MAX) {
         st_logCritical("getSeedAnchors: sequences of %" PRIi64 " and %" PRIi64 " bases are too long to anchor\n", lX, lY);
         return anchors;
     }
-    SeedSequence seqX = seedSequence_construct(sX, lX), seqY = seedSequence_construct(sY, lY);
-    // Masked or not by the same rule as the gaps within: repeatMaskMatrixBiggerThanThis
+    FastTlSeedArena *tl = &g_tlSeedArena;
+    uint8_t *codes = fastTl_ensure((void **)&tl->codesBuf, &tl->codesCap, (size_t)(lX + lY + 8));
+    int32_t *masked = fastTl_ensure((void **)&tl->maskedBuf, &tl->maskedCap, sizeof(int32_t) * (size_t)(lX + lY + 8));
+    SeedSequence seqX, seqY;
+    seedSequence_fill(&seqX, codes, masked, sX, lX);
+    seedSequence_fill(&seqY, codes + lX + 2, masked + lX + 2, sY, lY);
     seed_anchorBox(&seqX, 0, lX, &seqY, 0, lY, p, lX * lY > p->repeatMaskMatrixBiggerThanThis, 0, anchors);
-    seedSequence_destruct(seqX);
-    seedSequence_destruct(seqY);
+    fastTl_trim((void **)&tl->codesBuf, &tl->codesCap);
+    fastTl_trim((void **)&tl->maskedBuf, &tl->maskedCap);
+    fastTl_trim((void **)&tl->entries, &tl->entriesCap);
+    fastTl_trim((void **)&tl->entriesTmp, &tl->entriesTmpCap);
+    fastTl_trim((void **)&tl->bucketStart, &tl->bucketCap);
+    fastTl_trim((void **)&tl->diagEnd, &tl->diagEndCap);
     return anchors;
 }

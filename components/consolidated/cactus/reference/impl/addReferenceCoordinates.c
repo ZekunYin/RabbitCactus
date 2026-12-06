@@ -5,6 +5,11 @@
  */
 
 #include <assert.h>
+#include <ctype.h>
+#include <string.h>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 #include "cactus.h"
 #include "sonLib.h"
 #include "recursiveThreadBuilder.h"
@@ -165,7 +170,7 @@ static void recoverBrokenAdjacencies(Flower *flower, stList *recoveredCaps, Name
             Flower_EndIterator *endIt = flower_getEndIterator(nestedFlower);
             End *childEnd;
             while((childEnd = flower_getNextEnd(endIt)) != NULL) {
-                if(end_isStubEnd(childEnd) && flower_getEnd(flower, end_getName(childEnd)) == NULL) { //We have a thread we need to promote
+                if(!end_isAttached(childEnd) && end_isStubEnd(childEnd) && flower_getEnd(flower, end_getName(childEnd)) == NULL) { //We have a thread we need to promote
                     Cap *childCap = getCapForReferenceEvent(childEnd, referenceEventName); //The cap in the reference
                     assert(childCap != NULL);
                     assert(!end_isAttached(childEnd));
@@ -195,12 +200,14 @@ static char *terminalAdjacencyWriteFn(Cap *cap, void *extraArg) {
 
 static char *segmentWriteFn(Segment *segment, void *extraArg) {
     stTree *phylogeneticTree = extraArg;
-    char *segmentString = getMaximumLikelihoodString(phylogeneticTree, segment_getBlock(segment));
-    //We append a zero to a segment string if it is part of block containing only a reference segment, else we append a 1.
-    //We use these boolean values to determine if a sequence contains only these trivial strings, and is therefore trivial.
-    char *appendedSegmentString = stString_print("%s%c ", segmentString, block_getInstanceNumber(segment_getBlock(segment)) == 1 ? '0' : '1');
-    free(segmentString);
-    return appendedSegmentString;
+    Block *block = segment_getBlock(segment);
+    int64_t L = block_getLength(block);
+    char *appended = st_malloc((size_t)L + 3);
+    computeBlockMLIntoBufferParallel(phylogeneticTree, block, appended, NULL);
+    appended[L] = (block_getInstanceNumber(block) == 1) ? '0' : '1';
+    appended[L + 1] = ' ';
+    appended[L + 2] = '\0';
+    return appended;
 }
 
 /*
@@ -356,6 +363,211 @@ void bottomUp(Flower *flower, stKVDatabase *sequenceDatabase, Name referenceEven
     stList_destruct(caps);
 }
 
+typedef struct {
+    Segment *segment;
+    int64_t colOffset;
+    int64_t sliceLen;
+    char *dst;
+} RootSegTask;
+
+typedef struct {
+    bool isNestedStr;
+    char *nestedStr;
+    size_t len;
+    Segment *segment;
+} ThreadPieceTmp;
+
+static size_t stripNestedThreadInPlace(char *s, bool *outHasNonTrivial) {
+    size_t r = 0, w = 0;
+    while (s[r] != '\0') {
+        while (s[r] != '\0' && isspace((unsigned char)s[r])) {
+            r++;
+        }
+        if (s[r] == '\0') {
+            break;
+        }
+        size_t tokStart = r;
+        while (s[r] != '\0' && !isspace((unsigned char)s[r])) {
+            r++;
+        }
+        size_t tokLen = r - tokStart;
+        assert(tokLen > 1);
+        char flag = s[r - 1];
+        assert(flag == '0' || flag == '1');
+        if (flag == '1') {
+            *outHasNonTrivial = true;
+        }
+        size_t seqLen = tokLen - 1;
+        if (w != tokStart) {
+            memmove(s + w, s + tokStart, seqLen);
+        }
+        w += seqLen;
+    }
+    s[w] = '\0';
+    return w;
+}
+
+static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps, stTree *phylogeneticTree) {
+    int64_t numCaps = stList_length(caps);
+    char **finalStrings = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(char *));
+    int64_t *finalLens = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(int64_t));
+    bool *trivialFlags = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(bool));
+
+    size_t capTasks = 1024, numTasks = 0;
+    RootSegTask *tasks = st_malloc(capTasks * sizeof(RootSegTask));
+
+    size_t capPieces = 256;
+    ThreadPieceTmp *pieces = st_malloc(capPieces * sizeof(ThreadPieceTmp));
+
+    for (int64_t t = 0; t < numCaps; t++) {
+        Cap *cap = stList_get(caps, t);
+        assert(cap_getStrand(cap));
+        assert(!cap_getSide(cap));
+        bool hasNonTrivial = false;
+        size_t numPieces = 0;
+        size_t totalLen = 0;
+
+        while (1) {
+            Cap *adjacentCap = cap_getAdjacency(cap);
+            assert(adjacentCap != NULL);
+            Group *group = end_getGroup(cap_getEnd(cap));
+            assert(group != NULL);
+            if (!group_isLeaf(group)) {
+                char *nested = recordHolder_take(rh, cap_getName(cap));
+                assert(nested != NULL);
+                size_t nl = stripNestedThreadInPlace(nested, &hasNonTrivial);
+                if (nl > 0) {
+                    if (numPieces == capPieces) {
+                        capPieces *= 2;
+                        pieces = st_realloc(pieces, capPieces * sizeof(ThreadPieceTmp));
+                    }
+                    pieces[numPieces].isNestedStr = true;
+                    pieces[numPieces].nestedStr = nested;
+                    pieces[numPieces].len = nl;
+                    pieces[numPieces].segment = NULL;
+                    numPieces++;
+                    totalLen += nl;
+                } else {
+                    free(nested);
+                }
+            }
+            if ((cap = cap_getOtherSegmentCap(adjacentCap)) == NULL) {
+                break;
+            }
+            Segment *seg = cap_getSegment(adjacentCap);
+            Block *blk = segment_getBlock(seg);
+            size_t sl = (size_t)block_getLength(blk);
+            if (block_getInstanceNumber(blk) != 1) {
+                hasNonTrivial = true;
+            }
+            if (numPieces == capPieces) {
+                capPieces *= 2;
+                pieces = st_realloc(pieces, capPieces * sizeof(ThreadPieceTmp));
+            }
+            pieces[numPieces].isNestedStr = false;
+            pieces[numPieces].nestedStr = NULL;
+            pieces[numPieces].len = sl;
+            pieces[numPieces].segment = seg;
+            numPieces++;
+            totalLen += sl;
+        }
+
+        char *buf = st_malloc(totalLen + 1);
+        buf[totalLen] = '\0';
+        size_t off = 0;
+        for (size_t p = 0; p < numPieces; p++) {
+            if (pieces[p].isNestedStr) {
+                memcpy(buf + off, pieces[p].nestedStr, pieces[p].len);
+                free(pieces[p].nestedStr);
+                off += pieces[p].len;
+            } else {
+                enum { ROOT_ML_TILE = 16384 };
+                size_t rem = pieces[p].len;
+                size_t subOff = 0;
+                while (rem > 0) {
+                    size_t chunk = rem > ROOT_ML_TILE ? ROOT_ML_TILE : rem;
+                    if (numTasks == capTasks) {
+                        capTasks *= 2;
+                        tasks = st_realloc(tasks, capTasks * sizeof(RootSegTask));
+                    }
+                    tasks[numTasks].segment = pieces[p].segment;
+                    tasks[numTasks].colOffset = (int64_t)subOff;
+                    tasks[numTasks].sliceLen = (int64_t)chunk;
+                    tasks[numTasks].dst = buf + off + subOff;
+                    numTasks++;
+                    subOff += chunk;
+                    rem -= chunk;
+                }
+                off += pieces[p].len;
+            }
+        }
+        assert(off == totalLen);
+        finalStrings[t] = buf;
+        finalLens[t] = (int64_t)totalLen;
+        trivialFlags[t] = !hasNonTrivial;
+    }
+    free(pieces);
+
+    /* Parallel Felsenstein ML across all root segment tiles! */
+    if (numTasks > 0) {
+        MlBlockTies *tiesArr = st_calloc(numTasks, sizeof(MlBlockTies));
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 8)
+#endif
+        for (int64_t m = 0; m < (int64_t)numTasks; m++) {
+            computeBlockMLSliceIntoBufferParallel(phylogeneticTree,
+                    segment_getBlock(tasks[m].segment),
+                    tasks[m].colOffset, tasks[m].sliceLen,
+                    tasks[m].dst, &tiesArr[m]);
+        }
+        /* Exact deterministic sequential st_random() tie replay! */
+        for (size_t m = 0; m < numTasks; m++) {
+            if (tiesArr[m].numSites > 0 || tiesArr[m].trailingSkips > 0) {
+                resolveBlockMLTiesSequential(tasks[m].dst, &tiesArr[m]);
+            }
+            mlBlockTies_cleanup(&tiesArr[m]);
+        }
+        free(tiesArr);
+    }
+    free(tasks);
+
+    /* Pack all final reference sequences into 2-bit PackedStrings in parallel! */
+    void **packedArr = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(void *));
+    if (numCaps == 1) {
+        packedArr[0] = cactusDisk_packStringRaw(finalStrings[0], finalLens[0]);
+    } else if (numCaps > 1) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+        for (int64_t t = 0; t < numCaps; t++) {
+            packedArr[t] = cactusDisk_packStringRaw(finalStrings[t], finalLens[t]);
+        }
+    }
+
+    /* Register Sequences and assign coordinates in exact deterministic order! */
+    CactusDisk *cactusDisk = flower_getCactusDisk(flower);
+    int64_t nonTrivialSeqIndex = 0, trivialSeqIndex = numCaps;
+    for (int64_t t = 0; t < numCaps; t++) {
+        Cap *cap = stList_get(caps, t);
+        Event *referenceEvent = cap_getEvent(cap);
+        assert(referenceEvent != NULL);
+        int64_t seqIdx = trivialFlags[t] ? trivialSeqIndex++ : nonTrivialSeqIndex++;
+        char *sequenceName = stString_print("%srefChr%" PRIi64 "", event_getHeader(referenceEvent), seqIdx);
+        Sequence *sequence = sequence_constructFromPacked(1, finalLens[t], packedArr[t], sequenceName,
+                referenceEvent, trivialFlags[t], cactusDisk);
+        free(sequenceName);
+        free(finalStrings[t]);
+        int64_t endCoordinate = setCoordinates(flower, sequence, cap, sequence_getStart(sequence) - 1);
+        (void)endCoordinate;
+        assert(endCoordinate == sequence_getLength(sequence) + sequence_getStart(sequence));
+    }
+
+    free(packedArr);
+    free(finalStrings);
+    free(finalLens);
+    free(trivialFlags);
+}
+
 void bottomUpNoDb(Flower *flower, RecordHolder *rh, Name referenceEventName,
               bool isTop, stMatrix *(*generateSubstitutionMatrix)(double)) {
     stList *caps = bottomUp1(flower, referenceEventName, generateSubstitutionMatrix);
@@ -366,9 +578,7 @@ void bottomUpNoDb(Flower *flower, RecordHolder *rh, Name referenceEventName,
                                                   generateSubstitutionMatrix);
 
     if (isTop) {
-        stList *threadStrings = buildRecursiveThreadsInListNoDb(rh, caps, segmentWriteFn,
-                                                            terminalAdjacencyWriteFn, phylogeneticTree);
-        bottomUp2(threadStrings, caps);
+        bottomUpRootParallel(flower, rh, caps, phylogeneticTree);
     } else {
         buildRecursiveThreadsNoDb(rh, caps, segmentWriteFn, terminalAdjacencyWriteFn, phylogeneticTree);
     }

@@ -46,6 +46,7 @@ static Flower *flower_construct3(Name name, CactusDisk *cactusDisk) {
     flower->groups = stList_construct3(0, NULL);
     flower->chains = stList_construct3(0, NULL);
     flower->parentFlowerName = NULL_NAME;
+    flower->parentGroup = NULL;
     flower->cactusDisk = cactusDisk;
     flower->builtBlocks = 0;
     cactusDisk_addFlower(flower->cactusDisk, flower);
@@ -70,8 +71,11 @@ void flower_destruct(Flower *flower, int64_t recursive, bool removeFromParentGro
     Chain *chain;
     Flower *nestedFlower;
 
+    Group *parentGroup = flower_getParentGroup(flower);
+    if (parentGroup != NULL && parentGroup->nestedFlower == flower) {
+        parentGroup->nestedFlower = NULL;
+    }
     if(removeFromParentGroup) {
-        Group *parentGroup = flower_getParentGroup(flower);
         if (parentGroup != NULL) {
             group_setLeaf(parentGroup, 1);
         }
@@ -348,12 +352,16 @@ bool flower_hasParentGroup(Flower *flower) {
 }
 
 Group *flower_getParentGroup(Flower *flower) {
+    if (flower->parentGroup != NULL) {
+        return flower->parentGroup;
+    }
     if (flower->parentFlowerName == NULL_NAME) {
         return NULL;
     }
     Flower *flower2 = cactusDisk_getFlower(flower_getCactusDisk(flower), flower->parentFlowerName);
     assert(flower2 != NULL);
-    return flower_getGroup(flower2, flower_getName(flower));
+    flower->parentGroup = flower_getGroup(flower2, flower_getName(flower));
+    return flower->parentGroup;
 }
 
 Chain *flower_getFirstChain(Flower *flower) {
@@ -693,6 +701,7 @@ void flower_removeGroup(Flower *flower, Group *group) {
 }
 
 void flower_setParentGroup(Flower *flower, Group *group) {
-    flower->parentFlowerName = flower_getName(group_getFlower(group));
+    flower->parentGroup = group;
+    flower->parentFlowerName = group != NULL ? flower_getName(group_getFlower(group)) : NULL_NAME;
 }
 

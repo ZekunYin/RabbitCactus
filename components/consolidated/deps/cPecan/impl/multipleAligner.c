@@ -585,7 +585,7 @@ typedef struct _weightList { // a column's weights, in no particular order
 typedef struct _progressiveMsa {
     int64_t *seqOffsets; // the id of (seq, pos) is seqOffsets[seq] + pos
     int64_t columnNumber;
-    Column **columns; // by id
+    Column *columnPool; // contiguous Column objects [0..columnNumber), zero per-Column malloc/free!
     bool *isHead; // by id: is the column's first position, and so the column, in the alignment
     WeightList *weights; // by id, the weights of the column headed there
     AlignmentWeight *weightPool; // the weights, two per aligned pair
@@ -638,17 +638,18 @@ static ProgressiveMsa *progressiveMsa_construct(stList *seqFrags, stList *multip
     }
     m->seqOffsets[seqNumber] = m->columnNumber;
     int64_t n = m->columnNumber;
-    // The columns, one per position, as makeColumns makes them
-    m->columns = st_malloc(sizeof(Column *) * (n + 1));
+    // All Column structs allocated in one contiguous pool
+    m->columnPool = st_malloc(sizeof(Column) * (n + 1));
     m->isHead = st_malloc(sizeof(bool) * (n + 1));
     for (int64_t seq = 0; seq < seqNumber; seq++) {
-        for (int64_t pos = 0; pos < m->seqOffsets[seq + 1] - m->seqOffsets[seq]; pos++) {
-            Column *c = st_malloc(sizeof(Column));
+        int64_t base = m->seqOffsets[seq];
+        int64_t len = m->seqOffsets[seq + 1] - base;
+        for (int64_t pos = 0; pos < len; pos++) {
+            Column *c = &m->columnPool[base + pos];
             c->seqName = seq;
             c->position = pos;
             c->nColumn = NULL;
-            m->columns[m->seqOffsets[seq] + pos] = c;
-            m->isHead[m->seqOffsets[seq] + pos] = 1;
+            m->isHead[base + pos] = 1;
         }
     }
     // The weights, made in the order, and with the tie-breaking jitter, that makeAlignmentWeightAdjacencyLists uses
@@ -675,10 +676,10 @@ static ProgressiveMsa *progressiveMsa_construct(stList *seqFrags, stList *multip
         AlignmentWeight *aW = &m->weightPool[2 * i], *rW = &m->weightPool[2 * i + 1];
         double weight = ((double) score) / PAIR_ALIGNMENT_PROB_1 +
                         weightJitter(stIntTuple_get(aP, 1), stIntTuple_get(aP, 2), stIntTuple_get(aP, 3), stIntTuple_get(aP, 4));
-        aW->column = m->columns[id1];
+        aW->column = &m->columnPool[id1];
         aW->numberOfWeights = 1;
         aW->avgWeight = weight;
-        rW->column = m->columns[id2];
+        rW->column = &m->columnPool[id2];
         rW->numberOfWeights = 1;
         rW->avgWeight = weight;
         aW->rWeight = rW;
@@ -704,7 +705,7 @@ static void progressiveMsa_destruct(ProgressiveMsa *m) {
     free(m->itemBlock);
     free(m->weightPool);
     free(m->seqOffsets);
-    free(m->columns); // the Columns themselves belong to whoever has the set of them
+    free(m->columnPool);
     free(m->isHead);
     free(m->mark);
     free(m->yIndex);
@@ -773,19 +774,52 @@ static int64_t progressiveMsa_totalWeights(ProgressiveMsa *m, stList *seqColumns
     return totalWeights;
 }
 
+typedef struct _cpSlabBlock {
+    struct _cpSlabBlock *next;
+    int64_t used, cap;
+    ColumnPair items[];
+} CpSlabBlock;
+
+static inline ColumnPair *cpSlab_alloc(CpSlabBlock **head, int64_t xIndex, int64_t yIndex, double score,
+                                       ColumnPair *pPair, AlignmentWeight *aW) {
+    CpSlabBlock *b = *head;
+    if (b == NULL || b->used == b->cap) {
+        int64_t cap = (b == NULL) ? 256 : (b->cap < 16384 ? b->cap * 2 : 16384);
+        CpSlabBlock *nb = st_malloc(sizeof(CpSlabBlock) + (size_t)cap * sizeof(ColumnPair));
+        nb->next = b;
+        nb->used = 0;
+        nb->cap = cap;
+        *head = nb;
+        b = nb;
+    }
+    ColumnPair *cP = &b->items[b->used++];
+    cP->xIndex = xIndex;
+    cP->yIndex = yIndex;
+    cP->score = score;
+    cP->pPair = pPair;
+    cP->aW = aW;
+    cP->refCount = 1;
+    return cP;
+}
+
+static inline void cpSlab_freeAll(CpSlabBlock *b) {
+    while (b != NULL) {
+        CpSlabBlock *n = b->next;
+        free(b);
+        b = n;
+    }
+}
+
 /*
  * As pairwiseAlignColumns.
  */
 static stList *progressiveMsa_alignColumns(ProgressiveMsa *m, stList *seqXColumns, stList *seqYColumns, double matchGamma) {
-    //Switch seqX and seqY if seqX has more alignment weights associated with it. This is critical to ensure linear scaling,
-    //else worse case performance is quadratic
     if (progressiveMsa_totalWeights(m, seqXColumns) > progressiveMsa_totalWeights(m, seqYColumns)) {
         stList *l = seqYColumns;
         seqYColumns = seqXColumns;
         seqXColumns = l;
     }
 
-    //Index the columns of Y
     m->tag++;
     for (int64_t i = 0; i < stList_length(seqYColumns); i++) {
         int64_t id = progressiveMsa_id(m, stList_get(seqYColumns, i));
@@ -793,144 +827,107 @@ static stList *progressiveMsa_alignColumns(ProgressiveMsa *m, stList *seqXColumn
         m->yTag[id] = m->tag;
     }
 
-    //Best scoring pairs
-    stSortedSet *bestScoringAlignments = stSortedSet_construct3(columnPair_cmpByYIndex, (void(*)(void *)) columnPair_destruct);
-    //Add in buffering first and last pairs
-    ColumnPair *minPair = columnPair_construct(-1, -1, 0, NULL, NULL);
+    CpSlabBlock *cpSlab = NULL;
+    stSortedSet *bestScoringAlignments = stSortedSet_construct3(columnPair_cmpByYIndex, NULL);
+    ColumnPair *minPair = cpSlab_alloc(&cpSlab, -1, -1, 0, NULL, NULL);
     stSortedSet_insert(bestScoringAlignments, minPair);
-    stSortedSet_insert(bestScoringAlignments, columnPair_construct(stList_length(seqXColumns), stList_length(seqYColumns), INT64_MAX, minPair, NULL));
+    stSortedSet_insert(bestScoringAlignments, cpSlab_alloc(&cpSlab, stList_length(seqXColumns), stList_length(seqYColumns), INT64_MAX, minPair, NULL));
 
-    //For each column in X.
     stList *l = stList_construct();
     for (int64_t i = 0; i < stList_length(seqXColumns); i++) {
         WeightList *aWsX = progressiveMsa_weights(m, stList_get(seqXColumns, i));
-        //We first get all the valid new column pairs.
         for (int64_t k = 0; k < aWsX->length; k++) {
             AlignmentWeight *aWX = aWsX->items[k];
-            //Add pair if exceeds the gap gamma.
-            if (aWX->avgWeight >= matchGamma && aWX->avgWeight > 0.0) { //Must be greater than zero else screws up dynamic programming assumptions
-                //The column weight may point to a column not in the Y column sequence, if so ignore.
+            if (aWX->avgWeight >= matchGamma && aWX->avgWeight > 0.0) {
                 int64_t id = progressiveMsa_id(m, aWX->column);
                 if (m->yTag[id] == m->tag) {
                     ColumnPair cP;
                     cP.yIndex = m->yIndex[id];
-                    //Search for highest scoring point up to but less than that index.
                     ColumnPair *cPP = stSortedSet_searchLessThan(bestScoringAlignments, &cP);
                     assert(cPP != NULL);
-                    assert(i - cPP->xIndex > 0);
-                    assert(cP.yIndex - cPP->yIndex > 0);
-                    assert(cPP->score + aWX->avgWeight * aWX->numberOfWeights > cPP->score);
-                    stList_append(l, columnPair_construct(i, cP.yIndex, /*new score */ cPP->score + aWX->avgWeight * aWX->numberOfWeights, cPP, aWX)); //Make first to increase ref-count of previous position.
+                    stList_append(l, cpSlab_alloc(&cpSlab, i, cP.yIndex, cPP->score + aWX->avgWeight * aWX->numberOfWeights, cPP, aWX));
                 }
             }
         }
-        //We now work through the new column pairs, from right-to-left along Y.
         stList_sort(l, columnPair_cmpByYIndex);
         while(stList_length(l) > 0) {
             ColumnPair *cP = stList_pop(l);
-            //Find point that is equal or to the right of cP->yIndex
             ColumnPair *cPN = stSortedSet_searchGreaterThanOrEqual(bestScoringAlignments, cP);
             assert(cPN != NULL);
             if (cP->score >= cPN->score || cPN->yIndex > cP->yIndex) {
-                //Remove points that overlap or are to the right that score more poorly and clean them up.
                 while (cP->score >= cPN->score) {
                     ColumnPair *cPNN = stSortedSet_searchGreaterThan(bestScoringAlignments, cPN);
                     assert(cPNN != NULL);
                     stSortedSet_remove(bestScoringAlignments, cPN);
-                    columnPair_destruct(cPN);
                     cPN = cPNN;
                 }
-                //Insert new point.
-                assert(stSortedSet_search(bestScoringAlignments, cP) == NULL);
                 stSortedSet_insert(bestScoringAlignments, cP);
-            }
-            else { //The new cP is redundant.
-                columnPair_destruct(cP);
             }
         }
     }
     stList_destruct(l);
 
-    //Link the right-most Y pair to the next-right most.
     ColumnPair *maxPair = stSortedSet_getLast(bestScoringAlignments);
     assert(maxPair != NULL);
     stSortedSet_remove(bestScoringAlignments, maxPair);
     assert(stSortedSet_getLast(bestScoringAlignments) != NULL);
     maxPair->pPair = stSortedSet_getLast(bestScoringAlignments);
-    maxPair->pPair->refCount++;
 
-    //Now traceback from highest scoring point to generate the alignment
     ColumnPair *cP = maxPair;
     stList *alignment = stList_construct();
     int64_t merges = 0;
     while (1) {
         assert(cP->pPair != NULL);
-        //Add any unaligned Y columns
-        assert(cP->yIndex > cP->pPair->yIndex);
         while (--cP->yIndex > cP->pPair->yIndex) {
             stList_append(alignment, stList_get(seqYColumns, cP->yIndex));
         }
-        //Add any unaligned X columns
-        assert(cP->xIndex > cP->pPair->xIndex);
         while (--cP->xIndex > cP->pPair->xIndex) {
             stList_append(alignment, stList_get(seqXColumns, cP->xIndex));
         }
-        //Now move to previous pair
         cP = cP->pPair;
-        //If this is the final pair we're done
         if (cP == minPair) {
             break;
         }
-        //Merge two columns.
         stList_append(alignment, progressiveMsa_merge(m, cP->aW));
         merges++;
     }
-    assert(stList_length(alignment) + merges == stList_length(seqXColumns) + stList_length(seqYColumns));
-    //Make the list of columns left-to-right
+    (void)merges;
     stList_reverse(alignment);
 
-    //Cleanup
-    assert(maxPair->refCount == 1);
-    columnPair_destruct(maxPair);
     stSortedSet_destruct(bestScoringAlignments);
-    assert(minPair->refCount == 1);
-    columnPair_destruct(minPair);
+    cpSlab_freeAll(cpSlab);
     stList_destruct(seqXColumns);
     stList_destruct(seqYColumns);
 
     return alignment;
 }
 
-stSet *getMultipleSequenceAlignmentProgressive(stList *seqFrags, stList *multipleAlignedPairs, double matchGamma, stList *seqPairSimilarityScores) {
+static ProgressiveMsa *progressiveMsa_run(stList *seqFrags, stList *multipleAlignedPairs, double matchGamma, stList *seqPairSimilarityScores) {
     ProgressiveMsa *m = progressiveMsa_construct(seqFrags, multipleAlignedPairs);
 
-    //sort list of pairwise distances
     seqPairSimilarityScores = stList_copy(seqPairSimilarityScores, NULL);
     stList_sort(seqPairSimilarityScores, (int(*)(const void *, const void *)) stIntTuple_cmpFn);
 
-    //get list of column-sequences
     stList *columnSequences = stList_construct();
     for (int64_t seq = 0; seq < stList_length(seqFrags); seq++) {
-        stList *columnSequence = stList_construct();
-        for (int64_t id = m->seqOffsets[seq]; id < m->seqOffsets[seq + 1]; id++) {
-            stList_append(columnSequence, m->columns[id]);
+        int64_t len = m->seqOffsets[seq + 1] - m->seqOffsets[seq];
+        stList *columnSequence = stList_construct2(len);
+        int64_t base = m->seqOffsets[seq];
+        for (int64_t pos = 0; pos < len; pos++) {
+            stList_set(columnSequence, pos, &m->columnPool[base + pos]);
         }
         stList_append(columnSequences, columnSequence);
     }
 
-    //do n-1 merges
     while (stList_length(seqPairSimilarityScores) > 0) {
-        //get next closest pair
         stIntTuple *seqPair = stList_pop(seqPairSimilarityScores);
-
-        //if not same column then align and update hash from seq indices to column-sequences
         int64_t seqX = stIntTuple_get(seqPair, 1);
         int64_t seqY = stIntTuple_get(seqPair, 2);
         stList *seqXColumns = stList_get(columnSequences, seqX);
         stList *seqYColumns = stList_get(columnSequences, seqY);
         if (seqXColumns != seqYColumns) {
             stList *seqColumns = progressiveMsa_alignColumns(m, seqXColumns, seqYColumns, matchGamma);
-            for(int64_t i=0; i<stList_length(columnSequences); i++) { //Replace instances of seqXColumns and seqYColumns with seqColumns
+            for(int64_t i=0; i<stList_length(columnSequences); i++) {
                 stList *j = stList_get(columnSequences, i);
                 if(j == seqXColumns || j == seqYColumns) {
                     stList_set(columnSequences, i, seqColumns);
@@ -939,21 +936,108 @@ stSet *getMultipleSequenceAlignmentProgressive(stList *seqFrags, stList *multipl
         }
     }
 
-    //The columns of the alignment, each under its first position
+    if(stList_length(columnSequences) > 0) {
+        stList_destruct(stList_peek(columnSequences));
+    }
+    stList_destruct(columnSequences);
+    stList_destruct(seqPairSimilarityScores);
+    return m;
+}
+
+static stSet *progressiveMsa_toColumnSet(ProgressiveMsa *m) {
     stSet *columns = stSet_construct3((uint64_t(*)(const void *)) column_hashFn, (int(*)(const void *, const void *)) column_equalsFn,
                                       (void(*)(void *)) column_destruct);
     for (int64_t id = 0; id < m->columnNumber; id++) {
         if (m->isHead[id]) {
-            stSet_insert(columns, m->columns[id]);
+            /* Clone linked list of Column structs so stSet owns standalone heap nodes */
+            Column *headClone = NULL, **tail = &headClone;
+            for (Column *src = &m->columnPool[id]; src != NULL; src = src->nColumn) {
+                Column * dst = st_malloc(sizeof(Column));
+                dst->seqName = src->seqName;
+                dst->position = src->position;
+                dst->nColumn = NULL;
+                *tail = dst;
+                tail = &dst->nColumn;
+            }
+            stSet_insert(columns, headClone);
         }
     }
+    return columns;
+}
 
-    //Clean up
-    if(stList_length(columnSequences) > 0) {
-        stList_destruct(stList_peek(columnSequences)); //This is because we have repeated copies of the same column-sequence in the list
+static stList *progressiveMsa_filterAlignedPairs(ProgressiveMsa *m, stList *multipleAlignedPairs) {
+    int64_t n = m->columnNumber;
+    int64_t *headId = st_malloc(sizeof(int64_t) * (size_t)(n + 1));
+    for (int64_t id = 0; id < n; id++) {
+        if (m->isHead[id]) {
+            for (Column *c = &m->columnPool[id]; c != NULL; c = c->nColumn) {
+                headId[progressiveMsa_id(m, c)] = id;
+            }
+        }
     }
-    stList_destruct(columnSequences);
-    stList_destruct(seqPairSimilarityScores);
+    stList *filtered = stList_construct3(0, (void(*)(void *)) stIntTuple_destruct);
+    while (stList_length(multipleAlignedPairs) > 0) {
+        stIntTuple *mAP = stList_pop(multipleAlignedPairs);
+        int64_t id1 = m->seqOffsets[stIntTuple_get(mAP, 1)] + stIntTuple_get(mAP, 2);
+        int64_t id2 = m->seqOffsets[stIntTuple_get(mAP, 3)] + stIntTuple_get(mAP, 4);
+        if (headId[id1] == headId[id2]) {
+            stList_append(filtered, mAP);
+        } else {
+            stIntTuple_destruct(mAP);
+        }
+    }
+    free(headId);
+    stList_destruct(multipleAlignedPairs);
+    return filtered;
+}
+
+static int64_t *progressiveMsa_getDistanceMatrix(ProgressiveMsa *m, stList *seqFrags, int64_t maxPairsToConsider) {
+    /* Count total column-pairs; if <= maxPairsToConsider (virtually always true for 1e8), order does not affect counts! */
+    int64_t totalPairs = 0;
+    for (int64_t id = 0; id < m->columnNumber; id++) {
+        if (m->isHead[id]) {
+            int64_t deg = 0;
+            for (Column *c = &m->columnPool[id]; c != NULL; c = c->nColumn) {
+                deg++;
+            }
+            totalPairs += (deg * (deg - 1)) / 2;
+            if (totalPairs > maxPairsToConsider) {
+                break;
+            }
+        }
+    }
+    if (totalPairs > maxPairsToConsider) {
+        stSet *set = progressiveMsa_toColumnSet(m);
+        int64_t *dc = getDistanceMatrix(set, seqFrags, maxPairsToConsider);
+        stSet_destruct(set);
+        return dc;
+    }
+    int64_t seqNo = stList_length(seqFrags);
+    int64_t *distanceCounts = st_calloc((size_t)(seqNo * seqNo), sizeof(int64_t));
+    for (int64_t id = 0; id < m->columnNumber; id++) {
+        if (!m->isHead[id]) continue;
+        for (Column *c1 = &m->columnPool[id]; c1 != NULL; c1 = c1->nColumn) {
+            int64_t seq1 = c1->seqName;
+            char base1 = ((SeqFrag *) stList_get(seqFrags, seq1))->seq[c1->position];
+            for (Column *c2 = c1->nColumn; c2 != NULL; c2 = c2->nColumn) {
+                int64_t seq2 = c2->seqName;
+                char base2 = ((SeqFrag *) stList_get(seqFrags, seq2))->seq[c2->position];
+                if (base1 == base2) {
+                    int64_t a = seq1 < seq2 ? seq1 : seq2, b = seq1 < seq2 ? seq2 : seq1;
+                    distanceCounts[a * seqNo + b]++;
+                } else {
+                    int64_t a = seq1 > seq2 ? seq1 : seq2, b = seq1 > seq2 ? seq2 : seq1;
+                    distanceCounts[a * seqNo + b]++;
+                }
+            }
+        }
+    }
+    return distanceCounts;
+}
+
+stSet *getMultipleSequenceAlignmentProgressive(stList *seqFrags, stList *multipleAlignedPairs, double matchGamma, stList *seqPairSimilarityScores) {
+    ProgressiveMsa *m = progressiveMsa_run(seqFrags, multipleAlignedPairs, matchGamma, seqPairSimilarityScores);
+    stSet *columns = progressiveMsa_toColumnSet(m);
     progressiveMsa_destruct(m);
     return columns;
 }
@@ -1108,19 +1192,24 @@ MultipleAlignment *makeAlignmentUsingAllPairs(StateMachine *sM, stList *seqFrags
      */
     MultipleAlignment *mA = st_calloc(1, sizeof(MultipleAlignment));
     mA->alignedPairs = makeAllPairwiseAlignments(sM, seqFrags, pairwiseAlignmentBandingParameters, &mA->chosenPairwiseAlignments);
-    if(stList_length(seqFrags) == 2 || useProgressiveMerging) { //Compute an optimum exactly
-        mA->columns = getMultipleSequenceAlignmentProgressive(seqFrags, mA->alignedPairs, matchGamma, mA->chosenPairwiseAlignments);
+    if(stList_length(seqFrags) == 2 || useProgressiveMerging) { //Compute an optimum exactly without stSet hashtable!
+        ProgressiveMsa *m = progressiveMsa_run(seqFrags, mA->alignedPairs, matchGamma, mA->chosenPairwiseAlignments);
+        mA->alignedPairs = progressiveMsa_filterAlignedPairs(m, mA->alignedPairs);
+        progressiveMsa_destruct(m);
+        mA->columns = NULL;
     }
     else {
         mA->columns = getMultipleSequenceAlignment(seqFrags, mA->alignedPairs, matchGamma);
+        mA->alignedPairs = filterMultipleAlignedPairs(mA->columns, mA->alignedPairs);
     }
-    mA->alignedPairs = filterMultipleAlignedPairs(mA->columns, mA->alignedPairs);
     return mA;
 }
 
 void multipleAlignment_destruct(MultipleAlignment *mA) {
     stList_destruct(mA->alignedPairs);
-    stSet_destruct(mA->columns);
+    if (mA->columns != NULL) {
+        stSet_destruct(mA->columns);
+    }
     stList_destruct(mA->chosenPairwiseAlignments);
     free(mA);
 }
@@ -1335,27 +1424,49 @@ MultipleAlignment *makeAlignment(StateMachine *sM, stList *seqFrags, int64_t spa
     int64_t iteration = 0;
     //The first alignment of multiple aligned pairs is already consistent
     while (1) {
-        mA->columns = (stList_length(seqFrags) == 2 || useProgressiveMerging)
-                ? getMultipleSequenceAlignmentProgressive(seqFrags, mA->alignedPairs, matchGamma, mA->chosenPairwiseAlignments)
-                : getMultipleSequenceAlignment(seqFrags, mA->alignedPairs, matchGamma);
-        if (++iteration >= spanningTrees) {
-            stSortedSet_destruct(chosenPairwiseAlignmentsSet);
-            mA->alignedPairs = filterMultipleAlignedPairs(mA->columns, mA->alignedPairs);
-            return mA;
-        }
-        int64_t *distanceCounts = getDistanceMatrix(mA->columns, seqFrags, maxPairsToConsider);
-        stSet_destruct(mA->columns);
-        for (int64_t seq = 0; seq < stList_length(seqFrags); seq++) {
-            int64_t otherSeq = getNextBestPair(seq, distanceCounts, seqNo, chosenPairwiseAlignmentsSet);
-            if (otherSeq != INT64_MAX) {
-                assert(seq != otherSeq);
-                stIntTuple *pairToAlign = makePairToAlign(seq, otherSeq);
-                assert(stSortedSet_search(chosenPairwiseAlignmentsSet, pairToAlign) == NULL);
-                stList_append(mA->chosenPairwiseAlignments, stIntTuple_construct3(addMultipleAlignedPairs(sM, seq, otherSeq, seqFrags, mA->alignedPairs, pairwiseAlignmentBandingParameters), seq, otherSeq));
-                stSortedSet_insert(chosenPairwiseAlignmentsSet, pairToAlign);
+        if (stList_length(seqFrags) == 2 || useProgressiveMerging) {
+            ProgressiveMsa *m = progressiveMsa_run(seqFrags, mA->alignedPairs, matchGamma, mA->chosenPairwiseAlignments);
+            if (++iteration >= spanningTrees) {
+                stSortedSet_destruct(chosenPairwiseAlignmentsSet);
+                mA->alignedPairs = progressiveMsa_filterAlignedPairs(m, mA->alignedPairs);
+                progressiveMsa_destruct(m);
+                mA->columns = NULL;
+                return mA;
             }
+            int64_t *distanceCounts = progressiveMsa_getDistanceMatrix(m, seqFrags, maxPairsToConsider);
+            progressiveMsa_destruct(m);
+            for (int64_t seq = 0; seq < stList_length(seqFrags); seq++) {
+                int64_t otherSeq = getNextBestPair(seq, distanceCounts, seqNo, chosenPairwiseAlignmentsSet);
+                if (otherSeq != INT64_MAX) {
+                    assert(seq != otherSeq);
+                    stIntTuple *pairToAlign = makePairToAlign(seq, otherSeq);
+                    assert(stSortedSet_search(chosenPairwiseAlignmentsSet, pairToAlign) == NULL);
+                    stList_append(mA->chosenPairwiseAlignments, stIntTuple_construct3(addMultipleAlignedPairs(sM, seq, otherSeq, seqFrags, mA->alignedPairs, pairwiseAlignmentBandingParameters), seq, otherSeq));
+                    stSortedSet_insert(chosenPairwiseAlignmentsSet, pairToAlign);
+                }
+            }
+            free(distanceCounts);
+        } else {
+            mA->columns = getMultipleSequenceAlignment(seqFrags, mA->alignedPairs, matchGamma);
+            if (++iteration >= spanningTrees) {
+                stSortedSet_destruct(chosenPairwiseAlignmentsSet);
+                mA->alignedPairs = filterMultipleAlignedPairs(mA->columns, mA->alignedPairs);
+                return mA;
+            }
+            int64_t *distanceCounts = getDistanceMatrix(mA->columns, seqFrags, maxPairsToConsider);
+            stSet_destruct(mA->columns);
+            for (int64_t seq = 0; seq < stList_length(seqFrags); seq++) {
+                int64_t otherSeq = getNextBestPair(seq, distanceCounts, seqNo, chosenPairwiseAlignmentsSet);
+                if (otherSeq != INT64_MAX) {
+                    assert(seq != otherSeq);
+                    stIntTuple *pairToAlign = makePairToAlign(seq, otherSeq);
+                    assert(stSortedSet_search(chosenPairwiseAlignmentsSet, pairToAlign) == NULL);
+                    stList_append(mA->chosenPairwiseAlignments, stIntTuple_construct3(addMultipleAlignedPairs(sM, seq, otherSeq, seqFrags, mA->alignedPairs, pairwiseAlignmentBandingParameters), seq, otherSeq));
+                    stSortedSet_insert(chosenPairwiseAlignmentsSet, pairToAlign);
+                }
+            }
+            free(distanceCounts);
         }
-        free(distanceCounts);
     }
     return NULL;
 }

@@ -30,6 +30,9 @@ bool group_isLeaf(Group *group) {
 }
 
 void group_setLeaf(Group *group, bool isLeaf) {
+    if (isLeaf) {
+        group->nestedFlower = NULL;
+    }
     group_setBit(group, 0, isLeaf);
 }
 
@@ -43,6 +46,7 @@ void group_setLink(Group *group, bool isLink) {
 
 Group *group_construct(Flower *flower, Flower *nestedFlower) {
     Group *group = group_construct4(flower, flower_getName(nestedFlower), 0);
+    group->nestedFlower = nestedFlower;
 
     // Get the ends that are in the nested flower and add them to this group
     Flower_EndIterator *iterator = flower_getEndIterator(group_getNestedFlower(group));
@@ -106,6 +110,7 @@ Flower *group_makeEmptyNestedFlower(Group *group) {
     assert(group_isLeaf(group));
     group_setLeaf(group, 0);
     Flower *nestedFlower = flower_construct2(group_getName(group), flower_getCactusDisk(group_getFlower(group)));
+    group->nestedFlower = nestedFlower;
     flower_setParentGroup(nestedFlower, group);
     return nestedFlower;
 }
@@ -171,6 +176,10 @@ void group_addEnd(Group *group, End *end) {
 }
 
 void group_destruct(Group *group) {
+    if (group->nestedFlower != NULL && group->nestedFlower->parentGroup == group) {
+        group->nestedFlower->parentGroup = NULL;
+        group->nestedFlower->parentFlowerName = NULL_NAME;
+    }
     //Detach from the parent flower.
     flower_removeGroup(group_getFlower(group), group);
     while (!group_isEmpty(group)) {
@@ -189,7 +198,14 @@ Name group_getName(Group *group) {
 }
 
 Flower *group_getNestedFlower(Group *group) {
-    return group_isLeaf(group) ? NULL : cactusDisk_getFlower(flower_getCactusDisk(group_getFlower(group)), group->name);
+    if (group_isLeaf(group)) {
+        return NULL;
+    }
+    if (group->nestedFlower != NULL) {
+        return group->nestedFlower;
+    }
+    group->nestedFlower = cactusDisk_getFlower(flower_getCactusDisk(group_getFlower(group)), group->name);
+    return group->nestedFlower;
 }
 
 Link *group_getLink(Group *group) {

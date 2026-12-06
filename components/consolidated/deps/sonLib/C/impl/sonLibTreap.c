@@ -5,11 +5,26 @@
  * priority values make the treap highly likely to be balanced. */
 
 
+static __thread uint64_t g_treapRng = 0;
+
+static inline int stTreap_fastPriority(const void *p) {
+	uint64_t s = g_treapRng;
+	if (__builtin_expect(s == 0, 0)) {
+		s = 0x9E3779B97F4A7C15ULL ^ (uintptr_t)&g_treapRng ^ (uintptr_t)p;
+	}
+	s += 0x9E3779B97F4A7C15ULL;
+	g_treapRng = s;
+	uint64_t z = s;
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+	z = z ^ (z >> 31);
+	return (int)(z & 0x7FFFFFFFU);
+}
+
 stTreap *stTreap_construct(void *value) {
-	//strand(time(0));
 	stTreap *node = st_malloc(sizeof(stTreap));
 	node->key = 0;
-	node->priority = rand();
+	node->priority = stTreap_fastPriority(node);
 	node->left = node->right = node->parent = NULL;
 	node->count = 1;
 	node->value = value;

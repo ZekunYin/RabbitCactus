@@ -19,6 +19,7 @@ struct _flower {
     stList *chains;
     stList *sequences;
     Name parentFlowerName;
+    Group *parentGroup;
     CactusDisk *cactusDisk;
     bool builtBlocks;
 };

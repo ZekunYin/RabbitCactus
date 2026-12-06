@@ -16,7 +16,7 @@ stList *buildRecursiveThreadsInList(stKVDatabase *database, stList *caps,
         char *(*segmentWriteFn)(Segment *, void *),
         char *(*terminalAdjacencyWriteFn)(Cap *, void *), void *extraArg);
 
-typedef stHash RecordHolder;
+typedef struct _recordHolder RecordHolder;
 
 RecordHolder *recordHolder_construct();
 
@@ -28,6 +28,8 @@ int64_t recordHolder_size(RecordHolder *rh);
  * Removes the records from rhToAdd and puts them in rhToAddTo, leaving rhToAdd empty.
  */
 void recordHolder_transferAll(RecordHolder *rhToAddTo, RecordHolder *rhToAdd);
+
+char *recordHolder_take(RecordHolder *rh, Name name);
 
 void buildRecursiveThreadsNoDb(RecordHolder *rh, stList *caps, char *(*segmentWriteFn)(Segment *, void *),
                                char *(*terminalAdjacencyWriteFn)(Cap *, void *), void *extraArg);

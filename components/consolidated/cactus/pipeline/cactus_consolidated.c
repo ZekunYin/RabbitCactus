@@ -318,23 +318,13 @@ static void parse_seqfile(const char *seqFilePath, char **outSequencesAndEvents,
     free(buf);
 }
 
+#include "mimalloc.h"
+#include "rc_paf_mem.h"
+
 static char *convertAlignments(char *alignmentsFile, Flower *flower) {
     char *tempFile = getTempFile();
     convertAlignmentCoordinates(alignmentsFile, tempFile, flower);
     return tempFile;
-}
-
-static RecordHolder *getMergedRecordHolders(stHash *recordHolders, Flower *flower) {
-    stList *children = stList_construct();
-    getChildFlowers(flower, children);
-    RecordHolder *rh = recordHolder_construct();
-    for(int64_t i=0; i<stList_length(children); i++) {
-        RecordHolder *rh2 = stHash_search(recordHolders, stList_get(children, i));
-        assert(rh2 != NULL);
-        recordHolder_transferAll(rh, rh2);
-    }
-    stList_destruct(children);
-    return rh;
 }
 
 static void callBottomUp(Flower *flower, RecordHolder *rh, void *extraArg) {
@@ -347,35 +337,19 @@ static void callHalFn(Flower *flower, RecordHolder *rh, void *extraArg) {
 
 static RecordHolder *doBottomUpTraversal(stList *flowerLayers,
                                          void (*bottomUpFn)(Flower *, RecordHolder *, void *), void *extraArgs) {
-    // Bottom-up reference coordinates phase
-    stHash *recordHolders = stHash_construct();
-    for(int64_t i=stList_length(flowerLayers)-1; i>0 ; i--) {
+    /* Shared 256-shard concurrent RecordHolder across each layer: zero per-flower stHash allocation or serial merge! */
+    RecordHolder *rh = recordHolder_construct();
+    for (int64_t i = stList_length(flowerLayers) - 1; i > 0; i--) {
         stList *flowers = stList_get(flowerLayers, i);
-
-        // List to keep the RecordHolder for each flower
-        stList *recordHoldersForFlowers = stList_construct3(stList_length(flowers), NULL);
-
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic)
+#pragma omp parallel for schedule(dynamic, 16)
 #endif
         for (int64_t j = 0; j < stList_length(flowers); j++) {
-            // Ancestral base calling breaks ties randomly: seed from the flower so the
-            // draws are the flower's own and not a slice of one sequence shared by the threads
-            st_randomSeed(flower_getName(stList_get(flowers, j)));
-            stList_set(recordHoldersForFlowers, j, getMergedRecordHolders(recordHolders, stList_get(flowers, j)));
-            bottomUpFn(stList_get(flowers, j), stList_get(recordHoldersForFlowers, j), extraArgs);
+            Flower *f = stList_get(flowers, j);
+            st_randomSeed(flower_getName(f));
+            bottomUpFn(f, rh, extraArgs);
         }
-
-        // Make new map of flowers in the layer to RecordHolders
-        stHash_destruct(recordHolders);
-        recordHolders = stHash_construct();
-        for (int64_t j = 0; j < stList_length(flowers); j++) {
-            stHash_insert(recordHolders, stList_get(flowers, j), stList_get(recordHoldersForFlowers, j));
-        }
-        stList_destruct(recordHoldersForFlowers);
     }
-    RecordHolder *rh = getMergedRecordHolders(recordHolders, stList_get(stList_get(flowerLayers, 0), 0));
-    stHash_destruct(recordHolders);
     return rh;
 }
 
@@ -578,6 +552,22 @@ int main(int argc, char *argv[]) {
         st_errAbort("--seqFile (-e) cannot be used with --sequences (-s) or --speciesTree (-f)\n");
     }
 
+    // Optional environment override (RABBIT_CONS_THREADS or CACTUS_CONS_THREADS)
+    const char *envThreads = getenv("RABBIT_CONS_THREADS");
+    if (envThreads == NULL || envThreads[0] == '\0') {
+        envThreads = getenv("CACTUS_CONS_THREADS");
+    }
+    if (envThreads != NULL && envThreads[0] != '\0') {
+        int nt = atoi(envThreads);
+        if (nt > 0) {
+            omp_set_num_threads(nt);
+        }
+    }
+
+    // Configure mimalloc bounded page purge delay (avoid 0ms page-fault thrashing AND avoid infinite 299 GiB retention)
+    mi_option_set(mi_option_purge_delay, 2000);
+    mi_option_set(mi_option_arena_eager_commit, 0);
+
     //////////////////////////////////////////////
     //Set up logging
     //////////////////////////////////////////////
@@ -633,8 +623,9 @@ int main(int argc, char *argv[]) {
     //Call cactus setup
     //////////////////////////////////////////////
 
+    double tSetup = stCaf_now();
     Flower *flower = cactus_setup_first_flower(cactusDisk, params, speciesTree, outgroupEvents, sequenceFilesAndEvents);
-    st_logInfo("Established the first Flower in the hierarchy, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
+    st_logInfo("Established the first Flower in the hierarchy (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tSetup, time(NULL) - startTime);
 
     // The alignment sees the event tree's branch lengths and the reconstruction sees these
     EventTree_Iterator *eventIt = eventTree_getIterator(flower_getEventTree(flower));
@@ -665,33 +656,36 @@ int main(int argc, char *argv[]) {
     bool skipReferencePhase = refSequenceProvided(sequenceFilesAndEvents, referenceEventString);
 
     //////////////////////////////////////////////
-    //Convert alignment coordinates
+    //Convert alignment coordinates (in-memory mmap + OpenMP parallel, zero temp files!)
     //////////////////////////////////////////////
 
-    alignmentsFile = convertAlignments(alignmentsFile, flower);
-    if(secondaryAlignmentsFile != NULL) {
-        secondaryAlignmentsFile = convertAlignments(secondaryAlignmentsFile, flower);
-    }
-    if(constraintAlignmentsFile != NULL) {
-        constraintAlignmentsFile = convertAlignments(constraintAlignmentsFile, flower);
-    }
-    st_logInfo("Converted alignment coordinates, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
+    double tPhase = stCaf_now();
+    RcPafDataset *alignmentsDs = rcPafDataset_loadAndConvert(alignmentsFile, flower);
+    RcPafDataset *secondaryDs = secondaryAlignmentsFile != NULL ? rcPafDataset_loadAndConvert(secondaryAlignmentsFile, flower) : NULL;
+    RcPafDataset *constraintsDs = constraintAlignmentsFile != NULL ? rcPafDataset_loadAndConvert(constraintAlignmentsFile, flower) : NULL;
+    st_logInfo("Converted alignment coordinates (%" PRIi64 " recs, %" PRIu64 " runs in %.3fs), %" PRIi64 " seconds have elapsed\n",
+               alignmentsDs->numRecs, alignmentsDs->numRuns, stCaf_now() - tPhase, time(NULL) - startTime);
 
     //////////////////////////////////////////////
     //Strip the unique IDs
     //////////////////////////////////////////////
 
+    tPhase = stCaf_now();
     stripUniqueIdsFromLeafSequences(flower);
-    st_logInfo("Stripped any unique IDs, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
+    st_logInfo("Stripped any unique IDs (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tPhase, time(NULL) - startTime);
 
     //////////////////////////////////////////////
     //Call cactus caf
     //////////////////////////////////////////////
 
+    tPhase = stCaf_now();
     assert(!flower_builtBlocks(flower));
-    caf(flower, params, alignmentsFile, secondaryAlignmentsFile, constraintAlignmentsFile, referenceEvent);
+    caf_fromDatasets(flower, params, alignmentsDs, secondaryDs, constraintsDs, referenceEvent);
     assert(flower_builtBlocks(flower));
-    st_logInfo("Ran cactus caf, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
+    rcPafDataset_destruct(alignmentsDs);
+    rcPafDataset_destruct(secondaryDs);
+    rcPafDataset_destruct(constraintsDs);
+    st_logInfo("Ran cactus caf (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tPhase, time(NULL) - startTime);
     // Caf's melting rounds check the guard themselves, but stCaf_finish runs after the last of
     // them and is where salamander Anc3 crossed the limit unnoticed.
     cactus_retentionGuard();
@@ -713,22 +707,18 @@ int main(int argc, char *argv[]) {
     //////////////////////////////////////////////
 
     if (cactusParams_get_int(params, 2, "bar", "runBar")) {
-        stList *leafFlowers = stList_construct();
-        extendFlowers(flower, leafFlowers, 1); // Get nested flowers to complete
-        // Sort by descending order of size, so that we start processing the
-        // largest flower as quickly as possible
-        stHash *flower_to_length = compute_flower_length_hash(leafFlowers);
-        stList_sort2(leafFlowers, flower_lengthCmpFn, flower_to_length); 
-        stHash_destruct(flower_to_length);
-        st_logInfo("Ran extended flowers ready for bar on %" PRIi64 " flowers, %" PRIi64 " seconds have elapsed\n",
-                   stList_length(leafFlowers), time(NULL) - startTime);
+        tPhase = stCaf_now();
+        stList *leafFlowers = extendFlowersAndSortParallel(flower, 1); // Parallel deterministic nested flowers + descending length sort
+        st_logInfo("Ran extended flowers ready for bar on %" PRIi64 " flowers (%.3fs), %" PRIi64 " seconds have elapsed\n",
+                   stList_length(leafFlowers), stCaf_now() - tPhase, time(NULL) - startTime);
         // Last chance before bar starts allocating: extending and sorting 18M flowers is minutes
         // of work with no other check in it.
         cactus_retentionGuard();
 
+        tPhase = stCaf_now();
         bar(leafFlowers, params, cactusDisk, NULL);
-        st_logInfo("Ran cactus bar (%s), %" PRIi64 " seconds have elapsed\n",
-                   baseAligner_toString(baseAligner_constructFromCactusParams(params)), time(NULL) - startTime);
+        st_logInfo("Ran cactus bar (%s) (%.3fs), %" PRIi64 " seconds have elapsed\n",
+                   baseAligner_toString(baseAligner_constructFromCactusParams(params)), stCaf_now() - tPhase, time(NULL) - startTime);
 
         stList_destruct(leafFlowers);
 
@@ -755,25 +745,31 @@ int main(int argc, char *argv[]) {
     RecordHolder *rh = NULL;
     if (!skipReferencePhase) {
         // Top-down this constructs the reference sequence
+        tPhase = stCaf_now();
         for(int64_t i=0; i<stList_length(flowerLayers); i++) {
             stList *flowerLayer = stList_get(flowerLayers, i);
             st_logInfo("In the %" PRIi64 " layer there are %" PRIi64 " flowers in the flowers hierarchy\n", i,
                        stList_length(flowerLayer));
             cactus_make_reference(flowerLayer, referenceEventString, cactusDisk, params);
         }
-        st_logInfo("Ran cactus make reference, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
+        st_logInfo("Ran cactus make reference (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tPhase, time(NULL) - startTime);
 
         // Bottom-up reference coordinates phase
+        tPhase = stCaf_now();
         RecordHolder *rh = doBottomUpTraversal(flowerLayers, callBottomUp, (void *)referenceEventName);
+        double tSub = stCaf_now() - tPhase;
+        double tRoot = stCaf_now();
         // The traversal above left this thread's generator wherever the flowers it
         // happened to be handed took it, so seed the root flower like any other
         st_randomSeed(flower_getName(flower));
         bottomUpNoDb(flower, rh, referenceEventName, 1, generateJukesCantorMatrix);
         assert(recordHolder_size(rh) == 0);
         recordHolder_destruct(rh);
-        st_logInfo("Ran cactus make reference bottom up coordinates, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
+        st_logInfo("Ran cactus make reference bottom up coordinates (layers %.3fs, root %.3fs), %" PRIi64 " seconds have elapsed\n",
+                   tSub, stCaf_now() - tRoot, time(NULL) - startTime);
 
         // Top-down reference coordinates phase
+        tPhase = stCaf_now();
         for(int64_t i=0; i<stList_length(flowerLayers); i++) {
             stList *flowers = stList_get(flowerLayers, i);
 #if defined(_OPENMP)
@@ -783,7 +779,7 @@ int main(int argc, char *argv[]) {
                 topDown(stList_get(flowers, j), referenceEventName);
             }
         }
-        st_logInfo("Ran cactus make reference top down coordinates, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
+        st_logInfo("Ran cactus make reference top down coordinates (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tPhase, time(NULL) - startTime);
     } else {
         st_logInfo("Skipped reference phase because input sequence was provided for %s\n", referenceEventString);
     }
@@ -797,7 +793,10 @@ int main(int argc, char *argv[]) {
     //Make c2h files, then build hal
     //////////////////////////////////////////////
 
+    tPhase = stCaf_now();
     rh = doBottomUpTraversal(flowerLayers, callHalFn, (void *)referenceEventName);
+    double tHalLayers = stCaf_now() - tPhase;
+    double tHalRoot = stCaf_now();
     // c2h is line oriented and self delimiting, so a truncated one parses
     // perfectly and simply describes fewer threads -- it has to be checked here
     // because nothing downstream can tell it apart from a complete file
@@ -806,37 +805,34 @@ int main(int argc, char *argv[]) {
     st_fclose(fileHandle, outputFile);
     assert(recordHolder_size(rh) == 0);
     recordHolder_destruct(rh);
-    st_logInfo("Ran cactus to hal stage, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
+    st_logInfo("Ran cactus to hal stage (layers %.3fs, root %.3fs), %" PRIi64 " seconds have elapsed\n",
+               tHalLayers, stCaf_now() - tHalRoot, time(NULL) - startTime);
 
     //////////////////////////////////////////////
     //Get reference sequences
     //////////////////////////////////////////////
 
     if(outputHalFastaFile != NULL) {
+        tPhase = stCaf_now();
         fileHandle = st_fopen(outputHalFastaFile, "w");
         printFastaSequences(flower, fileHandle, referenceEventName);
         st_fclose(fileHandle, outputHalFastaFile);
-        st_logInfo("Dumped sequences for hal file, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
+        st_logInfo("Dumped sequences for hal file (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tPhase, time(NULL) - startTime);
     }
 
     if(outputReferenceFile != NULL) {
+        tPhase = stCaf_now();
         fileHandle = st_fopen(outputReferenceFile, "w");
         getReferenceSequences(fileHandle, flower, referenceEventString);
         st_fclose(fileHandle, outputReferenceFile);
-        st_logInfo("Dumped reference sequences, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
+        st_logInfo("Dumped reference sequences (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tPhase, time(NULL) - startTime);
     }
 
     //////////////////////////////////////////////
     //Cleanup
     //////////////////////////////////////////////
 
-    st_system("rm %s", alignmentsFile);
-    if(secondaryAlignmentsFile != NULL) {
-        st_system("rm %s", secondaryAlignmentsFile);
-    }
-    if(constraintAlignmentsFile != NULL) {
-        st_system("rm %s", constraintAlignmentsFile);
-    }
+    // Note: No temporary PAF files were written on disk, and caller's original input PAF is preserved!
     st_logInfo("Cactus consolidated is done!, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
 
     return 0; // Exit without cleaning
