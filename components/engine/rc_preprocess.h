@@ -27,7 +27,8 @@ std::unordered_map<std::string, PreprocessedGenomeInfo> preprocessInputGenomes(
     const CactusConfig &config,
     bool skipPreprocessor,
     const std::string &outDir,
-    int totalThreads);
+    int totalThreads,
+    bool allowForkParallel = true);
 
 /*
  * Apply `<blast><unmask>` (`action="unmask"` or `"remask"`) if enabled in `config`.

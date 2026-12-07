@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -213,6 +214,55 @@ static void extractLastzSeedMeta(const std::vector<std::string> &lzArgs, int &ou
     }
 }
 
+static bool readPipeExactMpi(int fd, void *dst, size_t len) {
+    uint8_t *p = static_cast<uint8_t *>(dst);
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t r = ::read(fd, p, std::min<size_t>(rem, 1u << 20));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        p += r;
+        rem -= static_cast<size_t>(r);
+    }
+    return true;
+}
+
+static bool writePipeExactMpi(int fd, const void *src, size_t len) {
+    const uint8_t *p = static_cast<const uint8_t *>(src);
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t w = ::write(fd, p, rem);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        p += w;
+        rem -= static_cast<size_t>(w);
+    }
+    return true;
+}
+
+static std::string dechunkQueryOnlyMemMpi(const std::string &inPaf, int threads) {
+    if (inPaf.empty()) return {};
+    char *outBuf = nullptr;
+    size_t outLen = 0;
+    if (rc_paffy_left_align_dechunk_mem(inPaf.data(), inPaf.size(),
+                                        nullptr, nullptr,
+                                        RC_PAFFY_NO_ALIGN,
+                                        /*dechunk_query=*/true,
+                                        /*dechunk_target=*/false,
+                                        threads, &outBuf, &outLen) != 0) {
+        throw std::runtime_error("rc_paffy_left_align_dechunk_mem(query-only) failed");
+    }
+    std::string res;
+    if (outBuf && outLen > 0) res.assign(outBuf, outLen);
+    std::free(outBuf);
+    return res;
+}
+
 static std::string extractPafDedupeKey(const char *line, size_t len) {
     const char *p = line;
     const char *end = line + len;
@@ -381,12 +431,13 @@ struct NodeSharedSeqView {
 struct NodeChunkedGenome {
     std::string fastaPath;
     std::vector<std::string> chunkPaths;
-    std::vector<RcLastzHitMeter *> meters;
-    int builtStep = 0;
+    std::unordered_map<int, std::vector<RcLastzHitMeter *>> metersByStep;
 
     ~NodeChunkedGenome() {
-        for (auto *m : meters) {
-            if (m) rc_lastz_meter_destroy(m);
+        for (auto &kv : metersByStep) {
+            for (auto *m : kv.second) {
+                if (m) rc_lastz_meter_destroy(m);
+            }
         }
     }
 };
@@ -452,6 +503,7 @@ static void validateChalGenomesRank0(const std::string &chalPath,
 EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                                              const MpiEngineOptions &mopts,
                                              const EngineBinPaths &bins) {
+    ::signal(SIGPIPE, SIG_IGN);
     const auto &opts = mopts.base;
     const double tStart = nowSec();
     EngineRunStats stats{};
@@ -582,7 +634,8 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
     std::unordered_map<std::string, PreprocessedGenomeInfo> myLeafDone;
     if (!myInputSubset.empty()) {
         myLeafDone = preprocessInputGenomes(myInputSubset, config, opts.skipPreprocessor,
-                                            (rankPrivateDir / "pp_own").string(), leafPpThreads);
+                                            (rankPrivateDir / "pp_own").string(), leafPpThreads,
+                                            /*allowForkParallel=*/false);
     }
 
     /* Broadcast preprocessed leaf FASTAs & place in `MPI_Win_allocate_shared` + node-shared `/dev/shm` once per node! */
@@ -663,15 +716,17 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             it = chunkCache.emplace(faPath, std::move(entry)).first;
         }
         auto &entry = it->second;
-        /* Rank 0 builds HitMeters on demand to score LPT cost */
-        if (R == 0 && stepNeeded > 0 && entry->builtStep != stepNeeded) {
-            for (auto *m : entry->meters) if (m) rc_lastz_meter_destroy(m);
-            entry->meters.assign(entry->chunkPaths.size(), nullptr);
-            for (size_t i = 0; i < entry->chunkPaths.size(); ++i) {
+        /* Rank 0 builds HitMeters per step in parallel with adaptive sampling step to score LPT cost in milliseconds */
+        if (R == 0 && stepNeeded > 0 && !entry->metersByStep.count(stepNeeded)) {
+            const size_t nC = entry->chunkPaths.size();
+            auto &vec = entry->metersByStep[stepNeeded];
+            vec.assign(nC, nullptr);
+            #pragma omp parallel for num_threads(std::max(1, std::min<int>(nodeCores, static_cast<int>(nC)))) schedule(dynamic, 1)
+            for (size_t i = 0; i < nC; ++i) {
                 std::string cb = slurpFile(entry->chunkPaths[i]);
-                entry->meters[i] = rc_lastz_meter_create_from_fasta(cb.data(), cb.size(), stepNeeded, 1, std::min(8, nodeCores));
+                int effTgtStep = std::max(stepNeeded, static_cast<int>(cb.size() / 3000000ULL));
+                vec[i] = rc_lastz_meter_create_from_fasta(cb.data(), cb.size(), effTgtStep, 1, 1);
             }
-            entry->builtStep = stepNeeded;
         }
         return entry;
     };
@@ -824,6 +879,10 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         /* B. Distributed Hit-Metered LPT + Target-Pinned `lastz` Execution Across All `W` MPI Ranks */
         if (!runnablePairs.empty()) {
             std::vector<ChunkJob> jobs;
+            std::vector<const RcLastzHitMeter *> jobMeters;
+            std::vector<int> jobWithTrans;
+            std::unordered_set<std::string> uniqQSet;
+
             for (size_t oi = 0; oi < runnablePairs.size(); ++oi) {
                 auto &ow = runnablePairs[oi];
                 auto lzArgs = config.getLastzArgsForDistance(ow.distance);
@@ -835,23 +894,44 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                 ow.numChunksA = cgA->chunkPaths.size();
                 ow.numChunksB = cgB->chunkPaths.size();
                 ow.dechunkedPieces.resize(ow.numChunksA * ow.numChunksB);
+                if (R == 0) {
+                    for (const auto &qp : cgB->chunkPaths) uniqQSet.insert(qp);
+                }
 
                 for (size_t ia = 0; ia < ow.numChunksA; ++ia) {
                     for (size_t ib = 0; ib < ow.numChunksB; ++ib) {
-                        uint64_t hits = 1000;
-                        if (R == 0 && ia < cgA->meters.size() && cgA->meters[ia] != nullptr) {
-                            std::string qBytes = slurpFile(cgB->chunkPaths[ib]);
-                            hits += rc_lastz_count_hits(cgA->meters[ia], qBytes.data(), qBytes.size(),
-                                                        1, withTrans, 1, nullptr, 0, nullptr);
-                        }
                         jobs.push_back(ChunkJob{
                             oi, ia * ow.numChunksB + ib,
                             cgA->chunkPaths[ia],
                             cgB->chunkPaths[ib],
                             lzArgs,
-                            hits,
+                            1000ULL,
                             0
                         });
+                        if (R == 0) {
+                            const auto &mVec = cgA->metersByStep.at(step);
+                            jobMeters.push_back((ia < mVec.size()) ? mVec[ia] : nullptr);
+                            jobWithTrans.push_back(withTrans);
+                        }
+                    }
+                }
+            }
+
+            if (R == 0 && !jobs.empty()) {
+                std::vector<std::string> uniqQPaths(uniqQSet.begin(), uniqQSet.end());
+                std::vector<std::string> uniqQData(uniqQPaths.size());
+                #pragma omp parallel for num_threads(std::min<int>(nodeCores, std::max<int>(1, static_cast<int>(uniqQPaths.size())))) schedule(dynamic, 1)
+                for (size_t qi = 0; qi < uniqQPaths.size(); ++qi) uniqQData[qi] = slurpFile(uniqQPaths[qi]);
+                std::unordered_map<std::string, size_t> qMap;
+                for (size_t qi = 0; qi < uniqQPaths.size(); ++qi) qMap.emplace(uniqQPaths[qi], qi);
+
+                #pragma omp parallel for num_threads(nodeCores) schedule(dynamic, 16)
+                for (size_t ji = 0; ji < jobs.size(); ++ji) {
+                    if (jobMeters[ji] != nullptr) {
+                        const std::string &qb = uniqQData[qMap.at(jobs[ji].chunkBPath)];
+                        int sampleQStep = std::max(1, static_cast<int>(qb.size() / 500000ULL));
+                        jobs[ji].estHits += rc_lastz_count_hits(
+                            jobMeters[ji], qb.data(), qb.size(), sampleQStep, jobWithTrans[ji], 1, nullptr, 0, nullptr);
                     }
                 }
             }
@@ -918,67 +998,206 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
 
                 std::vector<std::string> jobOutputs(nJobs);
                 if (!myJobIdxs.empty()) {
-                    const size_t mCnt = myJobIdxs.size();
-                    int threadsPerJob = 4;
-                    if (static_cast<int>(mCnt) < myBudgetCores / 4) {
-                        threadsPerJob = std::max(1, std::min(36, myBudgetCores / static_cast<int>(mCnt)));
-                    }
-                    const int numWorkers = std::max(1, std::min(static_cast<int>(mCnt), myBudgetCores / threadsPerJob));
-
-                    std::atomic<size_t> nextLoc{0};
-                    std::mutex errMutex;
-                    std::string workerErr;
-
-                    auto workerFn = [&]() {
-                        for (;;) {
-                            size_t li = nextLoc.fetch_add(1);
-                            if (li >= mCnt) break;
-                            try {
-                                const size_t jIdx = myJobIdxs[li];
-                                const ChunkJob &cj = jobs[jIdx];
-                                size_t rem = mCnt - li;
-                                int useT = threadsPerJob;
-                                if (static_cast<int>(rem) < numWorkers) {
-                                    useT = std::max(threadsPerJob, std::min(36, myBudgetCores / static_cast<int>(rem)));
-                                }
-
-                                std::vector<std::string> lzCmd = {
-                                    bins.lastzBin,
-                                    cj.chunkAPath + "[multiple][nameparse=darkspace]",
-                                    cj.chunkBPath + "[nameparse=darkspace]",
-                                    "--threads=" + std::to_string(useT),
-                                    "--format=paf:wfmash"
-                                };
-                                lzCmd.insert(lzCmd.end(), cj.lzArgs.begin(), cj.lzArgs.end());
-
-                                SubprocResult lzRes = runSubprocessMpiSafe(
-                                    lzCmd, "", {{"RABBITLASTZ_SHM_DIR", shmIdxDir.string()}});
-                                std::string pafData = std::move(lzRes.stdoutBytes);
-
-                                if (!pafData.empty()) {
-                                    if (config.leftAlign == "canonical" || config.leftAlign == "left") {
-                                        std::vector<std::string> laCmd = {bins.paffyBin, "left_align"};
-                                        if (config.leftAlign == "canonical") laCmd.push_back("--canonical");
-                                        laCmd.push_back(cj.chunkAPath);
-                                        laCmd.push_back(cj.chunkBPath);
-                                        pafData = runSubprocessMpiSafe(laCmd, "", {}, &pafData).stdoutBytes;
-                                    }
-                                    pafData = runSubprocessMpiSafe({bins.paffyBin, "dechunk"}, "", {}, &pafData).stdoutBytes;
-                                }
-                                jobOutputs[jIdx] = std::move(pafData);
-                            } catch (const std::exception &e) {
-                                std::lock_guard<std::mutex> lk(errMutex);
-                                if (workerErr.empty()) workerErr = e.what();
-                                return;
-                            }
-                        }
+                    struct MpiTargetGroup {
+                        std::string              chunkAPath;
+                        std::vector<std::string> lzArgs;
+                        uint64_t                 totalEstHits = 0;
+                        std::vector<size_t>      jobIndices;
                     };
 
-                    std::vector<std::thread> pool;
-                    pool.reserve(static_cast<size_t>(numWorkers));
-                    for (int w = 0; w < numWorkers; ++w) pool.emplace_back(workerFn);
-                    for (auto &th : pool) th.join();
-                    if (!workerErr.empty()) throw std::runtime_error(workerErr);
+                    std::vector<MpiTargetGroup> groups;
+                    {
+                        std::unordered_map<std::string, size_t> gMap;
+                        for (size_t jIdx : myJobIdxs) {
+                            std::string key = jobs[jIdx].chunkAPath;
+                            for (const auto &a : jobs[jIdx].lzArgs) {
+                                key.push_back('\x1f');
+                                key += a;
+                            }
+                            auto [it, ins] = gMap.emplace(key, groups.size());
+                            if (ins) {
+                                groups.push_back(MpiTargetGroup{jobs[jIdx].chunkAPath, jobs[jIdx].lzArgs, 0ULL, {}});
+                            }
+                            groups[it->second].totalEstHits += jobs[jIdx].estHits;
+                            groups[it->second].jobIndices.push_back(jIdx);
+                        }
+                    }
+
+                    std::sort(groups.begin(), groups.end(), [](const MpiTargetGroup &x, const MpiTargetGroup &y) {
+                        if (x.totalEstHits != y.totalEstHits) return x.totalEstHits > y.totalEstHits;
+                        return x.chunkAPath < y.chunkAPath;
+                    });
+
+                    const int alignMode = (config.leftAlign == "canonical")
+                                              ? RC_PAFFY_CANONICAL_ALIGN
+                                              : ((config.leftAlign == "left") ? RC_PAFFY_LEFT_ALIGN : RC_PAFFY_NO_ALIGN);
+                    const int lzThreads = std::max(1, std::min(64, myBudgetCores));
+                    const int paffyThreads = std::max(1, std::min(18, lzThreads));
+
+                    for (const auto &grp : groups) {
+                        RcPaffySeqMap *targetMap = nullptr;
+                        if (alignMode != RC_PAFFY_NO_ALIGN) {
+                            targetMap = rc_paffy_seqmap_load_fasta(grp.chunkAPath.c_str());
+                            if (!targetMap) throw std::runtime_error("Failed loading target FASTA: " + grp.chunkAPath);
+                        }
+                        struct TGuard {
+                            RcPaffySeqMap *m;
+                            ~TGuard() { if (m) rc_paffy_seqmap_destroy(m); }
+                        } tGuard{targetMap};
+
+                        int inPipe[2]  = {-1, -1};
+                        int outPipe[2] = {-1, -1};
+                        int errPipe[2] = {-1, -1};
+                        if (::pipe2(inPipe, O_CLOEXEC) != 0 ||
+                            ::pipe2(outPipe, O_CLOEXEC) != 0 ||
+                            ::pipe2(errPipe, O_CLOEXEC) != 0) {
+                            throw std::runtime_error("pipe2 failed in MPI RABBITLASTZ_BATCH_PIPE");
+                        }
+
+                        const ChunkJob &firstJob = jobs[grp.jobIndices[0]];
+                        std::vector<std::string> lzCmd = {
+                            bins.lastzBin,
+                            grp.chunkAPath + "[multiple][nameparse=darkspace]",
+                            firstJob.chunkBPath + "[nameparse=darkspace]",
+                            "--threads=" + std::to_string(lzThreads),
+                            "--format=paf:wfmash"
+                        };
+                        lzCmd.insert(lzCmd.end(), grp.lzArgs.begin(), grp.lzArgs.end());
+
+                        pid_t pid = ::fork();
+                        if (pid < 0) throw std::runtime_error("fork() failed in MPI RABBITLASTZ_BATCH_PIPE");
+                        if (pid == 0) {
+                            ::unsetenv("OMPI_COMM_WORLD_RANK");
+                            ::unsetenv("OMPI_COMM_WORLD_SIZE");
+                            ::unsetenv("PMIX_NAMESPACE");
+                            ::setenv("RABBITLASTZ_BATCH_PIPE", "1", 1);
+                            ::setenv("RABBITLASTZ_SHM_CACHE", "0", 1);
+                            ::close(inPipe[1]);
+                            ::dup2(inPipe[0], STDIN_FILENO);
+                            ::close(inPipe[0]);
+                            ::close(outPipe[0]);
+                            ::dup2(outPipe[1], STDOUT_FILENO);
+                            ::close(outPipe[1]);
+                            ::close(errPipe[0]);
+                            ::dup2(errPipe[1], STDERR_FILENO);
+                            ::close(errPipe[1]);
+
+                            std::vector<char *> cargs;
+                            cargs.reserve(lzCmd.size() + 1);
+                            for (const auto &s : lzCmd) cargs.push_back(const_cast<char *>(s.c_str()));
+                            cargs.push_back(nullptr);
+                            ::execv(lzCmd[0].c_str(), cargs.data());
+                            ::_exit(127);
+                        }
+
+                        ::close(inPipe[0]);
+                        ::close(outPipe[1]);
+                        ::close(errPipe[1]);
+
+                        std::string errBytes;
+                        std::thread errThread([fd = errPipe[0], &errBytes]() {
+                            char buf[16384];
+                            for (;;) {
+                                ssize_t r = ::read(fd, buf, sizeof(buf));
+                                if (r < 0) {
+                                    if (errno == EINTR) continue;
+                                    break;
+                                }
+                                if (r == 0) break;
+                                errBytes.append(buf, static_cast<size_t>(r));
+                            }
+                            ::close(fd);
+                        });
+
+                        std::string rawPaf;
+                        bool ioFailed = false;
+                        std::string ioErrMsg;
+
+                        for (size_t k = 0; k < grp.jobIndices.size(); ++k) {
+                            const size_t jIdx = grp.jobIndices[k];
+                            const ChunkJob &cj = jobs[jIdx];
+                            if (k > 0) {
+                                std::string nextLine = cj.chunkBPath + "[nameparse=darkspace]\n";
+                                if (!writePipeExactMpi(inPipe[1], nextLine.data(), nextLine.size())) {
+                                    ioFailed = true;
+                                    ioErrMsg = "Failed writing next query spec in MPI batch pipe";
+                                    break;
+                                }
+                            }
+                            uint64_t pktHdr[2] = {0, 0};
+                            if (!readPipeExactMpi(outPipe[0], pktHdr, sizeof(pktHdr)) ||
+                                pktHdr[0] != 0x524C5A5041463031ULL) {
+                                ioFailed = true;
+                                ioErrMsg = "Invalid packet header from MPI rabbitlastz batch pipe";
+                                break;
+                            }
+                            const size_t pafLen = static_cast<size_t>(pktHdr[1]);
+                            rawPaf.resize(pafLen);
+                            if (pafLen > 0 && !readPipeExactMpi(outPipe[0], &rawPaf[0], pafLen)) {
+                                ioFailed = true;
+                                ioErrMsg = "Truncated PAF payload from MPI rabbitlastz batch pipe";
+                                break;
+                            }
+
+                            if (pafLen > 0) {
+                                RcPaffySeqMap *queryMap = nullptr;
+                                if (alignMode != RC_PAFFY_NO_ALIGN && cj.chunkBPath != grp.chunkAPath) {
+                                    queryMap = rc_paffy_seqmap_load_fasta(cj.chunkBPath.c_str());
+                                    if (!queryMap) {
+                                        ioFailed = true;
+                                        ioErrMsg = "Failed loading query FASTA: " + cj.chunkBPath;
+                                        break;
+                                    }
+                                }
+                                struct QGuard {
+                                    RcPaffySeqMap *m;
+                                    ~QGuard() { if (m) rc_paffy_seqmap_destroy(m); }
+                                } qGuard{queryMap};
+
+                                char *outBuf = nullptr;
+                                size_t outLen = 0;
+                                int rc = rc_paffy_left_align_dechunk_mem(
+                                    rawPaf.data(), rawPaf.size(),
+                                    targetMap,
+                                    (cj.chunkBPath == grp.chunkAPath) ? targetMap : queryMap,
+                                    alignMode,
+                                    /*dechunk_query=*/true,
+                                    /*dechunk_target=*/true,
+                                    paffyThreads,
+                                    &outBuf, &outLen);
+                                if (rc != 0) {
+                                    std::free(outBuf);
+                                    ioFailed = true;
+                                    ioErrMsg = "rc_paffy_left_align_dechunk_mem failed in MPI";
+                                    break;
+                                }
+                                std::string finalPaf;
+                                if (outBuf && outLen > 0) finalPaf.assign(outBuf, outLen);
+                                std::free(outBuf);
+                                jobOutputs[jIdx] = std::move(finalPaf);
+                            } else {
+                                jobOutputs[jIdx].clear();
+                            }
+                        }
+
+                        if (!ioFailed) {
+                            (void)writePipeExactMpi(inPipe[1], "QUIT\n", 5);
+                        }
+                        ::close(inPipe[1]);
+                        ::close(outPipe[0]);
+                        errThread.join();
+
+                        int status = 0;
+                        ::waitpid(pid, &status, 0);
+                        int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+                        if (ioFailed || rc != 0) {
+                            std::ostringstream oss;
+                            oss << (ioFailed ? ioErrMsg : "MPI rabbitlastz batch worker failed")
+                                << " (rc=" << rc << ")";
+                            if (!errBytes.empty()) oss << "\nSTDERR:\n" << errBytes;
+                            throw std::runtime_error(oss.str());
+                        }
+                    }
                 }
 
                 /* Synchronize dechunked PAF pieces in exact canonical `(ownerIdx, pieceSlot)` order! */
@@ -1009,7 +1228,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                         if (R == 0) {
                             mappedToOrig = combined;
                             for (size_t d = 0; d < ow.ogStage && !mappedToOrig.empty(); ++d) {
-                                mappedToOrig = runSubprocessMpiSafe({bins.paffyBin, "dechunk", "--query"}, "", {}, &mappedToOrig).stdoutBytes;
+                                mappedToOrig = dechunkQueryOnlyMemMpi(mappedToOrig, std::min(16, nodeCores));
                             }
                         }
                         mpi.bcast_string(0, mappedToOrig);

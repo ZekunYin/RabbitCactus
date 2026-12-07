@@ -12,6 +12,7 @@ import hashlib
 import os
 import random
 import shutil
+import struct
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -173,6 +174,58 @@ def main():
             hashes = list(ex.map(worker_run, range(8)))
         assert all(h == ref_h0 for h in hashes), "Concurrent /dev/shm race produced mismatch!"
         print("  [PASS] Concurrent 8-process cold /dev/shm build + mmap race test exact.")
+
+        # 4. Multi-record short-query trimIngroups (2,500 records < 64 Kbp) + RABBITLASTZ_BATCH_PIPE=1 exactness vs scalar
+        rng_sq = random.Random(20261208)
+        t_text = t_fa.read_text()
+        t_flat = "".join(ln.strip() for ln in t_text.splitlines() if not ln.startswith(">"))
+        sq_fa = work / "trimmed_short_2500.fa"
+        with open(sq_fa, "w") as sf:
+            for qi in range(2500):
+                ln = rng_sq.choice([12, 95, 340, 980, 1650])
+                pos = rng_sq.randint(0, len(t_flat) - ln - 10)
+                sub = list(t_flat[pos : pos + ln])
+                for k in range(0, len(sub), 23):
+                    sub[k] = rng_sq.choice("ACGTacgtRYSWN")
+                s_str = "".join(sub)
+                if qi % 4 == 1:
+                    s_str = s_str.translate(str.maketrans("ACGTacgt", "TGCAtgca"))[::-1]
+                sf.write(f">id=trim|{qi}|{len(s_str)}|0\n{s_str}\n")
+
+        ref_sq, _ = run_cmd(scalar_exe, t_fa, sq_fa, flags0, {"RABBITLASTZ_SHM_CACHE": "0"})
+        ref_sq_hash = sha256_bytes(ref_sq)
+        for th in [1, 2, 6, 16]:
+            out_sq, _ = run_cmd(DROPIN_LASTZ, t_fa, sq_fa, flags0 + [f"-t{th}"], {"RABBITLASTZ_SHM_CACHE": "0"})
+            assert sha256_bytes(out_sq) == ref_sq_hash, f"Short-query batch -t{th} mismatch vs scalar!"
+
+        env_bp = os.environ.copy()
+        env_bp["RABBITLASTZ_SHM_CACHE"] = "0"
+        env_bp["RABBITLASTZ_BATCH_PIPE"] = "1"
+        bp_cmd = [
+            str(DROPIN_LASTZ),
+            f"{t_fa}[multiple][nameparse=darkspace]",
+            f"{sq_fa}[nameparse=darkspace]",
+            "--threads=8",
+            "--format=paf:wfmash",
+            "--ambiguous=iupac,100,100",
+            "--queryhspbest=300000",
+        ] + flags0
+        proc = subprocess.Popen(bp_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env_bp)
+        hdr1 = proc.stdout.read(16)
+        m1, l1 = struct.unpack("<QQ", hdr1)
+        assert m1 == 0x524C5A5041463031
+        p1 = proc.stdout.read(l1)
+        proc.stdin.write(f"{q_fa}[nameparse=darkspace]\n".encode())
+        proc.stdin.flush()
+        hdr2 = proc.stdout.read(16)
+        m2, l2 = struct.unpack("<QQ", hdr2)
+        assert m2 == 0x524C5A5041463031
+        p2 = proc.stdout.read(l2)
+        proc.stdin.write(b"QUIT\n")
+        proc.stdin.flush()
+        assert proc.wait() == 0
+        assert sha256_bytes(p1) == ref_sq_hash and sha256_bytes(p2) == ref_h0, "BATCH_PIPE stream mismatch vs scalar!"
+        print(f"  [PASS] 2,500-record trimIngroups short-query batch + BATCH_PIPE exact vs scalar ({len(ref_sq)} B).")
         print("ALL CACTUS DROP-IN CHECKS PASSED.")
     finally:
         shutil.rmtree(work, ignore_errors=True)

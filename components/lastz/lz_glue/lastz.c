@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 //-------+---------+---------+---------+---------+---------+---------+--------=
 //
 // File: lastz.c
@@ -1460,6 +1463,66 @@ next_target:
 	if ((collectHspsFromBoth) && (secondaryAnchors == NULL))
 		secondaryAnchors = new_segment_table (numDefaultAnchors, 0);
 
+	FILE*  batchOrigOut = NULL;
+	char*  batchMemBuf  = NULL;
+	size_t batchMemLen  = 0;
+	int    batchPipeOn  = 0;
+	{
+	const char* bpEnv = getenv ("RABBITLASTZ_BATCH_PIPE");
+	if ((bpEnv != NULL) && (bpEnv[0] == '1'))
+		{
+		batchPipeOn  = 1;
+		batchOrigOut = currParams->outputFile;
+		}
+	}
+
+	typedef struct
+		{
+		size_t  vOff;
+		size_t  hdrOff;
+		size_t  shortHdrOff;
+		size_t  trueHdrOff;
+		unspos  len;
+		unspos  trueLen;
+		unspos  startLoc;
+		int     revCompFlags;
+		u32     contig;
+		int32_t slotPlus;
+		int32_t slotMinus;
+		} ShortQuerySnap;
+
+	enum { SQ_BATCH_MAX_RECS = 2048, SQ_BATCH_MAX_BP = 1048576 };
+	ShortQuerySnap*         sqBatch     = NULL;
+	FastCliShortQueryInput* sqPreIn     = NULL;
+	u8*                     sqSeqArena  = NULL;
+	size_t                  sqSeqCap    = 0;
+	size_t                  sqSeqUsed   = 0;
+	char*                   sqHdrArena  = NULL;
+	size_t                  sqHdrCap    = 0;
+	size_t                  sqHdrUsed   = 0;
+	u32                     sqReplayIdx = 0;
+	u32                     sqReplayCnt = 0;
+	int32_t                 curSlotPlus  = -1;
+	int32_t                 curSlotMinus = -1;
+
+batch_next_query_file:
+	sqReplayIdx  = 0;
+	sqReplayCnt  = 0;
+	curSlotPlus  = -1;
+	curSlotMinus = -1;
+	fast_lastz_cli_set_active_batch_slot (-1);
+	if (batchPipeOn)
+		{
+		batchMemBuf = NULL;
+		batchMemLen = 0;
+		currParams->outputFile = open_memstream (&batchMemBuf, &batchMemLen);
+		if (currParams->outputFile == NULL)
+			suicide ("open_memstream failed in RABBITLASTZ_BATCH_PIPE");
+#ifdef allowSeveralTargets
+		havePrintedJobHeader = false;
+#endif
+		}
+
 #ifndef allowSeveralTargets
 	print_job_header ();
 	print_options ();
@@ -1476,10 +1539,183 @@ next_target:
 		{
 		memory_checkpoint_1 ("[[* Query #%d (loading)]]\n", numQueries);
 
-		dbg_timing_sub (debugClockSeq2);
-		queryExists = load_sequence (query);
-		dbg_timing_add (debugClockSeq2);
-		if (!queryExists) break;
+		curSlotPlus  = -1;
+		curSlotMinus = -1;
+		fast_lastz_cli_set_active_batch_slot (-1);
+
+		if (sqReplayIdx < sqReplayCnt)
+			{
+			const ShortQuerySnap* rec = &sqBatch[sqReplayIdx++];
+			query->len          = rec->len;
+			query->trueLen      = rec->trueLen;
+			query->startLoc     = rec->startLoc;
+			query->revCompFlags = rec->revCompFlags;
+			query->contig       = rec->contig;
+			if (rec->len > 0) memcpy (query->v, sqSeqArena + rec->vOff, (size_t)rec->len + 1u);
+			else if (query->v != NULL) query->v[0] = 0;
+			if (query->header != NULL)
+				{
+				if (rec->hdrOff != (size_t)-1) strcpy (query->header, sqHdrArena + rec->hdrOff);
+				else query->header[0] = 0;
+				}
+			if (query->shortHeader != NULL)
+				{
+				if (rec->shortHdrOff != (size_t)-1) strcpy (query->shortHeader, sqHdrArena + rec->shortHdrOff);
+				else query->shortHeader[0] = 0;
+				}
+			if (query->trueHeader != NULL)
+				{
+				if (rec->trueHdrOff != (size_t)-1) strcpy (query->trueHeader, sqHdrArena + rec->trueHdrOff);
+				else query->trueHeader[0] = 0;
+				}
+			curSlotPlus  = rec->slotPlus;
+			curSlotMinus = rec->slotMinus;
+			queryExists  = true;
+			}
+		else
+			{
+			dbg_timing_sub (debugClockSeq2);
+			queryExists = load_sequence (query);
+			dbg_timing_add (debugClockSeq2);
+			if (!queryExists) break;
+
+			if ((!applyChore)
+			 && (targCensus == NULL)
+			 && (query->len < 65536u)
+			 && fast_lastz_cli_can_batch_short_queries (currParams, query)
+			 && another_sequence (query))
+				{
+				u32    batchBp     = 0;
+				u32    nPre        = 0;
+				int    bothStrands = (currParams->whichStrand > 0) ? 1 : 0;
+
+				if (sqBatch == NULL)
+					{
+					sqBatch = (ShortQuerySnap*) malloc_or_die ("sqBatch", SQ_BATCH_MAX_RECS * sizeof(ShortQuerySnap));
+					sqPreIn = (FastCliShortQueryInput*) malloc_or_die ("sqPreIn", SQ_BATCH_MAX_RECS * sizeof(FastCliShortQueryInput));
+					}
+				sqSeqUsed   = 0;
+				sqHdrUsed   = 0;
+				sqReplayCnt = 0;
+				sqReplayIdx = 0;
+
+				while (true)
+					{
+					ShortQuerySnap* dst = &sqBatch[sqReplayCnt++];
+					size_t needSeq = (size_t)query->len + 1u;
+					if (sqSeqUsed + needSeq > sqSeqCap)
+						{
+						size_t ncap = (sqSeqCap == 0) ? (2u << 20) : (sqSeqCap * 2u);
+						while (ncap < sqSeqUsed + needSeq) ncap *= 2u;
+						sqSeqArena = (u8*) realloc_or_die ("sqSeqArena", sqSeqArena, ncap);
+						sqSeqCap   = ncap;
+						}
+					dst->vOff = sqSeqUsed;
+					if (query->len > 0)
+						memcpy (sqSeqArena + sqSeqUsed, query->v, needSeq);
+					else
+						sqSeqArena[sqSeqUsed] = 0;
+					sqSeqUsed += needSeq;
+
+					size_t hl  = (query->header      != NULL) ? (strlen(query->header)      + 1u) : 0u;
+					size_t shl = (query->shortHeader != NULL) ? (strlen(query->shortHeader) + 1u) : 0u;
+					size_t thl = (query->trueHeader  != NULL) ? (strlen(query->trueHeader)  + 1u) : 0u;
+					if (sqHdrUsed + hl + shl + thl > sqHdrCap)
+						{
+						size_t ncap = (sqHdrCap == 0) ? (512u << 10) : (sqHdrCap * 2u);
+						while (ncap < sqHdrUsed + hl + shl + thl) ncap *= 2u;
+						sqHdrArena = (char*) realloc_or_die ("sqHdrArena", sqHdrArena, ncap);
+						sqHdrCap   = ncap;
+						}
+					if (hl > 0u)  { dst->hdrOff      = sqHdrUsed; memcpy (sqHdrArena + sqHdrUsed, query->header,      hl);  sqHdrUsed += hl;  }
+					else          { dst->hdrOff      = (size_t)-1; }
+					if (shl > 0u) { dst->shortHdrOff = sqHdrUsed; memcpy (sqHdrArena + sqHdrUsed, query->shortHeader, shl); sqHdrUsed += shl; }
+					else          { dst->shortHdrOff = (size_t)-1; }
+					if (thl > 0u) { dst->trueHdrOff  = sqHdrUsed; memcpy (sqHdrArena + sqHdrUsed, query->trueHeader,  thl); sqHdrUsed += thl; }
+					else          { dst->trueHdrOff  = (size_t)-1; }
+
+					dst->len          = query->len;
+					dst->trueLen      = query->trueLen;
+					dst->startLoc     = query->startLoc;
+					dst->revCompFlags = query->revCompFlags;
+					dst->contig       = query->contig;
+					dst->slotPlus     = -1;
+					dst->slotMinus    = -1;
+
+					batchBp += query->len;
+					if ((query->len >= 65536u)
+					 || (sqReplayCnt >= SQ_BATCH_MAX_RECS)
+					 || (batchBp >= SQ_BATCH_MAX_BP)
+					 || (!another_sequence (query)))
+						break;
+
+					dbg_timing_sub (debugClockSeq2);
+					if (!load_sequence (query))
+						{
+						dbg_timing_add (debugClockSeq2);
+						break;
+						}
+					dbg_timing_add (debugClockSeq2);
+					}
+
+				for (u32 bi = 0; bi < sqReplayCnt; bi++)
+					{
+					if ((sqBatch[bi].len > 0) && (sqBatch[bi].len < 65536u))
+						{
+						u32 pi = nPre++;
+						sqPreIn[pi].fwd_v = sqSeqArena + sqBatch[bi].vOff;
+						sqPreIn[pi].len   = sqBatch[bi].len;
+						sqBatch[bi].slotPlus  = bothStrands ? (int32_t)(2u * pi) : (int32_t)pi;
+						sqBatch[bi].slotMinus = bothStrands ? (int32_t)(2u * pi + 1u) : -1;
+						}
+					}
+
+				if ((nPre >= 2u) || ((nPre == 1u) && bothStrands))
+					{
+					dbg_timing_sub (debugClockSegTable);
+					fast_lastz_cli_presearch_short_batch (target, currParams, voidHitProcInfo,
+					                                      sqPreIn, nPre, bothStrands);
+					dbg_timing_add (debugClockSegTable);
+					}
+				else
+					{
+					for (u32 bi = 0; bi < sqReplayCnt; bi++)
+						{
+						sqBatch[bi].slotPlus  = -1;
+						sqBatch[bi].slotMinus = -1;
+						}
+					}
+
+				// Restore sqBatch[0] into query for iteration 0 of replay
+				{
+				const ShortQuerySnap* rec0 = &sqBatch[sqReplayIdx++];
+				query->len          = rec0->len;
+				query->trueLen      = rec0->trueLen;
+				query->startLoc     = rec0->startLoc;
+				query->revCompFlags = rec0->revCompFlags;
+				query->contig       = rec0->contig;
+				if (rec0->len > 0) memcpy (query->v, sqSeqArena + rec0->vOff, (size_t)rec0->len + 1u);
+				else if (query->v != NULL) query->v[0] = 0;
+				if (query->header != NULL)
+					{
+					if (rec0->hdrOff != (size_t)-1) strcpy (query->header, sqHdrArena + rec0->hdrOff);
+					else query->header[0] = 0;
+					}
+				if (query->shortHeader != NULL)
+					{
+					if (rec0->shortHdrOff != (size_t)-1) strcpy (query->shortHeader, sqHdrArena + rec0->shortHdrOff);
+					else query->shortHeader[0] = 0;
+					}
+				if (query->trueHeader != NULL)
+					{
+					if (rec0->trueHdrOff != (size_t)-1) strcpy (query->trueHeader, sqHdrArena + rec0->trueHdrOff);
+					else query->trueHeader[0] = 0;
+					}
+				curSlotPlus  = rec0->slotPlus;
+				curSlotMinus = rec0->slotMinus;
+				}
+				}
+			}
 		debugSequenceState_2;
 
 		if      (!applyChore)           numQueries++;
@@ -1612,6 +1848,7 @@ next_target:
 			}
 
 		if ((fast_lastz_cli_get_threads() >= 2)
+		 && (curSlotPlus < 0)
 		 && (currParams->whichStrand > 0)
 		 && (!collectHspsFromBoth)
 		 && (!applyChore)
@@ -1639,10 +1876,12 @@ next_target:
 			goto cleanup_query;
 			}
 
+		fast_lastz_cli_set_active_batch_slot (curSlotPlus);
 		abortQuery = !start_one_strand (target, targPositions, query,
 		                                /* empty anchors */ emptyAnchors,
 		                                /* prev anchor count */ 0,
 		                                hitProc, voidHitProcInfo);
+		fast_lastz_cli_set_active_batch_slot (-1);
 		emptyAnchors = false;
 		if (abortQuery) goto cleanup_query;
 
@@ -1706,10 +1945,12 @@ next_target:
 				limit_segment_table (anchors, 0);
 				}
 
+			fast_lastz_cli_set_active_batch_slot (curSlotMinus);
 			abortQuery = !start_one_strand (target, targPositions, query,
 			                                /* empty anchors */ emptyAnchors || (!collectHspsFromBoth),
 			                                prevAnchorCount,
 			                                hitProc, voidHitProcInfo);
+			fast_lastz_cli_set_active_batch_slot (-1);
 			if (abortQuery) goto cleanup_query;
 
 			// finish alignment for "reverse" strand hits;  note that if we are
@@ -1766,6 +2007,74 @@ next_target:
 			currParams->rev2 = NULL;
 			}
 		}
+
+	if (batchPipeOn)
+		{
+		uint64_t pktHdr[2];
+		char     nextSpec[4096];
+		size_t   slen;
+
+		print_job_footer ();
+		fclose (currParams->outputFile);
+		currParams->outputFile = batchOrigOut;
+
+		pktHdr[0] = 0x524C5A5041463031ULL; /* "RLZPAF01" */
+		pktHdr[1] = (uint64_t) batchMemLen;
+		if (fwrite (pktHdr, sizeof(uint64_t), 2, batchOrigOut) != 2)
+			suicide ("fwrite packet header failed in RABBITLASTZ_BATCH_PIPE");
+		if ((batchMemLen > 0)
+		 && (fwrite (batchMemBuf, 1, batchMemLen, batchOrigOut) != batchMemLen))
+			suicide ("fwrite packet payload failed in RABBITLASTZ_BATCH_PIPE");
+		fflush (batchOrigOut);
+		free (batchMemBuf);
+		batchMemBuf = NULL;
+		batchMemLen = 0;
+
+		if (fgets (nextSpec, sizeof(nextSpec), stdin) != NULL)
+			{
+			slen = strlen (nextSpec);
+			while ((slen > 0) && ((nextSpec[slen - 1] == '\n') || (nextSpec[slen - 1] == '\r')))
+				nextSpec[--slen] = '\0';
+			if ((slen > 0) && (strcmp (nextSpec, "QUIT") != 0))
+				{
+				free_sequence (query);
+				query = NULL;
+				currParams->seq2 = NULL;
+				free_if_valid ("lz.seq2Filename", currParams->seq2Filename);
+				currParams->seq2Filename = copy_string (nextSpec);
+				query = open_sequence_file
+				           (currParams->seq2Filename, seq_type_unknown,
+				            /* choresAllowed */ true, NULL,
+				            currParams->queryMem,
+				            currParams->needTrueLengths, currParams->allowAmbiDNA,
+				            currParams->maskedScoring->qToComplement);
+				currParams->seq2 = query;
+				if (!another_sequence (query))
+					suicidef ("query file %s contains no sequence", query->filename);
+				if (anchors != NULL)
+					{
+					empty_segment_table (anchors);
+					limit_segment_table (anchors, coverageLimit);
+					}
+				if (secondaryAnchors != NULL)
+					empty_segment_table (secondaryAnchors);
+				numQueries = 0;
+				numChores  = 0;
+				goto batch_next_query_file;
+				}
+			}
+		free_if_valid ("sqBatch",    sqBatch);    sqBatch    = NULL;
+		free_if_valid ("sqPreIn",    sqPreIn);    sqPreIn    = NULL;
+		free_if_valid ("sqSeqArena", sqSeqArena); sqSeqArena = NULL;
+		free_if_valid ("sqHdrArena", sqHdrArena); sqHdrArena = NULL;
+		endClock = clock();
+		goto show_stats_and_clean_up;
+		}
+
+	free_if_valid ("sqBatch",    sqBatch);    sqBatch    = NULL;
+	free_if_valid ("sqPreIn",    sqPreIn);    sqPreIn    = NULL;
+	free_if_valid ("sqSeqArena", sqSeqArena); sqSeqArena = NULL;
+	free_if_valid ("sqHdrArena", sqHdrArena); sqHdrArena = NULL;
 
 	if (currParams->anchorsFile != NULL)
 		{

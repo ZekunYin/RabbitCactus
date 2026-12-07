@@ -62,7 +62,7 @@ all: librc_engine.a rabbit-cactus
 
 mpi: all rabbit-cactus-mpi rabbit-cactus-hal2maf-mpi
 
-%.o: %.cpp
+%.o: %.cpp $(wildcard *.h)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 
 rc_mpi_transport.o: rc_mpi_transport.cpp rc_mpi_transport.h

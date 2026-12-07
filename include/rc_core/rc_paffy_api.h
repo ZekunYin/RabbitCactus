@@ -62,6 +62,40 @@ int rc_paffy_pipeline_mem(const char *in_paf_buf,
                           char **out_paf_buf,
                           size_t *out_len);
 
+/*
+ * Pre-indexed FASTA sequence dictionary (`header -> uppercase/raw sequence`) that can be
+ * cached per target chunk across all queries aligned to that target, eliminating repeated
+ * single-threaded `fastaReadToFunction` parsing in `paffy left_align`.
+ */
+typedef struct RcPaffySeqMap RcPaffySeqMap;
+
+enum {
+    RC_PAFFY_NO_ALIGN        = 0,
+    RC_PAFFY_LEFT_ALIGN      = 1,
+    RC_PAFFY_CANONICAL_ALIGN = 2
+};
+
+RcPaffySeqMap *rc_paffy_seqmap_from_mem(const char *fasta_buf, size_t fasta_len);
+RcPaffySeqMap *rc_paffy_seqmap_load_fasta(const char *fasta_path);
+void           rc_paffy_seqmap_destroy(RcPaffySeqMap *map);
+
+/*
+ * Fused parallel in-memory `paffy left_align [--canonical] | paffy dechunk [--query|--target]`.
+ * 100% byte-for-byte identical to running CLI `paffy left_align` piped into `paffy dechunk`.
+ * When `align_mode == RC_PAFFY_NO_ALIGN`, `target_seqs` and `query_seqs` may be NULL
+ * (performing parallel in-memory `paffy dechunk` only).
+ */
+int rc_paffy_left_align_dechunk_mem(const char *in_paf_buf,
+                                    size_t in_len,
+                                    const RcPaffySeqMap *target_seqs,
+                                    const RcPaffySeqMap *query_seqs,
+                                    int align_mode,
+                                    bool dechunk_query,
+                                    bool dechunk_target,
+                                    int threads,
+                                    char **out_paf_buf,
+                                    size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

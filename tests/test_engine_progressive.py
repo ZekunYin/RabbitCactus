@@ -103,7 +103,7 @@ def main():
         anc2_c1 = mutate_seq(root_c1, rng, 0.02, 0.002)
         anc2_c2 = mutate_seq(root_c2, rng, 0.02, 0.002)
 
-        spA = {"chr1": mutate_seq(anc1_c1, rng, 0.02), "chr2": mutate_seq(anc1_c2, rng, 0.02)}
+        spA = {"chr1": "RYKMSWBDHVrykmswbdhv" + mutate_seq(anc1_c1, rng, 0.02), "chr2": mutate_seq(anc1_c2, rng, 0.02)}
         spB = {"scaf1": mutate_seq(anc1_c1, rng, 0.025), "scaf2": mutate_seq(anc1_c2, rng, 0.025)}
         spC = {"ctg1": mutate_seq(anc2_c1, rng, 0.025), "ctg2": mutate_seq(anc2_c2, rng, 0.025)}
         spD = {"seq1": mutate_seq(anc2_c1, rng, 0.03), "seq2": mutate_seq(anc2_c2, rng, 0.03)}

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <iostream>
 #include <mutex>
 #include <omp.h>
+#include <sched.h>
 #include <sstream>
 #include <stdexcept>
 #include <sys/statvfs.h>
@@ -117,7 +119,8 @@ static SubprocResult runSubprocess(const std::vector<std::string> &args,
                                    const std::string *stdinData = nullptr,
                                    const std::string &stdoutFilePath = "",
                                    bool appendStdout = false,
-                                   bool checkZero = true) {
+                                   bool checkZero = true,
+                                   const std::vector<int> *pinCpus = nullptr) {
     int inPipe[2]  = {-1, -1};
     int outPipe[2] = {-1, -1};
     int errPipe[2] = {-1, -1};
@@ -131,6 +134,14 @@ static SubprocResult runSubprocess(const std::vector<std::string> &args,
         throw std::runtime_error("fork() failed running " + args.front());
     }
     if (pid == 0) {
+        if (pinCpus && !pinCpus->empty()) {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            for (int c : *pinCpus) {
+                if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
+            }
+            (void)::sched_setaffinity(0, sizeof(cs), &cs);
+        }
         if (!cwd.empty()) {
             if (::chdir(cwd.c_str()) != 0) ::_exit(126);
         }
@@ -258,20 +269,168 @@ static void extractLastzSeedMeta(const std::vector<std::string> &lzArgs, int &ou
     }
 }
 
+struct CpuSocketInfo {
+    int              nodeId = 0;
+    int              numThreads = 1;
+    std::vector<int> cpus;
+};
+
+static std::vector<CpuSocketInfo> discoverNumaSockets(int totalCores) {
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    std::vector<int> activeCpus;
+    if (::sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &allowed)) activeCpus.push_back(c);
+        }
+    }
+
+    std::vector<std::pair<int, std::vector<int>>> nodeBuckets;
+    for (int c : activeCpus) {
+        int foundNode = 0;
+        for (int n = 0; n < 16; ++n) {
+            std::error_code ec;
+            if (fs::exists("/sys/devices/system/node/node" + std::to_string(n) + "/cpu" + std::to_string(c), ec)) {
+                foundNode = n;
+                break;
+            }
+        }
+        bool placed = false;
+        for (auto &nb : nodeBuckets) {
+            if (nb.first == foundNode) {
+                nb.second.push_back(c);
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            nodeBuckets.push_back({foundNode, {c}});
+        }
+    }
+    std::sort(nodeBuckets.begin(), nodeBuckets.end(), [](const auto &a, const auto &b) {
+        return a.first < b.first;
+    });
+
+    std::vector<CpuSocketInfo> sockets;
+    if (nodeBuckets.size() >= 2 && totalCores >= static_cast<int>(nodeBuckets.size()) * 2) {
+        int nSock = static_cast<int>(nodeBuckets.size());
+        int baseT = totalCores / nSock;
+        int remT  = totalCores % nSock;
+        for (int s = 0; s < nSock; ++s) {
+            int wantT = baseT + (s < remT ? 1 : 0);
+            std::vector<int> subCpus = nodeBuckets[static_cast<size_t>(s)].second;
+            if (static_cast<int>(subCpus.size()) > wantT) {
+                subCpus.resize(static_cast<size_t>(wantT));
+            }
+            sockets.push_back(CpuSocketInfo{
+                nodeBuckets[static_cast<size_t>(s)].first,
+                std::max(1, std::min(64, wantT)),
+                std::move(subCpus)
+            });
+        }
+    } else if (totalCores > 64) {
+        int t0 = totalCores / 2;
+        int t1 = totalCores - t0;
+        std::vector<int> c0, c1;
+        if (static_cast<int>(activeCpus.size()) >= totalCores) {
+            c0.assign(activeCpus.begin(), activeCpus.begin() + t0);
+            c1.assign(activeCpus.begin() + t0, activeCpus.begin() + totalCores);
+        }
+        sockets.push_back(CpuSocketInfo{0, std::min(64, t0), std::move(c0)});
+        sockets.push_back(CpuSocketInfo{0, std::min(64, t1), std::move(c1)});
+    } else {
+        std::vector<int> c0 = activeCpus;
+        if (static_cast<int>(c0.size()) > totalCores) c0.resize(static_cast<size_t>(totalCores));
+        sockets.push_back(CpuSocketInfo{
+            nodeBuckets.empty() ? 0 : nodeBuckets[0].first,
+            std::max(1, std::min(64, totalCores)),
+            std::move(c0)
+        });
+    }
+    return sockets;
+}
+
+static uint64_t queryMemAvailableBytes() {
+    std::ifstream ifs("/proc/meminfo");
+    std::string key, unit;
+    uint64_t valKb = 0;
+    uint64_t fallbackFreeKb = 0;
+    while (ifs >> key >> valKb) {
+        std::getline(ifs, unit);
+        if (key == "MemAvailable:") return valKb * 1024ULL;
+        if (key == "MemFree:") fallbackFreeKb = valKb;
+    }
+    return (fallbackFreeKb > 0) ? (fallbackFreeKb * 1024ULL) : (64ULL << 30);
+}
+
+static bool readPipeExact(int fd, void *dst, size_t len) {
+    uint8_t *p = static_cast<uint8_t *>(dst);
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t r = ::read(fd, p, std::min<size_t>(rem, 1u << 20));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        p += r;
+        rem -= static_cast<size_t>(r);
+    }
+    return true;
+}
+
+static bool writePipeExact(int fd, const void *src, size_t len) {
+    const uint8_t *p = static_cast<const uint8_t *>(src);
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t w = ::write(fd, p, rem);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        p += w;
+        rem -= static_cast<size_t>(w);
+    }
+    return true;
+}
+
+static std::string dechunkQueryOnlyMem(const std::string &inPaf, int threads) {
+    if (inPaf.empty()) return {};
+    char *outBuf = nullptr;
+    size_t outLen = 0;
+    if (rc_paffy_left_align_dechunk_mem(inPaf.data(), inPaf.size(),
+                                        nullptr, nullptr,
+                                        RC_PAFFY_NO_ALIGN,
+                                        /*dechunk_query=*/true,
+                                        /*dechunk_target=*/false,
+                                        threads, &outBuf, &outLen) != 0) {
+        throw std::runtime_error("rc_paffy_left_align_dechunk_mem(query-only) failed");
+    }
+    std::string res;
+    if (outBuf && outLen > 0) res.assign(outBuf, outLen);
+    std::free(outBuf);
+    return res;
+}
+
 /* Cached chunked FASTA + HitMeter for one `(fastaPath)` */
 struct ChunkedGenomeEntry {
     std::string fastaPath;
     std::vector<std::string> chunkPaths;
-    std::vector<std::string> chunkBytes; /* Kept in RAM while referenced for zero-disk HitMeter! */
     std::mutex meterMutex;
     std::unordered_map<int, std::vector<RcLastzHitMeter *>> metersByStep;
 
     ~ChunkedGenomeEntry() {
+        clearMeters();
+    }
+
+    void clearMeters() {
+        std::lock_guard<std::mutex> lk(meterMutex);
         for (auto &kv : metersByStep) {
             for (RcLastzHitMeter *m : kv.second) {
                 if (m) rc_lastz_meter_destroy(m);
             }
         }
+        metersByStep.clear();
     }
 
     const std::vector<RcLastzHitMeter *> &getOrBuildMeters(int step, int threads) {
@@ -279,9 +438,14 @@ struct ChunkedGenomeEntry {
         auto it = metersByStep.find(step);
         if (it != metersByStep.end()) return it->second;
         auto &vec = metersByStep[step];
-        vec.resize(chunkBytes.size(), nullptr);
-        for (size_t i = 0; i < chunkBytes.size(); ++i) {
-            vec[i] = rc_lastz_meter_create_from_fasta(chunkBytes[i].data(), chunkBytes[i].size(), step, 1, threads);
+        const size_t nC = chunkPaths.size();
+        vec.resize(nC, nullptr);
+        #pragma omp parallel for num_threads(std::max(1, std::min<int>(threads, static_cast<int>(nC)))) schedule(dynamic, 1)
+        for (size_t i = 0; i < nC; ++i) {
+            std::string cb = slurpFile(chunkPaths[i]);
+            /* Sampled target step (>= step, capped so 90 Mbp builds in ~15 ms) for LPT cost ranking */
+            int effTgtStep = std::max(step, static_cast<int>(cb.size() / 3000000ULL));
+            vec[i] = rc_lastz_meter_create_from_fasta(cb.data(), cb.size(), effTgtStep, 1, 1);
         }
         return vec;
     }
@@ -507,6 +671,7 @@ static void validateChalGenomes(const std::string &chalPath,
 } // namespace
 
 EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const EngineBinPaths &bins) {
+    ::signal(SIGPIPE, SIG_IGN);
     const double tStart = nowSec();
     EngineRunStats stats{};
 
@@ -514,6 +679,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         ? opts.maxCores
         : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     const int consCores = (opts.consCores > 0) ? std::min(opts.consCores, totalCores) : totalCores;
+    const std::vector<CpuSocketInfo> sockets = discoverNumaSockets(totalCores);
 
     /* 1. Load XML config + apply CLI overrides + build ProgressivePlan */
     const double tPlan0 = nowSec();
@@ -547,44 +713,76 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                                 opts.branchScale, opts.chromInfoPath);
     stats.planSeconds = nowSec() - tPlan0;
 
-    /* Choose fast staging directory (prefer /dev/shm when free space >= 8 GiB and enough headroom) */
+    /* Choose fast staging directory:
+     *   - If `--workDir` is explicitly given, honor it for bulk files (pp/chunks/c2h/refs) so large whole-genome
+     *     runs (e.g. 10-bird 11.2 Gbp -> ~130 GB intermediate .c2h/.fa) never overflow `/dev/shm` tmpfs, while
+     *     still placing `shmIdxDir` (`RABBITLASTZ_SHM_DIR`) in `/dev/shm` and wiping it after each wave!
+     *   - Otherwise use `/dev/shm` when input footprint fits comfortably (`36x` compressed `.gz` / `16x` raw). */
     uint64_t approxInputBytes = 0;
+    bool anyGzipInput = false;
     for (const auto &kv : plan.inputSeqMap) {
         std::error_code ec;
         if (fs::is_regular_file(kv.second, ec)) {
             approxInputBytes += fs::file_size(kv.second, ec);
         }
+        if (kv.second.size() >= 3 && kv.second.compare(kv.second.size() - 3, 3, ".gz") == 0) {
+            anyGzipInput = true;
+        }
     }
 
     fs::path baseStage;
+    uint64_t shmFreeBytes = 0;
     struct statvfs shmVfs{};
     if (::statvfs("/dev/shm", &shmVfs) == 0) {
-        uint64_t freeBytes = static_cast<uint64_t>(shmVfs.f_bavail) * static_cast<uint64_t>(shmVfs.f_frsize);
-        if (freeBytes > std::max<uint64_t>(8ULL << 30, approxInputBytes * 6ULL)) {
-            baseStage = "/dev/shm";
-        }
+        shmFreeBytes = static_cast<uint64_t>(shmVfs.f_bavail) * static_cast<uint64_t>(shmVfs.f_frsize);
+    }
+    const uint64_t shmSafetyMul = anyGzipInput ? 48ULL : 16ULL;
+    if (opts.workDir.empty() && shmFreeBytes > std::max<uint64_t>(8ULL << 30, approxInputBytes * shmSafetyMul)) {
+        baseStage = "/dev/shm";
     }
     if (baseStage.empty()) {
         baseStage = !opts.workDir.empty() ? fs::path(opts.workDir) : fs::temp_directory_path();
     }
-    fs::path stageRoot = baseStage / ("rc_engine_" + std::to_string(::getpid()) + "_" +
-                                      std::to_string(static_cast<uint64_t>(tStart * 1000.0)));
-    fs::path shmIdxDir = stageRoot / "lastz_idx";
+    const std::string sessionTag = std::to_string(::getpid()) + "_" +
+                                   std::to_string(static_cast<uint64_t>(tStart * 1000.0));
+    fs::path stageRoot = baseStage / ("rc_engine_" + sessionTag);
+    fs::path shmIdxDir = (shmFreeBytes >= (16ULL << 30))
+        ? (fs::path("/dev/shm") / ("rc_lzidx_" + sessionTag))
+        : (stageRoot / "lastz_idx");
+    fs::create_directories(stageRoot);
     fs::create_directories(shmIdxDir);
 
     struct StageCleaner {
-        fs::path p;
+        fs::path p1;
+        fs::path p2;
         ~StageCleaner() {
             std::error_code ec;
-            if (!p.empty()) fs::remove_all(p, ec);
+            if (!p1.empty()) fs::remove_all(p1, ec);
+            if (!p2.empty()) fs::remove_all(p2, ec);
         }
-    } cleaner{stageRoot};
+    } cleaner{stageRoot, shmIdxDir};
+
+    auto logProgress = [&](const std::string &msg) {
+        const double el = nowSec() - tStart;
+        std::fprintf(stderr, "[rabbit-cactus +%.1fs] %s\n", el, msg.c_str());
+        std::fflush(stderr);
+        if (!opts.logFilePath.empty()) {
+            std::ofstream lf(opts.logFilePath, std::ios::out | std::ios::app);
+            lf << "[rabbit-cactus +" << el << "s] " << msg << "\n";
+        }
+    };
+
+    logProgress("Starting progressive workflow: " + std::to_string(plan.inputSeqMap.size()) +
+                " leaves, " + std::to_string(plan.subproblemsPostOrder.size()) +
+                " ancestors, sockets=" + std::to_string(sockets.size()) +
+                " (" + std::to_string(sockets[0].numThreads) + "T/socket, stage=" + stageRoot.string() + ")");
 
     /* 2. Sanitize & preprocess all required leaf genomes via native C++ + librc_red */
     const double tPp0 = nowSec();
     auto leafInfos = preprocessInputGenomes(plan.inputSeqMap, config, opts.skipPreprocessor,
                                             (stageRoot / "pp").string(), totalCores);
     stats.preprocessSeconds = nowSec() - tPp0;
+    logProgress("Leaf preprocessing (Red masking) finished in " + std::to_string(stats.preprocessSeconds) + "s");
 
     /* 3. Progressive Cross-Layer Barrier-Free DAG Execution */
     const double tDag0 = nowSec();
@@ -626,7 +824,6 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         std::string cp;
         while (iss >> cp) {
             entry->chunkPaths.push_back(cp);
-            entry->chunkBytes.push_back(slurpFile(cp));
         }
 
         std::lock_guard<std::mutex> lk(chunkCacheMutex);
@@ -783,8 +980,36 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
 
         /* B. Execute all runnable chunk-pair alignments across all tree layers using Hit-Metered LPT + Target-Pinning! */
         if (!runnablePairs.empty()) {
-            /* Chunk all referenced FASTAs & build ChunkJobs */
+            /* 1. Chunk all unique FASTAs referenced in this wave in parallel! */
+            {
+                std::unordered_set<std::string> uniqSet;
+                for (const auto &ow : runnablePairs) {
+                    uniqSet.insert(ow.targetFasta);
+                    uniqSet.insert(ow.queryFasta);
+                }
+                std::vector<std::string> uniqFastas(uniqSet.begin(), uniqSet.end());
+                std::sort(uniqFastas.begin(), uniqFastas.end());
+                std::string chunkErr;
+                #pragma omp parallel for num_threads(std::min<int>(totalCores, std::max<int>(1, static_cast<int>(uniqFastas.size())))) schedule(dynamic, 1)
+                for (size_t ui = 0; ui < uniqFastas.size(); ++ui) {
+                    try {
+                        (void)getChunkedGenome(uniqFastas[ui]);
+                    } catch (const std::exception &e) {
+                        #pragma omp critical
+                        {
+                            if (chunkErr.empty()) chunkErr = e.what();
+                        }
+                    }
+                }
+                if (!chunkErr.empty()) throw std::runtime_error(chunkErr);
+            }
+
+            /* 2. Build HitMeters per target & collect ChunkJobs, then score all ChunkJobs in parallel via OpenMP! */
             std::vector<ChunkJob> jobs;
+            std::vector<const RcLastzHitMeter *> jobMeters;
+            std::vector<int> jobWithTrans;
+            std::unordered_set<std::string> uniqQueryChunkSet;
+
             for (size_t oi = 0; oi < runnablePairs.size(); ++oi) {
                 auto &ow = runnablePairs[oi];
                 auto cgA = getChunkedGenome(ow.targetFasta);
@@ -796,25 +1021,46 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 auto lzArgs = config.getLastzArgsForDistance(ow.distance);
                 int step = 1, withTrans = 1;
                 extractLastzSeedMeta(lzArgs, step, withTrans);
-                const auto &meters = cgA->getOrBuildMeters(step, std::min(8, totalCores));
+                const auto &meters = cgA->getOrBuildMeters(step, totalCores);
+
+                for (const auto &qp : cgB->chunkPaths) uniqQueryChunkSet.insert(qp);
 
                 for (size_t ia = 0; ia < ow.numChunksA; ++ia) {
                     for (size_t ib = 0; ib < ow.numChunksB; ++ib) {
-                        uint64_t hits = 1000;
-                        if (meters[ia] != nullptr) {
-                            hits += rc_lastz_count_hits(meters[ia],
-                                                        cgB->chunkBytes[ib].data(),
-                                                        cgB->chunkBytes[ib].size(),
-                                                        1, withTrans, 1,
-                                                        nullptr, 0, nullptr);
-                        }
                         jobs.push_back(ChunkJob{
                             oi, ia, ib, ia * ow.numChunksB + ib,
                             cgA->chunkPaths[ia],
                             cgB->chunkPaths[ib],
                             lzArgs,
-                            hits
+                            1000ULL
                         });
+                        jobMeters.push_back(meters[ia]);
+                        jobWithTrans.push_back(withTrans);
+                    }
+                }
+            }
+
+            /* Load unique query chunks once into a wave-local map, score all jobs across all cores, then free immediately! */
+            {
+                std::vector<std::string> uniqQPaths(uniqQueryChunkSet.begin(), uniqQueryChunkSet.end());
+                std::vector<std::string> uniqQData(uniqQPaths.size());
+                #pragma omp parallel for num_threads(std::min<int>(totalCores, std::max<int>(1, static_cast<int>(uniqQPaths.size())))) schedule(dynamic, 1)
+                for (size_t qi = 0; qi < uniqQPaths.size(); ++qi) {
+                    uniqQData[qi] = slurpFile(uniqQPaths[qi]);
+                }
+                std::unordered_map<std::string, size_t> qIdxMap;
+                qIdxMap.reserve(uniqQPaths.size() * 2);
+                for (size_t qi = 0; qi < uniqQPaths.size(); ++qi) qIdxMap.emplace(uniqQPaths[qi], qi);
+
+                #pragma omp parallel for num_threads(totalCores) schedule(dynamic, 16)
+                for (size_t ji = 0; ji < jobs.size(); ++ji) {
+                    const RcLastzHitMeter *m = jobMeters[ji];
+                    if (m != nullptr) {
+                        const std::string &qb = uniqQData[qIdxMap.at(jobs[ji].chunkBPath)];
+                        /* Uniformly sample ~500k k-mers per query chunk (exact step=1 on <=500 kb chunks) */
+                        int sampleQStep = std::max(1, static_cast<int>(qb.size() / 500000ULL));
+                        jobs[ji].estHits += rc_lastz_count_hits(
+                            m, qb.data(), qb.size(), sampleQStep, jobWithTrans[ji], 1, nullptr, 0, nullptr);
                     }
                 }
             }
@@ -828,59 +1074,319 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
 
             const size_t nJobs = jobs.size();
             stats.totalChunkPairsAligned += nJobs;
+            const double tWave0 = nowSec();
 
             if (nJobs > 0) {
-                /* Adaptive worker concurrency vs inner rabbitlastz thread count:
-                 *   - Small batch (e.g. pilot2 nJobs=1): 1 worker x 72 threads (or 36t) -> zero idle cores!
-                 *   - Large batch (e.g. 10-bird nJobs=200): 18 workers x 4 threads -> high throughput + LPT tail elimination! */
-                int threadsPerJob = 4;
-                if (static_cast<int>(nJobs) < totalCores / 4) {
-                    threadsPerJob = std::max(1, std::min(36, totalCores / static_cast<int>(nJobs)));
-                }
-                const int numWorkers = std::max(1, std::min(static_cast<int>(nJobs), totalCores / threadsPerJob));
+                /* Group chunk-pairs by (targetChunk, lzArgs) so each NUMA socket builds a target CSR + 4-bit t_cls4
+                 * index ONCE in socket-local RAM (0 /dev/shm thrashing, 0 cross-socket UPI!) and streams all queries
+                 * against that warm L3-resident target via RABBITLASTZ_BATCH_PIPE + fused in-memory paffy! */
+                struct TargetBatchGroup {
+                    std::string              chunkAPath;
+                    std::vector<std::string> lzArgs;
+                    uint64_t                 totalEstHits = 0;
+                    std::vector<size_t>      jobIndices;
+                };
 
-                std::atomic<size_t> nextJob{0};
+                std::vector<TargetBatchGroup> groups;
+                {
+                    std::unordered_map<std::string, size_t> gMap;
+                    for (size_t ji = 0; ji < nJobs; ++ji) {
+                        std::string key = jobs[ji].chunkAPath;
+                        for (const auto &a : jobs[ji].lzArgs) {
+                            key.push_back('\x1f');
+                            key += a;
+                        }
+                        auto [it, ins] = gMap.emplace(key, groups.size());
+                        if (ins) {
+                            groups.push_back(TargetBatchGroup{jobs[ji].chunkAPath, jobs[ji].lzArgs, 0ULL, {}});
+                        }
+                        auto &g = groups[it->second];
+                        g.totalEstHits += jobs[ji].estHits;
+                        g.jobIndices.push_back(ji);
+                    }
+                }
+
+                /* Determine max NUMA-local sub-socket worker slots (~6 cores/worker, capped by MemAvailable)
+                 * so single-contig macrochromosome gapped_extend never starves 35 sibling cores on a 36-core socket! */
+                int maxPerSock = 1;
+                if (!sockets.empty()) {
+                    int sCores = sockets[0].numThreads;
+                    if (sCores >= 12)     maxPerSock = sCores / 6;
+                    else if (sCores >= 8) maxPerSock = 2;
+                }
+                {
+                    uint64_t availRam = queryMemAvailableBytes();
+                    size_t maxByRam = (availRam > (18ULL << 30))
+                        ? std::max<size_t>(sockets.size(), static_cast<size_t>((availRam - (16ULL << 30)) / (2560ULL << 20)))
+                        : std::max<size_t>(1u, sockets.size());
+                    int ramPerSock = std::max(1, static_cast<int>(maxByRam / std::max<size_t>(1u, sockets.size())));
+                    maxPerSock = std::min(maxPerSock, ramPerSock);
+                }
+                const size_t targetMaxWorkers = std::max<size_t>(1u, sockets.size() * static_cast<size_t>(maxPerSock));
+
+                /* Split large multi-query groups when a wave has fewer groups than workers (require >=4 queries
+                 * after filling physical sockets so target index build always amortizes over >=2 queries!). */
+                while (groups.size() < targetMaxWorkers * 2u) {
+                    const size_t minSplitQueries = (groups.size() < sockets.size()) ? 2u : 4u;
+                    size_t bestIdx = groups.size();
+                    size_t bestCnt = minSplitQueries - 1u;
+                    for (size_t gi = 0; gi < groups.size(); ++gi) {
+                        if (groups[gi].jobIndices.size() > bestCnt) {
+                            bestCnt = groups[gi].jobIndices.size();
+                            bestIdx = gi;
+                        }
+                    }
+                    if (bestIdx == groups.size()) break;
+                    TargetBatchGroup orig = std::move(groups[bestIdx]);
+                    TargetBatchGroup gA{orig.chunkAPath, orig.lzArgs, 0ULL, {}};
+                    TargetBatchGroup gB{orig.chunkAPath, orig.lzArgs, 0ULL, {}};
+                    for (size_t k = 0; k < orig.jobIndices.size(); ++k) {
+                        size_t jIdx = orig.jobIndices[k];
+                        if ((k & 1u) == 0u) { gA.jobIndices.push_back(jIdx); gA.totalEstHits += jobs[jIdx].estHits; }
+                        else                { gB.jobIndices.push_back(jIdx); gB.totalEstHits += jobs[jIdx].estHits; }
+                    }
+                    groups[bestIdx] = std::move(gA);
+                    groups.push_back(std::move(gB));
+                }
+
+                std::sort(groups.begin(), groups.end(), [](const TargetBatchGroup &x, const TargetBatchGroup &y) {
+                    if (x.totalEstHits != y.totalEstHits) return x.totalEstHits > y.totalEstHits;
+                    if (x.chunkAPath != y.chunkAPath) return x.chunkAPath < y.chunkAPath;
+                    return x.jobIndices.size() > y.jobIndices.size();
+                });
+
+                /* Release HitMeters before launching NUMA target servers so alignment workers have maximum free RAM! */
+                {
+                    std::lock_guard<std::mutex> lk(chunkCacheMutex);
+                    for (auto &kv : chunkCache) kv.second->clearMeters();
+                }
+
+                const int alignMode = (config.leftAlign == "canonical")
+                                          ? RC_PAFFY_CANONICAL_ALIGN
+                                          : ((config.leftAlign == "left") ? RC_PAFFY_LEFT_ALIGN : RC_PAFFY_NO_ALIGN);
+
+                /* Partition each physical NUMA socket into NUMA-pinned sub-socket workers proportional to active groups! */
+                std::vector<CpuSocketInfo> execSockets;
+                if (groups.size() == 1 && sockets.size() >= 2) {
+                    CpuSocketInfo fullNode;
+                    fullNode.nodeId     = 0;
+                    fullNode.numThreads = std::max(1, std::min(64, totalCores));
+                    execSockets         = {fullNode};
+                } else {
+                    int perSock = std::clamp(static_cast<int>(groups.size() / std::max<size_t>(1u, sockets.size())), 1, maxPerSock);
+                    for (const auto &phys : sockets) {
+                        int subN = std::min(perSock, std::max(1, phys.numThreads));
+                        int baseT = phys.numThreads / subN;
+                        int remT  = phys.numThreads % subN;
+                        size_t cpuCur = 0;
+                        for (int w = 0; w < subN; ++w) {
+                            int wT = baseT + (w < remT ? 1 : 0);
+                            std::vector<int> subCpus;
+                            if (!phys.cpus.empty() && cpuCur < phys.cpus.size()) {
+                                size_t take = std::min<size_t>(static_cast<size_t>(wT), phys.cpus.size() - cpuCur);
+                                subCpus.assign(phys.cpus.begin() + static_cast<std::ptrdiff_t>(cpuCur),
+                                               phys.cpus.begin() + static_cast<std::ptrdiff_t>(cpuCur + take));
+                                cpuCur += take;
+                            }
+                            execSockets.push_back(CpuSocketInfo{
+                                phys.nodeId,
+                                std::max(1, std::min(64, wT)),
+                                std::move(subCpus)
+                            });
+                        }
+                    }
+                }
+
+                logProgress("Aligning wave of " + std::to_string(nJobs) + " chunk-pairs (" +
+                            std::to_string(groups.size()) + " target batches across " +
+                            std::to_string(execSockets.size()) + " NUMA socket workers)...");
+
+                std::atomic<size_t> nextGroup{0};
                 std::mutex errMutex;
                 std::string workerErr;
 
-                auto workerFn = [&]() {
-                    for (;;) {
-                        size_t ji = nextJob.fetch_add(1);
-                        if (ji >= nJobs) break;
-                        try {
-                            const ChunkJob &cj = jobs[ji];
-                            /* If we are in the final tail (< numWorkers remaining), boost threads for the tail job! */
-                            size_t rem = (nJobs > ji) ? (nJobs - ji) : 1;
-                            int useThreads = threadsPerJob;
-                            if (static_cast<int>(rem) < numWorkers) {
-                                useThreads = std::max(threadsPerJob, std::min(36, totalCores / static_cast<int>(rem)));
+                auto runOneGroupOnSocket = [&](const TargetBatchGroup &grp, const CpuSocketInfo &sock) {
+                    RcPaffySeqMap *targetMap = nullptr;
+                    if (alignMode != RC_PAFFY_NO_ALIGN) {
+                        targetMap = rc_paffy_seqmap_load_fasta(grp.chunkAPath.c_str());
+                        if (!targetMap) throw std::runtime_error("Failed loading target FASTA for left_align: " + grp.chunkAPath);
+                    }
+                    struct SeqMapGuard {
+                        RcPaffySeqMap *m;
+                        ~SeqMapGuard() { if (m) rc_paffy_seqmap_destroy(m); }
+                    } tGuard{targetMap};
+
+                    int inPipe[2]  = {-1, -1};
+                    int outPipe[2] = {-1, -1};
+                    int errPipe[2] = {-1, -1};
+                    if (::pipe2(inPipe, O_CLOEXEC) != 0 ||
+                        ::pipe2(outPipe, O_CLOEXEC) != 0 ||
+                        ::pipe2(errPipe, O_CLOEXEC) != 0) {
+                        throw std::runtime_error("pipe2 failed launching RABBITLASTZ_BATCH_PIPE");
+                    }
+
+                    const ChunkJob &firstJob = jobs[grp.jobIndices[0]];
+                    std::vector<std::string> lzCmd = {
+                        bins.lastzBin,
+                        grp.chunkAPath + "[multiple][nameparse=darkspace]",
+                        firstJob.chunkBPath + "[nameparse=darkspace]",
+                        "--threads=" + std::to_string(sock.numThreads),
+                        "--format=paf:wfmash"
+                    };
+                    lzCmd.insert(lzCmd.end(), grp.lzArgs.begin(), grp.lzArgs.end());
+
+                    pid_t pid = ::fork();
+                    if (pid < 0) throw std::runtime_error("fork() failed launching rabbitlastz batch worker");
+                    if (pid == 0) {
+                        if (!sock.cpus.empty()) {
+                            cpu_set_t cs;
+                            CPU_ZERO(&cs);
+                            for (int c : sock.cpus) {
+                                if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
                             }
+                            (void)::sched_setaffinity(0, sizeof(cs), &cs);
+                        }
+                        ::setenv("RABBITLASTZ_BATCH_PIPE", "1", 1);
+                        ::setenv("RABBITLASTZ_SHM_CACHE", "0", 1);
+                        ::close(inPipe[1]);
+                        ::dup2(inPipe[0], STDIN_FILENO);
+                        ::close(inPipe[0]);
+                        ::close(outPipe[0]);
+                        ::dup2(outPipe[1], STDOUT_FILENO);
+                        ::close(outPipe[1]);
+                        ::close(errPipe[0]);
+                        ::dup2(errPipe[1], STDERR_FILENO);
+                        ::close(errPipe[1]);
 
-                            std::vector<std::string> lzCmd = {
-                                bins.lastzBin,
-                                cj.chunkAPath + "[multiple][nameparse=darkspace]",
-                                cj.chunkBPath + "[nameparse=darkspace]",
-                                "--threads=" + std::to_string(useThreads),
-                                "--format=paf:wfmash"
-                            };
-                            lzCmd.insert(lzCmd.end(), cj.lzArgs.begin(), cj.lzArgs.end());
+                        std::vector<char *> cargs;
+                        cargs.reserve(lzCmd.size() + 1);
+                        for (const auto &s : lzCmd) cargs.push_back(const_cast<char *>(s.c_str()));
+                        cargs.push_back(nullptr);
+                        ::execv(lzCmd[0].c_str(), cargs.data());
+                        ::_exit(127);
+                    }
 
-                            SubprocResult lzRes = runSubprocess(
-                                lzCmd, "", {{"RABBITLASTZ_SHM_DIR", shmIdxDir.string()}});
-                            std::string pafData = std::move(lzRes.stdoutBytes);
+                    ::close(inPipe[0]);
+                    ::close(outPipe[1]);
+                    ::close(errPipe[1]);
 
-                            if (!pafData.empty()) {
-                                if (config.leftAlign == "canonical" || config.leftAlign == "left") {
-                                    std::vector<std::string> laCmd = {bins.paffyBin, "left_align"};
-                                    if (config.leftAlign == "canonical") laCmd.push_back("--canonical");
-                                    laCmd.push_back(cj.chunkAPath);
-                                    laCmd.push_back(cj.chunkBPath);
-                                    pafData = runSubprocess(laCmd, "", {}, &pafData).stdoutBytes;
+                    std::string errBytes;
+                    std::thread errThread([fd = errPipe[0], &errBytes]() {
+                        char buf[16384];
+                        for (;;) {
+                            ssize_t r = ::read(fd, buf, sizeof(buf));
+                            if (r < 0) {
+                                if (errno == EINTR) continue;
+                                break;
+                            }
+                            if (r == 0) break;
+                            errBytes.append(buf, static_cast<size_t>(r));
+                        }
+                        ::close(fd);
+                    });
+
+                    std::string rawPaf;
+                    const int paffyThreads = std::max(1, std::min(18, sock.numThreads));
+                    bool ioFailed = false;
+                    std::string ioErrMsg;
+
+                    for (size_t k = 0; k < grp.jobIndices.size(); ++k) {
+                        const ChunkJob &cj = jobs[grp.jobIndices[k]];
+                        if (k > 0) {
+                            std::string nextLine = cj.chunkBPath + "[nameparse=darkspace]\n";
+                            if (!writePipeExact(inPipe[1], nextLine.data(), nextLine.size())) {
+                                ioFailed = true;
+                                ioErrMsg = "Failed writing next query spec to rabbitlastz batch pipe";
+                                break;
+                            }
+                        }
+
+                        uint64_t pktHdr[2] = {0, 0};
+                        if (!readPipeExact(outPipe[0], pktHdr, sizeof(pktHdr)) ||
+                            pktHdr[0] != 0x524C5A5041463031ULL) {
+                            ioFailed = true;
+                            ioErrMsg = "Invalid or truncated packet header from rabbitlastz batch pipe";
+                            break;
+                        }
+                        const size_t pafLen = static_cast<size_t>(pktHdr[1]);
+                        rawPaf.resize(pafLen);
+                        if (pafLen > 0 && !readPipeExact(outPipe[0], &rawPaf[0], pafLen)) {
+                            ioFailed = true;
+                            ioErrMsg = "Truncated PAF payload from rabbitlastz batch pipe";
+                            break;
+                        }
+
+                        if (pafLen > 0) {
+                            RcPaffySeqMap *queryMap = nullptr;
+                            if (alignMode != RC_PAFFY_NO_ALIGN && cj.chunkBPath != grp.chunkAPath) {
+                                queryMap = rc_paffy_seqmap_load_fasta(cj.chunkBPath.c_str());
+                                if (!queryMap) {
+                                    ioFailed = true;
+                                    ioErrMsg = "Failed loading query FASTA for left_align: " + cj.chunkBPath;
+                                    break;
                                 }
-                                pafData = runSubprocess({bins.paffyBin, "dechunk"}, "", {}, &pafData).stdoutBytes;
                             }
+                            struct QGuard {
+                                RcPaffySeqMap *m;
+                                ~QGuard() { if (m) rc_paffy_seqmap_destroy(m); }
+                            } qGuard{queryMap};
 
-                            runnablePairs[cj.ownerIdx].dechunkedPieces[cj.pieceSlot] = std::move(pafData);
+                            char *outBuf = nullptr;
+                            size_t outLen = 0;
+                            int rc = rc_paffy_left_align_dechunk_mem(
+                                rawPaf.data(), rawPaf.size(),
+                                targetMap,
+                                (cj.chunkBPath == grp.chunkAPath) ? targetMap : queryMap,
+                                alignMode,
+                                /*dechunk_query=*/true,
+                                /*dechunk_target=*/true,
+                                paffyThreads,
+                                &outBuf, &outLen);
+                            if (rc != 0) {
+                                std::free(outBuf);
+                                ioFailed = true;
+                                ioErrMsg = "rc_paffy_left_align_dechunk_mem failed (rc=" + std::to_string(rc) + ")";
+                                break;
+                            }
+                            std::string finalPaf;
+                            if (outBuf && outLen > 0) finalPaf.assign(outBuf, outLen);
+                            std::free(outBuf);
+                            runnablePairs[cj.ownerIdx].dechunkedPieces[cj.pieceSlot] = std::move(finalPaf);
+                        } else {
+                            runnablePairs[cj.ownerIdx].dechunkedPieces[cj.pieceSlot].clear();
+                        }
+                    }
+
+                    if (!ioFailed) {
+                        (void)writePipeExact(inPipe[1], "QUIT\n", 5);
+                    }
+                    ::close(inPipe[1]);
+                    ::close(outPipe[0]);
+                    errThread.join();
+
+                    int status = 0;
+                    ::waitpid(pid, &status, 0);
+                    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+                    if (ioFailed || rc != 0) {
+                        std::ostringstream oss;
+                        oss << (ioFailed ? ioErrMsg : "rabbitlastz batch worker failed")
+                            << " (rc=" << rc << ", target=" << grp.chunkAPath << ")";
+                        if (!errBytes.empty()) oss << "\nSTDERR:\n" << errBytes;
+                        throw std::runtime_error(oss.str());
+                    }
+                };
+
+                auto socketCoordFn = [&](size_t sockIdx) {
+                    const CpuSocketInfo &sock = execSockets[sockIdx];
+                    for (;;) {
+                        size_t gi = nextGroup.fetch_add(1);
+                        if (gi >= groups.size()) break;
+                        {
+                            std::lock_guard<std::mutex> lk(errMutex);
+                            if (!workerErr.empty()) return;
+                        }
+                        try {
+                            runOneGroupOnSocket(groups[gi], sock);
                         } catch (const std::exception &e) {
                             std::lock_guard<std::mutex> lk(errMutex);
                             if (workerErr.empty()) workerErr = e.what();
@@ -889,11 +1395,19 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     }
                 };
 
-                std::vector<std::thread> pool;
-                pool.reserve(static_cast<size_t>(numWorkers));
-                for (int w = 0; w < numWorkers; ++w) pool.emplace_back(workerFn);
-                for (auto &th : pool) th.join();
+                if (execSockets.size() == 1) {
+                    socketCoordFn(0);
+                } else {
+                    std::vector<std::thread> pool;
+                    pool.reserve(execSockets.size());
+                    for (size_t s = 0; s < execSockets.size(); ++s) pool.emplace_back(socketCoordFn, s);
+                    for (auto &th : pool) th.join();
+                }
+
                 if (!workerErr.empty()) throw std::runtime_error(workerErr);
+                logProgress("Alignment wave (" + std::to_string(nJobs) + " chunk-pairs, " +
+                            std::to_string(groups.size()) + " target batches) done in " +
+                            std::to_string(nowSec() - tWave0) + "s");
             }
 
             /* Harvest finished PairBatchOwners and advance trimIngroups cascades! */
@@ -919,7 +1433,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         /* Apply `ogStage` passes of `paffy dechunk --query` to map nested subseq coords back to full ingroup! */
                         std::string mappedToOrig = combined;
                         for (size_t d = 0; d < ow.ogStage && !mappedToOrig.empty(); ++d) {
-                            mappedToOrig = runSubprocess({bins.paffyBin, "dechunk", "--query"}, "", {}, &mappedToOrig).stdoutBytes;
+                            mappedToOrig = dechunkQueryOnlyMem(mappedToOrig, std::min(16, totalCores));
                         }
                         oc.stageDechunkedPafs.push_back(std::move(mappedToOrig));
                         oc.inFlight = false;
@@ -967,11 +1481,11 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             continue;
         }
 
-        /* C. Find all ancestors whose alignments are 100% complete and run chaining + trimOutgroups + rabbit-consolidated! */
-        bool madeProgress = false;
+        /* C. Find all ancestors whose alignments are 100% complete and reconstruct (up to 2 sibling ancestors concurrently across NUMA sockets!) */
+        std::vector<size_t> readyAncs;
         for (size_t ai = 0; ai < nAnc; ++ai) {
             const auto &sp = plan.subproblemsPostOrder[ai];
-            auto &st = ancStates[ai];
+            const auto &st = ancStates[ai];
             if (st.consolidatedDone) continue;
 
             bool allIgDone = std::all_of(st.ingroupPairDone.begin(), st.ingroupPairDone.end(), [](bool v) { return v; });
@@ -988,7 +1502,73 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     break;
                 }
             }
-            if (!allOgDone) continue;
+            if (allOgDone) readyAncs.push_back(ai);
+        }
+
+        if (readyAncs.empty()) {
+            throw std::runtime_error("Internal DAG deadlock: no runnable alignments or ancestors found");
+        }
+
+        auto estimateAncestorRamBytes = [&](size_t ai) -> uint64_t {
+            const auto &sp = plan.subproblemsPostOrder[ai];
+            uint64_t seqSum = 0;
+            for (const auto &ig : sp.ingroups) {
+                auto it = genomeFileBytes.find(ig);
+                if (it != genomeFileBytes.end()) seqSum += it->second;
+            }
+            for (const auto &og : sp.outgroups) {
+                auto it = genomeFileBytes.find(og);
+                if (it != genomeFileBytes.end()) seqSum += it->second;
+            }
+            return seqSum * 13ULL + (2ULL << 30);
+        };
+
+        bool runTwoConcurrent = false;
+        if (readyAncs.size() >= 2 && totalCores >= 8 && consCores >= 8) {
+            uint64_t availRam = queryMemAvailableBytes();
+            uint64_t needRam  = estimateAncestorRamBytes(readyAncs[0]) +
+                                estimateAncestorRamBytes(readyAncs[1]) +
+                                (16ULL << 30);
+            if (needRam <= availRam) {
+                runTwoConcurrent = true;
+            }
+        }
+
+        const size_t batchAncCount = runTwoConcurrent ? 2u : 1u;
+        std::vector<CpuSocketInfo> ancSlots(batchAncCount);
+        if (batchAncCount == 2u) {
+            if (sockets.size() >= 2) {
+                ancSlots[0] = sockets[0];
+                ancSlots[1] = sockets[1];
+                ancSlots[0].numThreads = std::max(1, std::min(ancSlots[0].numThreads, consCores / 2));
+                ancSlots[1].numThreads = std::max(1, std::min(ancSlots[1].numThreads, consCores - ancSlots[0].numThreads));
+            } else {
+                ancSlots[0] = CpuSocketInfo{0, consCores / 2, {}};
+                ancSlots[1] = CpuSocketInfo{0, consCores - consCores / 2, {}};
+            }
+        } else {
+            ancSlots[0] = CpuSocketInfo{0, consCores, {}};
+        }
+
+        std::mutex chainOmpMutex;
+        std::mutex logMutex;
+
+        auto buildOneAncestorFn = [&](size_t slotIdx, size_t ai, double *outElapsed) {
+            const auto &sp = plan.subproblemsPostOrder[ai];
+            auto &st = ancStates[ai];
+            const CpuSocketInfo &slot = ancSlots[slotIdx];
+            const std::vector<int> *pinPtr = slot.cpus.empty() ? nullptr : &slot.cpus;
+            const double tAnc0 = nowSec();
+
+            {
+                std::lock_guard<std::mutex> lk(logMutex);
+                logProgress("Reconstructing ancestor " + sp.eventName + " (" +
+                            std::to_string(completedAncestors + slotIdx + 1) + "/" + std::to_string(nAnc) +
+                            ", ingroups=" + std::to_string(sp.ingroups.size()) +
+                            ", outgroups=" + std::to_string(sp.outgroups.size()) +
+                            ", consCores=" + std::to_string(slot.numThreads) +
+                            (batchAncCount == 2u ? (", socket=" + std::to_string(slot.nodeId)) : "") + ")...");
+            }
 
             /* Finalize per-ingroup outgroup PAFs (invert if trimIngroups=1) */
             std::vector<std::string> ogPafBuffers;
@@ -1004,12 +1584,13 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 }
                 oc.stageDechunkedPafs.clear();
                 if (config.trimIngroups && !mergedOg.empty()) {
-                    mergedOg = runSubprocess({bins.paffyBin, "invert"}, "", {}, &mergedOg).stdoutBytes;
+                    mergedOg = runSubprocess({bins.paffyBin, "invert"}, "", {}, &mergedOg, "", false, true, pinPtr).stdoutBytes;
                 }
                 ogPafBuffers.push_back(std::move(mergedOg));
             }
 
-            /* Run chaining (`chain_alignments_splitting_ingroups_and_outgroups` or `chain_alignments`) */
+            /* Run chaining (`chain_alignments_splitting_ingroups_and_outgroups` or `chain_alignments`).
+             * Serialize the brief (~2s) OpenMP chaining step at full totalCores to avoid nested libgomp pools! */
             fs::path ancDir = stageRoot / ("anc_" + sp.eventName);
             fs::create_directories(ancDir);
 
@@ -1017,94 +1598,88 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             const bool pairSecs = config.useMultifurcationPairSecondaries(sp.ingroups.size()) &&
                                   !config.outputSecondaryAlignments;
 
-            if (config.pickIngroupPrimarySeparately) {
-                std::vector<std::string> pairSecondaryBufs;
-                if (pairSecs) {
-                    std::vector<size_t> order(sp.ingroupPairs.size());
-                    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-                    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                        if (sp.ingroupPairs[a].distance != sp.ingroupPairs[b].distance) {
-                            return sp.ingroupPairs[a].distance < sp.ingroupPairs[b].distance;
-                        }
-                        std::string na = sp.eventName + "-" + sp.ingroupPairs[a].eventA + "_vs_" + sp.ingroupPairs[a].eventB;
-                        std::string nb = sp.eventName + "-" + sp.ingroupPairs[b].eventA + "_vs_" + sp.ingroupPairs[b].eventB;
-                        return na < nb;
-                    });
-                    for (size_t idx : order) {
-                        pairSecondaryBufs.push_back(runChainAlignmentsGroup(
-                            {st.ingroupPairPafs[idx]}, true, config, bins, ancDir,
-                            "pairsec_" + std::to_string(idx), totalCores));
-                    }
-                }
-
-                std::string chainedIg = runChainAlignmentsGroup(
-                    st.ingroupPairPafs, /*includeInverted=*/true, config, bins, ancDir, "ig", totalCores);
-                std::string chainedOg = runChainAlignmentsGroup(
-                    ogPafBuffers, /*includeInverted=*/false, config, bins, ancDir, "og", totalCores);
-
-                /* Release raw unchained PAF memory immediately */
-                for (auto &s : st.ingroupPairPafs) { s.clear(); s.shrink_to_fit(); }
-                ogPafBuffers.clear();
-
-                chainedFinalPaf.reserve(chainedIg.size() + chainedOg.size());
-                chainedFinalPaf += chainedIg;
-                chainedFinalPaf += chainedOg;
-                chainedIg.clear();
-                chainedOg.clear();
-
-                if (!pairSecondaryBufs.empty()) {
-                    /* Deduplicate and append pair secondaries as tp:A:S (matches add_secondary_alignments) */
-                    std::unordered_set<std::string> seenKeys;
-                    {
-                        const char *p = chainedFinalPaf.data();
-                        const char *end = p + chainedFinalPaf.size();
-                        while (p < end) {
-                            const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
-                            const char *le = nl ? nl : end;
-                            if (le > p) seenKeys.insert(extractPafDedupeKey(p, static_cast<size_t>(le - p)));
-                            p = nl ? (nl + 1) : end;
-                        }
-                    }
-                    for (const auto &secBuf : pairSecondaryBufs) {
-                        const char *p = secBuf.data();
-                        const char *end = p + secBuf.size();
-                        while (p < end) {
-                            const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
-                            const char *le = nl ? nl : end;
-                            size_t len = static_cast<size_t>(le - p);
-                            if (len > 0 && seenKeys.insert(extractPafDedupeKey(p, len)).second) {
-                                std::string ln(p, len);
-                                size_t tpPos = ln.find("\ttp:A:");
-                                if (tpPos != std::string::npos && tpPos + 6 < ln.size()) {
-                                    ln[tpPos + 6] = 'S';
-                                } else {
-                                    ln += "\ttp:A:S";
-                                }
-                                ln.push_back('\n');
-                                chainedFinalPaf += ln;
+            {
+                std::lock_guard<std::mutex> ompLk(chainOmpMutex);
+                if (config.pickIngroupPrimarySeparately) {
+                    std::vector<std::string> pairSecondaryBufs;
+                    if (pairSecs) {
+                        std::vector<size_t> order(sp.ingroupPairs.size());
+                        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+                        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                            if (sp.ingroupPairs[a].distance != sp.ingroupPairs[b].distance) {
+                                return sp.ingroupPairs[a].distance < sp.ingroupPairs[b].distance;
                             }
-                            p = nl ? (nl + 1) : end;
+                            std::string na = sp.eventName + "-" + sp.ingroupPairs[a].eventA + "_vs_" + sp.ingroupPairs[a].eventB;
+                            std::string nb = sp.eventName + "-" + sp.ingroupPairs[b].eventA + "_vs_" + sp.ingroupPairs[b].eventB;
+                            return na < nb;
+                        });
+                        for (size_t idx : order) {
+                            pairSecondaryBufs.push_back(runChainAlignmentsGroup(
+                                {st.ingroupPairPafs[idx]}, true, config, bins, ancDir,
+                                "pairsec_" + std::to_string(idx), totalCores));
                         }
                     }
+
+                    std::string chainedIg = runChainAlignmentsGroup(
+                        st.ingroupPairPafs, /*includeInverted=*/true, config, bins, ancDir, "ig", totalCores);
+                    std::string chainedOg = runChainAlignmentsGroup(
+                        ogPafBuffers, /*includeInverted=*/false, config, bins, ancDir, "og", totalCores);
+
+                    for (auto &s : st.ingroupPairPafs) { s.clear(); s.shrink_to_fit(); }
+                    ogPafBuffers.clear();
+
+                    chainedFinalPaf.reserve(chainedIg.size() + chainedOg.size());
+                    chainedFinalPaf += chainedIg;
+                    chainedFinalPaf += chainedOg;
+                    chainedIg.clear();
+                    chainedOg.clear();
+
+                    if (!pairSecondaryBufs.empty()) {
+                        std::unordered_set<std::string> seenKeys;
+                        {
+                            const char *p = chainedFinalPaf.data();
+                            const char *end = p + chainedFinalPaf.size();
+                            while (p < end) {
+                                const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                                const char *le = nl ? nl : end;
+                                if (le > p) seenKeys.insert(extractPafDedupeKey(p, static_cast<size_t>(le - p)));
+                                p = nl ? (nl + 1) : end;
+                            }
+                        }
+                        for (const auto &secBuf : pairSecondaryBufs) {
+                            const char *p = secBuf.data();
+                            const char *end = p + secBuf.size();
+                            while (p < end) {
+                                const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                                const char *le = nl ? nl : end;
+                                size_t len = static_cast<size_t>(le - p);
+                                if (len > 0 && seenKeys.insert(extractPafDedupeKey(p, len)).second) {
+                                    std::string ln(p, len);
+                                    size_t tpPos = ln.find("\ttp:A:");
+                                    if (tpPos != std::string::npos && tpPos + 6 < ln.size()) {
+                                        ln[tpPos + 6] = 'S';
+                                    } else {
+                                        ln += "\ttp:A:S";
+                                    }
+                                    ln.push_back('\n');
+                                    chainedFinalPaf += ln;
+                                }
+                                p = nl ? (nl + 1) : end;
+                            }
+                        }
+                    }
+                } else {
+                    std::vector<std::string> allBufs = std::move(st.ingroupPairPafs);
+                    for (auto &b : ogPafBuffers) allBufs.push_back(std::move(b));
+                    chainedFinalPaf = runChainAlignmentsGroup(
+                        allBufs, /*includeInverted=*/true, config, bins, ancDir, "all", totalCores);
                 }
-            } else {
-                std::vector<std::string> allBufs = std::move(st.ingroupPairPafs);
-                for (auto &b : ogPafBuffers) allBufs.push_back(std::move(b));
-                chainedFinalPaf = runChainAlignmentsGroup(
-                    allBufs, /*includeInverted=*/true, config, bins, ancDir, "all", totalCores);
             }
 
-            /* Map of event -> FASTA path for this ancestor's cactus_consolidated invocation */
             std::unordered_map<std::string, std::string> subSeqMap;
-            for (const auto &ig : sp.ingroups) {
-                /* Note: progressive_step passes pre-unmask seq_id_map to consolidated! */
-                subSeqMap[ig] = readyFasta.at(ig);
-            }
-            for (const auto &og : sp.outgroups) {
-                subSeqMap[og] = readyFasta.at(og);
-            }
+            for (const auto &ig : sp.ingroups) subSeqMap[ig] = readyFasta.at(ig);
+            for (const auto &og : sp.outgroups) subSeqMap[og] = readyFasta.at(og);
 
-            /* Optional `trimOutgroups` (`paffy to_bed` + `faffy extract` + `paffy upconvert`) */
             if (!sp.outgroups.empty() && config.trimOutgroups) {
                 fs::path untrimmedPaf = ancDir / "untrimmed.paf";
                 writeBytesToFile(untrimmedPaf.string(), chainedFinalPaf.data(), chainedFinalPaf.size());
@@ -1116,7 +1691,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     "--binary", "--excludeUnaligned", "--includeInverted",
                     "-i", untrimmedPaf.string(),
                     "--logLevel", "CRITICAL"
-                }, "", {}, nullptr, covBed.string());
+                }, "", {}, nullptr, covBed.string(), false, true, pinPtr);
 
                 std::vector<std::string> trimmedOgFiles;
                 for (size_t oi = 0; oi < sp.outgroups.size(); ++oi) {
@@ -1129,7 +1704,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         "--skipMissing", "--minSize", "1",
                         "--flank", std::to_string(config.trimOutgroupFlanking),
                         "--logLevel", "CRITICAL"
-                    }, "", {}, nullptr, tOg.string());
+                    }, "", {}, nullptr, tOg.string(), false, true, pinPtr);
                     subSeqMap[ogName] = tOg.string();
                     trimmedOgFiles.push_back(tOg.string());
                 }
@@ -1140,12 +1715,11 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     "--logLevel", "CRITICAL"
                 };
                 upCmd.insert(upCmd.end(), trimmedOgFiles.begin(), trimmedOgFiles.end());
-                chainedFinalPaf = runSubprocess(upCmd).stdoutBytes;
+                chainedFinalPaf = runSubprocess(upCmd, "", {}, nullptr, "", false, true, pinPtr).stdoutBytes;
                 fs::remove(untrimmedPaf);
                 fs::remove(covBed);
             }
 
-            /* Split `chainedFinalPaf` into primary, secondary (`tp:A:S`), and constraint (`ct:i:1`) PAFs in C++ */
             fs::path primPaf = ancDir / (sp.eventName + "_primary.paf");
             fs::path secPaf  = ancDir / (sp.eventName + "_secondary.paf");
             fs::path conPaf  = ancDir / (sp.eventName + "_constraint.paf");
@@ -1187,7 +1761,6 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             chainedFinalPaf.clear();
             chainedFinalPaf.shrink_to_fit();
 
-            /* Write per-ancestor `.config.xml` and `.seqfile` */
             uint64_t maxGBytes = 0;
             for (const auto &kv : subSeqMap) {
                 std::error_code ec;
@@ -1235,7 +1808,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 "--outputReferenceFile", st.refFaPath.string(),
                 "--outgroupEvents", ogSpaceSep,
                 "--referenceEvent", sp.eventName,
-                "--threads", std::to_string(consCores)
+                "--threads", std::to_string(slot.numThreads)
             };
             if (useSec) {
                 consCmd.push_back("--secondaryAlignments");
@@ -1246,22 +1819,41 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 consCmd.push_back(conPaf.string());
             }
 
-            runSubprocess(consCmd, ancDir.string());
+            runSubprocess(consCmd, ancDir.string(), {}, nullptr, "", false, true, pinPtr);
             fs::remove_all(ancDir);
+            *outElapsed = nowSec() - tAnc0;
+        };
 
+        double ancElapsed[2] = {0.0, 0.0};
+        if (batchAncCount == 1u) {
+            buildOneAncestorFn(0, readyAncs[0], &ancElapsed[0]);
+        } else {
+            std::string ancErr0, ancErr1;
+            std::thread th0([&]() {
+                try { buildOneAncestorFn(0, readyAncs[0], &ancElapsed[0]); }
+                catch (const std::exception &e) { ancErr0 = e.what(); }
+            });
+            std::thread th1([&]() {
+                try { buildOneAncestorFn(1, readyAncs[1], &ancElapsed[1]); }
+                catch (const std::exception &e) { ancErr1 = e.what(); }
+            });
+            th0.join();
+            th1.join();
+            if (!ancErr0.empty()) throw std::runtime_error(ancErr0);
+            if (!ancErr1.empty()) throw std::runtime_error(ancErr1);
+        }
+
+        for (size_t s = 0; s < batchAncCount; ++s) {
+            size_t ai = readyAncs[s];
+            const auto &sp = plan.subproblemsPostOrder[ai];
+            auto &st = ancStates[ai];
             readyFasta[sp.eventName]      = st.refFaPath.string();
             genomeFileBytes[sp.eventName] = fs::file_size(st.refFaPath);
             st.consolidatedDone           = true;
             ++completedAncestors;
             ++stats.totalAncestorsBuilt;
-            madeProgress = true;
-
-            /* Break back to outer loop immediately so newly ready `Anc.ref` unlocks higher-layer alignments! */
-            break;
-        }
-
-        if (!madeProgress) {
-            throw std::runtime_error("Internal DAG deadlock: no runnable alignments or ancestors found");
+            logProgress("Ancestor " + sp.eventName + " (" + std::to_string(completedAncestors) + "/" +
+                        std::to_string(nAnc) + ") completed in " + std::to_string(ancElapsed[s]) + "s");
         }
     }
     stats.alignAndConsSeconds = nowSec() - tDag0;

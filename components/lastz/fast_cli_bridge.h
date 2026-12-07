@@ -13,9 +13,20 @@ FILE *fast_lastz_open_seq_stream(const char *filename);
 void fast_lastz_cli_set_threads(int n);
 int  fast_lastz_cli_get_threads(void);
 
+typedef struct {
+    const u8 *fwd_v;
+    uint32_t  len;
+} FastCliShortQueryInput;
+
 int  fast_lastz_cli_can_accelerate(const control *p, const seq *target, const seq *query, int has_debug_or_stats);
 void fast_lastz_cli_build_target(seq *target, control *p);
 int  fast_lastz_cli_is_active(void);
+int  fast_lastz_cli_can_batch_short_queries(const control *p, const seq *query);
+void fast_lastz_cli_presearch_short_batch(
+    seq *target, control *p, void *hitProcInfo,
+    const FastCliShortQueryInput *queries, uint32_t n_queries,
+    int both_strands);
+void fast_lastz_cli_set_active_batch_slot(int32_t slot_idx);
 void fast_lastz_cli_search_strand(seq *target, seq *query, control *p, void *hitProcInfo);
 alignel *fast_lastz_cli_gapped_extend_mt(
     seq *seq1, u8 *rev1, seq *seq2, u8 *rev2,
