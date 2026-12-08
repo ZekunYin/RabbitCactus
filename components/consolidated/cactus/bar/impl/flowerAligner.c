@@ -583,6 +583,21 @@ static void loadEndAlignments(Flower *flower, stHash *endAlignments, stList *lis
     }
 }
 
+stSortedSet *getEndsToAlignForBar(Flower *flower, int64_t maxSequenceLength) {
+    return getEndsToAlign(flower, maxSequenceLength);
+}
+
+stSortedSet *makeFlowerAlignmentWithPrecomputed(StateMachine *sM, Flower *flower, stHash *precomputedEndAlignments,
+        int64_t spanningTrees, int64_t maxSequenceLength, bool useProgressiveMerging, float gapGamma,
+        PairwiseAlignmentParameters *pairwiseAlignmentBandingParameters, bool pruneOutStubAlignments) {
+    stHash *endAlignments = precomputedEndAlignments != NULL
+            ? precomputedEndAlignments
+            : stHash_construct2(NULL, (void(*)(void *)) stSortedSet_destruct);
+    computeMissingEndAlignments(sM, flower, endAlignments, spanningTrees, maxSequenceLength,
+            useProgressiveMerging, gapGamma, pairwiseAlignmentBandingParameters);
+    return makeFlowerAlignment2(flower, endAlignments, pruneOutStubAlignments);
+}
+
 stSortedSet *makeFlowerAlignment3(StateMachine *sM, Flower *flower, stList *listOfEndAlignmentFiles, int64_t spanningTrees,
         int64_t maxSequenceLength, bool useProgressiveMerging, float gapGamma,
         PairwiseAlignmentParameters *pairwiseAlignmentBandingParameters, bool pruneOutStubAlignments) {

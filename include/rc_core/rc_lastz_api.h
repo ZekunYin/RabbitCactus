@@ -58,6 +58,28 @@ int rc_lastz_align_mem(const char *rabbitlastz_bin,
                        char **out_paf_buf,
                        size_t *out_paf_len);
 
+/*
+ * v4.3 In-Process Zero-Copy Target-Pinned LastZ Engine + Direct Binary `RcBpafBlock` Output:
+ * Builds the CSR + 4-bit t_cls4 + targetRev index directly in process memory from an in-memory
+ * FASTA buffer (0 temp files, 0 /dev/shm files, 0 fork/exec), holds it warm in NUMA-local L3
+ * across multiple queries/species, and emits binary `RcBpafBlock` records directly without ASCII PAF!
+ */
+typedef struct RcLastzTargetIndex RcLastzTargetIndex;
+
+RcLastzTargetIndex *rc_lastz_target_index_build(const char *target_fasta,
+                                                size_t target_len,
+                                                const char *const *extra_args,
+                                                int num_extra_args,
+                                                int threads);
+
+void rc_lastz_target_index_destroy(RcLastzTargetIndex *idx);
+
+int rc_lastz_align_bpaf(RcLastzTargetIndex *idx,
+                        const char *query_fasta,
+                        size_t query_len,
+                        int threads,
+                        RcBpafBlock *out_bpaf);
+
 #ifdef __cplusplus
 }
 #endif

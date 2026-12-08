@@ -14,6 +14,16 @@
 #include "utilities.h"			// utility stuff
 #include "sequences.h"			// sequence stuff
 #include "edit_script.h"		// alignment edit script stuff
+#include "segment.h"
+#include "../../../include/rc_core/rc_types.h"
+
+extern RcBpafBlock *genpaf_active_bpaf_sink;
+extern int  (*genpaf_get_threads_fn)(void);
+extern void (*genpaf_parallel_run_fn)(void (*fn)(int tid, int nth, void *arg), void *arg, int nth);
+
+void genpaf_emit_bpaf_single(seq *seq1, seq *seq2, alignel *a, RcBpafRecord *out_rec,
+                             const char **out_qname, const char **out_tname,
+                             uint32_t **io_cig_buf, size_t *io_cig_len, size_t *io_cig_cap);
 
 // establish ownership of global variables
 

@@ -33,35 +33,35 @@ WARN_BASE := -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-
 
 ifeq ($(ISA),avx2)
   ifneq ($(findstring icx,$(CC)),)
-    OPT_CFLAGS  := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -fp-model=precise -flto $(WARN_BASE) -Wno-deprecated-non-prototype
-    OPT_LDFLAGS := -O3 -fp-model=precise -flto
+    OPT_CFLAGS  := -O3 -fPIC -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -fp-model=precise $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 -fp-model=precise
   else ifneq ($(findstring clang,$(CC)),)
-    OPT_CFLAGS  := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto $(WARN_BASE) -Wno-deprecated-non-prototype
-    OPT_LDFLAGS := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto
+    OPT_CFLAGS  := -O3 -fPIC -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f
   else
-    OPT_CFLAGS  := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto=auto $(WARN_BASE)
+    OPT_CFLAGS  := -O3 -fPIC -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto=auto -ffat-lto-objects $(WARN_BASE)
     OPT_LDFLAGS := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto=auto
   endif
 else ifeq ($(ISA),scalar)
   ifneq ($(findstring icx,$(CC)),)
-    OPT_CFLAGS  := -O3 -mno-avx2 -mno-sse4.1 -fp-model=precise -flto $(WARN_BASE) -Wno-deprecated-non-prototype
-    OPT_LDFLAGS := -O3 -fp-model=precise -flto
+    OPT_CFLAGS  := -O3 -fPIC -mno-avx2 -mno-sse4.1 -fp-model=precise $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 -fp-model=precise
   else ifneq ($(findstring clang,$(CC)),)
-    OPT_CFLAGS  := -O3 -mno-avx2 -mno-sse4.1 -flto $(WARN_BASE) -Wno-deprecated-non-prototype
-    OPT_LDFLAGS := -O3 -mno-avx2 -mno-sse4.1 -flto
+    OPT_CFLAGS  := -O3 -fPIC -mno-avx2 -mno-sse4.1 $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 -mno-avx2 -mno-sse4.1
   else
-    OPT_CFLAGS  := -O3 -mno-avx2 -mno-sse4.1 -flto=auto $(WARN_BASE)
+    OPT_CFLAGS  := -O3 -fPIC -mno-avx2 -mno-sse4.1 -flto=auto -ffat-lto-objects $(WARN_BASE)
     OPT_LDFLAGS := -O3 -mno-avx2 -mno-sse4.1 -flto=auto
   endif
 else
   ifneq ($(findstring icx,$(CC)),)
-    OPT_CFLAGS  := -O3 -xHost -fp-model=precise -flto -qopt-zmm-usage=high $(WARN_BASE) -Wno-deprecated-non-prototype
-    OPT_LDFLAGS := -O3 -fp-model=precise -flto
+    OPT_CFLAGS  := -O3 -fPIC -xHost -fp-model=precise -qopt-zmm-usage=high $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 -fp-model=precise
   else ifneq ($(findstring clang,$(CC)),)
-    OPT_CFLAGS  := -O3 -march=native -mtune=native -flto $(WARN_BASE) -Wno-deprecated-non-prototype
-    OPT_LDFLAGS := -O3 -march=native -flto
+    OPT_CFLAGS  := -O3 -fPIC -march=native -mtune=native $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 -march=native
   else
-    OPT_CFLAGS  := -O3 -march=native -mtune=native -flto=auto $(WARN_BASE)
+    OPT_CFLAGS  := -O3 -fPIC -march=native -mtune=native -flto=auto -ffat-lto-objects $(WARN_BASE)
     OPT_LDFLAGS := -O3 -march=native -flto=auto
   endif
 endif
@@ -114,10 +114,11 @@ LDEF_SRCS = \
 	third_party/libdeflate/lib/utils.c \
 	third_party/libdeflate/lib/x86/cpu_features.c
 
-GLUE_CORE_OBJS = $(GLUE_CORE_SRCS:.c=.o)
-GLUE_CLI_OBJS  = $(GLUE_CLI_SRCS:.c=.o)
-CORE_OBJS      = fast_engine.o $(GLUE_CORE_OBJS)
-LDEF_OBJS      = $(LDEF_SRCS:.c=.o)
+GLUE_CORE_OBJS     = $(GLUE_CORE_SRCS:.c=.o)
+GLUE_CLI_OBJS      = $(GLUE_CLI_SRCS:.c=.o)
+GLUE_CLI_LIB_OBJS  = $(filter-out lz_glue/lastz.o,$(GLUE_CLI_OBJS)) lz_glue/lastz_lib.o
+CORE_OBJS          = fast_engine.o $(GLUE_CORE_OBJS)
+LDEF_OBJS          = $(LDEF_SRCS:.c=.o)
 
 AR     ?= ar
 PREFIX ?= /usr/local
@@ -128,9 +129,12 @@ all: librc_lastz.a rabbitlastz rabbitlastz-fill dropin bench_1core
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
-librc_lastz.a: rc_lastz_lib.o
+lz_glue/lastz_lib.o: lz_glue/lastz.c
+	$(CC) $(CFLAGS) -DRABBITLASTZ_LIB_MODE -c $< -o $@
+
+librc_lastz.a: rc_lastz_lib.o fast_cli_bridge.o $(GLUE_CLI_LIB_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
 	rm -f $@
-	$(AR) rcs $@ rc_lastz_lib.o
+	$(AR) rcs $@ $^
 
 bench_1core: bench_1core.o $(CORE_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)

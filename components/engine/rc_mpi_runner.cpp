@@ -16,8 +16,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <omp.h>
+#include <sched.h>
 #include <sstream>
 #include <stdexcept>
 #include <sys/statvfs.h>
@@ -34,6 +36,8 @@ namespace rc_engine {
 namespace fs = std::filesystem;
 
 namespace {
+
+constexpr size_t kMaxMpiChunkBytes = 1ULL << 30; /* 1 GiB chunking for >2GB MPI safety */
 
 static double nowSec() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -65,6 +69,37 @@ static std::string base64Encode(const std::string &in) {
     return out;
 }
 
+static bool readPipeExactMpi(int fd, void *dst, size_t len) {
+    uint8_t *p = static_cast<uint8_t *>(dst);
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t r = ::read(fd, p, std::min<size_t>(rem, 1u << 20));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        p += static_cast<size_t>(r);
+        rem -= static_cast<size_t>(r);
+    }
+    return true;
+}
+
+static bool writePipeExactMpi(int fd, const void *src, size_t len) {
+    const uint8_t *p = static_cast<const uint8_t *>(src);
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t w = ::write(fd, p, std::min<size_t>(rem, 1u << 20));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        p += static_cast<size_t>(w);
+        rem -= static_cast<size_t>(w);
+    }
+    return true;
+}
+
 struct SubprocResult {
     int         exitCode = 0;
     std::string stdoutBytes;
@@ -77,7 +112,8 @@ static SubprocResult runSubprocessMpiSafe(const std::vector<std::string> &args,
                                           const std::string *stdinData = nullptr,
                                           const std::string &stdoutFilePath = "",
                                           bool appendStdout = false,
-                                          bool checkZero = true) {
+                                          bool checkZero = true,
+                                          const std::vector<int> *pinCpus = nullptr) {
     int inPipe[2]  = {-1, -1};
     int outPipe[2] = {-1, -1};
     int errPipe[2] = {-1, -1};
@@ -89,10 +125,17 @@ static SubprocResult runSubprocessMpiSafe(const std::vector<std::string> &args,
     pid_t pid = ::fork();
     if (pid < 0) throw std::runtime_error("fork() failed running " + args.front());
     if (pid == 0) {
-        /* Clear OpenMPI child-process environment vars so non-MPI tools never touch parent's PMIx/UCX state! */
         ::unsetenv("OMPI_COMM_WORLD_RANK");
         ::unsetenv("OMPI_COMM_WORLD_SIZE");
         ::unsetenv("PMIX_NAMESPACE");
+        if (pinCpus && !pinCpus->empty()) {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            for (int c : *pinCpus) {
+                if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
+            }
+            (void)::sched_setaffinity(0, sizeof(cs), &cs);
+        }
         if (!cwd.empty()) {
             if (::chdir(cwd.c_str()) != 0) ::_exit(126);
         }
@@ -134,17 +177,7 @@ static SubprocResult runSubprocessMpiSafe(const std::vector<std::string> &args,
     std::thread writerThread;
     if (stdinData) {
         writerThread = std::thread([fd = inPipe[1], stdinData]() {
-            const char *p = stdinData->data();
-            size_t rem = stdinData->size();
-            while (rem > 0) {
-                ssize_t w = ::write(fd, p, std::min<size_t>(rem, 1u << 20));
-                if (w < 0) {
-                    if (errno == EINTR) continue;
-                    break;
-                }
-                p += w;
-                rem -= static_cast<size_t>(w);
-            }
+            (void)writePipeExactMpi(fd, stdinData->data(), stdinData->size());
             ::close(fd);
         });
     }
@@ -214,35 +247,45 @@ static void extractLastzSeedMeta(const std::vector<std::string> &lzArgs, int &ou
     }
 }
 
-static bool readPipeExactMpi(int fd, void *dst, size_t len) {
-    uint8_t *p = static_cast<uint8_t *>(dst);
-    size_t rem = len;
-    while (rem > 0) {
-        ssize_t r = ::read(fd, p, std::min<size_t>(rem, 1u << 20));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (r == 0) return false;
-        p += r;
-        rem -= static_cast<size_t>(r);
-    }
-    return true;
-}
+struct MpiCpuSocketInfo {
+    int              nodeId = 0;
+    std::vector<int> cpus;
+};
 
-static bool writePipeExactMpi(int fd, const void *src, size_t len) {
-    const uint8_t *p = static_cast<const uint8_t *>(src);
-    size_t rem = len;
-    while (rem > 0) {
-        ssize_t w = ::write(fd, p, rem);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        p += w;
-        rem -= static_cast<size_t>(w);
+static std::vector<MpiCpuSocketInfo> discoverNodeSocketsMpi(const cpu_set_t &allowedMask) {
+    std::vector<int> activeCpus;
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &allowedMask)) activeCpus.push_back(c);
     }
-    return true;
+    std::vector<std::pair<int, std::vector<int>>> nodeBuckets;
+    for (int c : activeCpus) {
+        int foundNode = 0;
+        for (int n = 0; n < 16; ++n) {
+            std::error_code ec;
+            if (fs::exists("/sys/devices/system/node/node" + std::to_string(n) + "/cpu" + std::to_string(c), ec)) {
+                foundNode = n;
+                break;
+            }
+        }
+        bool placed = false;
+        for (auto &nb : nodeBuckets) {
+            if (nb.first == foundNode) {
+                nb.second.push_back(c);
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) nodeBuckets.push_back({foundNode, {c}});
+    }
+    std::sort(nodeBuckets.begin(), nodeBuckets.end(), [](const auto &a, const auto &b) {
+        return a.first < b.first;
+    });
+
+    std::vector<MpiCpuSocketInfo> out;
+    for (auto &nb : nodeBuckets) {
+        out.push_back(MpiCpuSocketInfo{nb.first, std::move(nb.second)});
+    }
+    return out;
 }
 
 static std::string dechunkQueryOnlyMemMpi(const std::string &inPaf, int threads) {
@@ -428,19 +471,411 @@ struct NodeSharedSeqView {
     }
 };
 
-struct NodeChunkedGenome {
-    std::string fastaPath;
-    std::vector<std::string> chunkPaths;
+/* In-memory virtual chunked genome built zero-copy from MPI_Win_allocate_shared or memory buffer! */
+struct MpiVirtualGenome {
+    std::string              fastaPath;
+    std::vector<std::string> chunkFastas;
+    std::vector<RcPaffySeqMap *> seqMaps;
     std::unordered_map<int, std::vector<RcLastzHitMeter *>> metersByStep;
 
-    ~NodeChunkedGenome() {
+    ~MpiVirtualGenome() {
         for (auto &kv : metersByStep) {
             for (auto *m : kv.second) {
                 if (m) rc_lastz_meter_destroy(m);
             }
         }
+        for (auto *sm : seqMaps) {
+            if (sm) rc_paffy_seqmap_destroy(sm);
+        }
+    }
+
+    static std::shared_ptr<MpiVirtualGenome> buildFromBuffer(const std::string &keyPath,
+                                                             const char *buf,
+                                                             size_t len,
+                                                             int64_t chunkSize,
+                                                             int64_t overlapSize) {
+        auto g = std::make_shared<MpiVirtualGenome>();
+        g->fastaPath = keyPath;
+
+        std::string curChunk;
+        bool        chunkOpen      = false;
+        int64_t     chunkRemaining = 0;
+
+        auto emitSequence = [&](const std::string &hdr, const std::string &seq) {
+            const int64_t seqLen = static_cast<int64_t>(seq.size());
+            for (int64_t i = 0; i < seqLen; i += chunkSize) {
+                if (!chunkOpen) {
+                    curChunk.clear();
+                    curChunk.reserve(static_cast<size_t>(std::min<int64_t>(seqLen - i + 256, chunkSize + overlapSize + 4096)));
+                    chunkRemaining = chunkSize;
+                    chunkOpen      = true;
+                }
+                const int64_t j        = std::min<int64_t>(i + chunkSize + overlapSize, seqLen);
+                const int64_t sliceLen = j - i;
+                curChunk.push_back('>');
+                curChunk.append(hdr);
+                curChunk.push_back('|');
+                curChunk.append(std::to_string(seqLen));
+                curChunk.push_back('|');
+                curChunk.append(std::to_string(i));
+                curChunk.push_back('\n');
+                curChunk.append(seq.data() + i, static_cast<size_t>(sliceLen));
+                curChunk.push_back('\n');
+
+                chunkRemaining -= sliceLen;
+                if (chunkRemaining <= 0) {
+                    g->chunkFastas.push_back(std::move(curChunk));
+                    curChunk.clear();
+                    chunkOpen = false;
+                }
+            }
+        };
+
+        enum { kBeforeFirst, kInHeader, kInSeq } state = kBeforeFirst;
+        std::string curHdr;
+        std::string curSeq;
+        size_t idx = 0;
+        while (idx < len) {
+            char c = buf[idx];
+            if (state == kBeforeFirst) {
+                if (c == '>') {
+                    state = kInHeader;
+                    curHdr.clear();
+                    curSeq.clear();
+                }
+                ++idx;
+            } else if (state == kInHeader) {
+                if (c == '\n') {
+                    if (!curHdr.empty() && curHdr.back() == '\r') curHdr.pop_back();
+                    state = kInSeq;
+                } else {
+                    curHdr.push_back(c);
+                }
+                ++idx;
+            } else {
+                if (c == '>') {
+                    emitSequence(curHdr, curSeq);
+                    curHdr.clear();
+                    curSeq.clear();
+                    state = kInHeader;
+                    ++idx;
+                } else if (c == '\n' || c == '\r' || c == ' ' || c == '\t') {
+                    ++idx;
+                } else {
+                    size_t j = idx + 1;
+                    while (j < len && buf[j] != '\n' && buf[j] != '\r' &&
+                           buf[j] != ' ' && buf[j] != '\t' && buf[j] != '>') {
+                        ++j;
+                    }
+                    curSeq.append(buf + idx, j - idx);
+                    idx = j;
+                }
+            }
+        }
+        if (state != kBeforeFirst) {
+            if (state == kInHeader && !curHdr.empty() && curHdr.back() == '\r') curHdr.pop_back();
+            emitSequence(curHdr, curSeq);
+        }
+        if (chunkOpen) {
+            g->chunkFastas.push_back(std::move(curChunk));
+            curChunk.clear();
+        }
+        return g;
+    }
+
+    const RcPaffySeqMap *getOrBuildSeqMap(size_t chunkIdx) {
+        if (seqMaps.empty()) {
+            seqMaps.assign(chunkFastas.size(), nullptr);
+        }
+        if (!seqMaps[chunkIdx]) {
+            const std::string &cb = chunkFastas[chunkIdx];
+            seqMaps[chunkIdx] = rc_paffy_seqmap_from_mem(cb.data(), cb.size());
+        }
+        return seqMaps[chunkIdx];
     }
 };
+
+struct RcBarWireFrameHdr {
+    uint32_t destSlot     = 0;
+    uint32_t nSubTasks    = 0;
+    uint64_t payloadBytes = 0;
+};
+
+static void sendMpiBytesChunked(int dstRank, int tag, const void *ptr, size_t len) {
+    const uint8_t *p = static_cast<const uint8_t *>(ptr);
+    size_t off = 0;
+    while (off < len) {
+        int chunk = static_cast<int>(std::min<size_t>(kMaxMpiChunkBytes, len - off));
+        MPI_Send(p + off, chunk, MPI_BYTE, dstRank, tag, MPI_COMM_WORLD);
+        off += static_cast<size_t>(chunk);
+    }
+}
+
+static void recvMpiBytesChunked(int srcRank, int tag, void *ptr, size_t len) {
+    uint8_t *p = static_cast<uint8_t *>(ptr);
+    size_t off = 0;
+    while (off < len) {
+        int chunk = static_cast<int>(std::min<size_t>(kMaxMpiChunkBytes, len - off));
+        MPI_Recv(p + off, chunk, MPI_BYTE, srcRank, tag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        off += static_cast<size_t>(chunk);
+    }
+}
+
+/* Run `rabbit-consolidated` on ownerRank while relaying Stage-A BAR tasks over MPI to `teamRanks[1..K-1]` */
+static void runOwnerConsolidatedWithDistBar(const std::vector<std::string> &consCmd,
+                                            const std::string &cwd,
+                                            const std::string &cfgXml,
+                                            const std::vector<int> &teamRanks,
+                                            const std::vector<int> *pinCpus) {
+    constexpr int kTagBarCfg  = 405;
+    constexpr int kTagBarTask = 410;
+    constexpr int kTagBarRes  = 412;
+
+    /* Send config XML once to each helper rank in our BAR team */
+    for (size_t sl = 1; sl < teamRanks.size(); ++sl) {
+        uint64_t clen = cfgXml.size();
+        MPI_Send(&clen, 1, MPI_UINT64_T, teamRanks[sl], kTagBarCfg, MPI_COMM_WORLD);
+        if (clen > 0) sendMpiBytesChunked(teamRanks[sl], kTagBarCfg + 1, cfgXml.data(), cfgXml.size());
+    }
+
+    int coordToParent[2] = {-1, -1};
+    int parentToCoord[2] = {-1, -1};
+    int errPipe[2]       = {-1, -1};
+    if (::pipe(coordToParent) != 0 || ::pipe(parentToCoord) != 0 || ::pipe2(errPipe, O_CLOEXEC) != 0) {
+        throw std::runtime_error("pipe() failed setting up distributed BAR coordinator");
+    }
+    /* Keep child-facing ends inheritable across execv; mark parent-only ends FD_CLOEXEC */
+    (void)::fcntl(coordToParent[0], F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(parentToCoord[1], F_SETFD, FD_CLOEXEC);
+
+    pid_t pid = ::fork();
+    if (pid < 0) throw std::runtime_error("fork() failed launching distributed BAR owner consolidated");
+    if (pid == 0) {
+        ::unsetenv("OMPI_COMM_WORLD_RANK");
+        ::unsetenv("OMPI_COMM_WORLD_SIZE");
+        ::unsetenv("PMIX_NAMESPACE");
+        if (pinCpus && !pinCpus->empty()) {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            for (int c : *pinCpus) {
+                if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
+            }
+            (void)::sched_setaffinity(0, sizeof(cs), &cs);
+        }
+        if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) ::_exit(126);
+
+        ::setenv("RC_BAR_TEAM_SIZE", std::to_string(teamRanks.size()).c_str(), 1);
+        ::setenv("RC_BAR_COORD_OUT_FD", std::to_string(coordToParent[1]).c_str(), 1);
+        ::setenv("RC_BAR_COORD_IN_FD", std::to_string(parentToCoord[0]).c_str(), 1);
+
+        ::close(errPipe[0]);
+        ::dup2(errPipe[1], STDERR_FILENO);
+        ::close(errPipe[1]);
+
+        std::vector<char *> cargs;
+        cargs.reserve(consCmd.size() + 1);
+        for (const auto &s : consCmd) cargs.push_back(const_cast<char *>(s.c_str()));
+        cargs.push_back(nullptr);
+        ::execv(consCmd[0].c_str(), cargs.data());
+        ::_exit(127);
+    }
+
+    ::close(coordToParent[1]);
+    ::close(parentToCoord[0]);
+    ::close(errPipe[1]);
+
+    std::string errBytes;
+    std::thread errThread([fd = errPipe[0], &errBytes]() {
+        char buf[32768];
+        for (;;) {
+            ssize_t r = ::read(fd, buf, sizeof(buf));
+            if (r < 0) { if (errno == EINTR) continue; break; }
+            if (r == 0) break;
+            errBytes.append(buf, static_cast<size_t>(r));
+        }
+        ::close(fd);
+    });
+
+    /* Relay Stage-A BAR task frames to MPI helper ranks and gather results back */
+    std::vector<uint8_t> buf;
+    std::vector<uint32_t> waveActiveSlots;
+    for (;;) {
+        RcBarWireFrameHdr fhdr{};
+        if (!readPipeExactMpi(coordToParent[0], &fhdr, sizeof(fhdr))) break;
+        if (fhdr.destSlot == 0 && fhdr.nSubTasks == 0 && fhdr.payloadBytes == 0) {
+            break;
+        }
+        if (fhdr.destSlot == 0xFFFFFFFFu) {
+            /* End of wave dispatch: collect results from all active remote slots in this wave */
+            for (uint32_t sl : waveActiveSlots) {
+                const int helperRank = teamRanks[sl];
+                RcBarWireFrameHdr rhdr{};
+                MPI_Recv(&rhdr, sizeof(rhdr), MPI_BYTE, helperRank, kTagBarRes, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                buf.resize(static_cast<size_t>(rhdr.payloadBytes));
+                if (rhdr.payloadBytes > 0) {
+                    recvMpiBytesChunked(helperRank, kTagBarRes + 1, buf.data(), buf.size());
+                }
+                if (!writePipeExactMpi(parentToCoord[1], &rhdr, sizeof(rhdr)) ||
+                    (rhdr.payloadBytes > 0 && !writePipeExactMpi(parentToCoord[1], buf.data(), buf.size()))) {
+                    throw std::runtime_error("Failed writing distributed BAR results back to consolidated");
+                }
+            }
+            waveActiveSlots.clear();
+            continue;
+        }
+
+        buf.resize(static_cast<size_t>(fhdr.payloadBytes));
+        if (fhdr.payloadBytes > 0 && !readPipeExactMpi(coordToParent[0], buf.data(), buf.size())) {
+            throw std::runtime_error("Truncated distributed BAR task payload from consolidated");
+        }
+        const int helperRank = teamRanks[fhdr.destSlot];
+        MPI_Send(&fhdr, sizeof(fhdr), MPI_BYTE, helperRank, kTagBarTask, MPI_COMM_WORLD);
+        if (fhdr.payloadBytes > 0) {
+            sendMpiBytesChunked(helperRank, kTagBarTask + 1, buf.data(), buf.size());
+        }
+        waveActiveSlots.push_back(fhdr.destSlot);
+    }
+
+    /* Broadcast BAR EOF sentinel to all helper ranks in our team */
+    RcBarWireFrameHdr eofHdr{0u, 0u, 0ULL};
+    for (size_t sl = 1; sl < teamRanks.size(); ++sl) {
+        MPI_Send(&eofHdr, sizeof(eofHdr), MPI_BYTE, teamRanks[sl], kTagBarTask, MPI_COMM_WORLD);
+    }
+
+    ::close(coordToParent[0]);
+    ::close(parentToCoord[1]);
+    errThread.join();
+
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+    if (rc != 0) {
+        throw std::runtime_error("Distributed BAR consolidated failed (rc=" + std::to_string(rc) + "):\n" + errBytes);
+    }
+}
+
+/* Helper rank loop executing Stage-A BAR tasks on behalf of `ownerRank` */
+static void runHelperDistBarLoop(int ownerRank,
+                                 const EngineBinPaths &bins,
+                                 const fs::path &rankPrivateDir,
+                                 int helperThreads,
+                                 const std::vector<int> *pinCpus) {
+    constexpr int kTagBarCfg  = 405;
+    constexpr int kTagBarTask = 410;
+    constexpr int kTagBarRes  = 412;
+
+    uint64_t clen = 0;
+    MPI_Recv(&clen, 1, MPI_UINT64_T, ownerRank, kTagBarCfg, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    std::string cfgXml(static_cast<size_t>(clen), '\0');
+    if (clen > 0) recvMpiBytesChunked(ownerRank, kTagBarCfg + 1, &cfgXml[0], cfgXml.size());
+
+    fs::path cfgPath = rankPrivateDir / ("dist_bar_helper_" + std::to_string(ownerRank) + ".xml");
+    writeBytesToFile(cfgPath.string(), cfgXml.data(), cfgXml.size());
+
+    int inPipe[2]  = {-1, -1};
+    int outPipe[2] = {-1, -1};
+    int errPipe[2] = {-1, -1};
+    if (::pipe2(inPipe, O_CLOEXEC) != 0 || ::pipe2(outPipe, O_CLOEXEC) != 0 || ::pipe2(errPipe, O_CLOEXEC) != 0) {
+        throw std::runtime_error("pipe2 failed in runHelperDistBarLoop");
+    }
+
+    pid_t pid = ::fork();
+    if (pid < 0) throw std::runtime_error("fork() failed in runHelperDistBarLoop");
+    if (pid == 0) {
+        ::unsetenv("OMPI_COMM_WORLD_RANK");
+        ::unsetenv("OMPI_COMM_WORLD_SIZE");
+        ::unsetenv("PMIX_NAMESPACE");
+        if (pinCpus && !pinCpus->empty()) {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            for (int c : *pinCpus) {
+                if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
+            }
+            (void)::sched_setaffinity(0, sizeof(cs), &cs);
+        }
+        ::setenv("RC_BAR_WORKER_MODE", "1", 1);
+        ::close(inPipe[1]);
+        ::dup2(inPipe[0], STDIN_FILENO);
+        ::close(inPipe[0]);
+        ::close(outPipe[0]);
+        ::dup2(outPipe[1], STDOUT_FILENO);
+        ::close(outPipe[1]);
+        ::close(errPipe[0]);
+        ::dup2(errPipe[1], STDERR_FILENO);
+        ::close(errPipe[1]);
+
+        std::string thStr = std::to_string(std::max(1, helperThreads));
+        std::string pStr  = cfgPath.string();
+        char *cargs[] = {
+            const_cast<char *>(bins.consolidatedBin.c_str()),
+            const_cast<char *>("--params"),
+            const_cast<char *>(pStr.c_str()),
+            const_cast<char *>("--threads"),
+            const_cast<char *>(thStr.c_str()),
+            nullptr
+        };
+        ::execv(cargs[0], cargs);
+        ::_exit(127);
+    }
+
+    ::close(inPipe[0]);
+    ::close(outPipe[1]);
+    ::close(errPipe[1]);
+
+    std::string errBytes;
+    std::thread errThread([fd = errPipe[0], &errBytes]() {
+        char buf[16384];
+        for (;;) {
+            ssize_t r = ::read(fd, buf, sizeof(buf));
+            if (r < 0) { if (errno == EINTR) continue; break; }
+            if (r == 0) break;
+            errBytes.append(buf, static_cast<size_t>(r));
+        }
+        ::close(fd);
+    });
+
+    std::vector<uint8_t> buf;
+    for (;;) {
+        RcBarWireFrameHdr fhdr{};
+        MPI_Recv(&fhdr, sizeof(fhdr), MPI_BYTE, ownerRank, kTagBarTask, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        if (fhdr.destSlot == 0 && fhdr.nSubTasks == 0 && fhdr.payloadBytes == 0) break;
+
+        buf.resize(static_cast<size_t>(fhdr.payloadBytes));
+        if (fhdr.payloadBytes > 0) {
+            recvMpiBytesChunked(ownerRank, kTagBarTask + 1, buf.data(), buf.size());
+        }
+        if (!writePipeExactMpi(inPipe[1], &fhdr, sizeof(fhdr)) ||
+            (fhdr.payloadBytes > 0 && !writePipeExactMpi(inPipe[1], buf.data(), buf.size()))) {
+            throw std::runtime_error("Failed writing task frame to BAR helper worker");
+        }
+
+        RcBarWireFrameHdr rhdr{};
+        if (!readPipeExactMpi(outPipe[0], &rhdr, sizeof(rhdr))) {
+            throw std::runtime_error("Failed reading result header from BAR helper worker");
+        }
+        buf.resize(static_cast<size_t>(rhdr.payloadBytes));
+        if (rhdr.payloadBytes > 0 && !readPipeExactMpi(outPipe[0], buf.data(), buf.size())) {
+            throw std::runtime_error("Failed reading result payload from BAR helper worker");
+        }
+
+        MPI_Send(&rhdr, sizeof(rhdr), MPI_BYTE, ownerRank, kTagBarRes, MPI_COMM_WORLD);
+        if (rhdr.payloadBytes > 0) {
+            sendMpiBytesChunked(ownerRank, kTagBarRes + 1, buf.data(), buf.size());
+        }
+    }
+
+    ::close(inPipe[1]);
+    ::close(outPipe[0]);
+    errThread.join();
+
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    fs::remove(cfgPath);
+    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+    if (rc != 0) {
+        throw std::runtime_error("BAR helper worker failed (rc=" + std::to_string(rc) + "):\n" + errBytes);
+    }
+}
 
 static void validateChalGenomesRank0(const std::string &chalPath,
                                      const std::unordered_map<std::string, std::string> &leafFastaPaths,
@@ -518,6 +953,35 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     const int maxConsCores = (opts.consCores > 0) ? std::min(opts.consCores, nodeCores) : nodeCores;
 
+    /* Capture node-wide CPU mask & discover physical NUMA sockets (`1 Socket = 1 MPI Rank` affinity!) */
+    cpu_set_t origNodeAffinity;
+    CPU_ZERO(&origNodeAffinity);
+    const bool haveOrigAffinity = (::sched_getaffinity(0, sizeof(origNodeAffinity), &origNodeAffinity) == 0);
+    std::vector<int> mySocketCpus;
+    if (haveOrigAffinity && nodeLocalSize >= 2) {
+        auto nodeSockets = discoverNodeSocketsMpi(origNodeAffinity);
+        if (nodeSockets.size() >= static_cast<size_t>(nodeLocalSize)) {
+            mySocketCpus = nodeSockets[static_cast<size_t>(nodeLocalRank)].cpus;
+            const int perRankCap = std::max(1, nodeCores / nodeLocalSize);
+            if (static_cast<int>(mySocketCpus.size()) > perRankCap) {
+                mySocketCpus.resize(static_cast<size_t>(perRankCap));
+            }
+        }
+    }
+
+    auto setRankAffinity = [&](bool useDedicatedSocket) {
+        if (useDedicatedSocket && !mySocketCpus.empty()) {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            for (int c : mySocketCpus) {
+                if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
+            }
+            (void)::sched_setaffinity(0, sizeof(cs), &cs);
+        } else if (haveOrigAffinity) {
+            (void)::sched_setaffinity(0, sizeof(origNodeAffinity), &origNodeAffinity);
+        }
+    };
+
     /* 1. Deterministic config & progressive tree plan on all ranks */
     const double tPlan0 = nowSec();
     CactusConfig config = CactusConfig::load(opts.configPath);
@@ -531,10 +995,10 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
     if (opts.maskMode != "default" && !opts.maskMode.empty()) {
         for (XmlNode *pp : config.root->findChildren("preprocessor")) {
             std::string pj = pp->getAttr("preprocessJob");
-            if (pj == "red")             pp->setAttr("active", opts.maskMode == "red" ? "1" : "0");
+            if (pj == "red")                  pp->setAttr("active", opts.maskMode == "red" ? "1" : "0");
             else if (pj == "lastzRepeatMask") pp->setAttr("active", opts.maskMode == "lastz" ? "1" : "0");
-            else if (pj == "fastan")     pp->setAttr("active", opts.maskMode == "fastan" ? "1" : "0");
-            else if (pj == "dna-brnn")   pp->setAttr("active", "0");
+            else if (pj == "fastan")          pp->setAttr("active", opts.maskMode == "fastan" ? "1" : "0");
+            else if (pj == "dna-brnn")        pp->setAttr("active", "0");
         }
     }
     if (opts.remask) {
@@ -548,24 +1012,26 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                                                 opts.branchScale, opts.chromInfoPath);
     stats.planSeconds = nowSec() - tPlan0;
 
-    /* Broadcast unique job session ID from Rank 0 so ranks on the same physical node share ONE /dev/shm dir! */
     uint64_t jobUid = (R == 0)
         ? (static_cast<uint64_t>(::getpid()) * 1000000ULL + static_cast<uint64_t>(tStart * 1000.0) % 1000000ULL)
         : 0ULL;
     MPI_Bcast(&jobUid, 1, MPI_UINT64_T, 0, MPI_COMM_WORLD);
 
     uint64_t approxInputBytes = 0;
+    bool anyGzipInput = false;
     for (const auto &kv : plan.inputSeqMap) {
         std::error_code ec;
         if (fs::is_regular_file(kv.second, ec)) approxInputBytes += fs::file_size(kv.second, ec);
+        if (kv.second.size() >= 3 && kv.second.compare(kv.second.size() - 3, 3, ".gz") == 0) anyGzipInput = true;
     }
 
     int useShmFlag = 0;
-    if (nodeLocalRank == 0) {
+    if (opts.workDir.empty() && nodeLocalRank == 0) {
         struct statvfs shmVfs{};
         if (::statvfs("/dev/shm", &shmVfs) == 0) {
             uint64_t freeBytes = static_cast<uint64_t>(shmVfs.f_bavail) * static_cast<uint64_t>(shmVfs.f_frsize);
-            if (freeBytes > std::max<uint64_t>(8ULL << 30, approxInputBytes * 6ULL)) {
+            const uint64_t mul = anyGzipInput ? 48ULL : 16ULL;
+            if (freeBytes > std::max<uint64_t>(8ULL << 30, approxInputBytes * mul)) {
                 useShmFlag = 1;
             }
         }
@@ -575,15 +1041,12 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
     fs::path baseStage = useShmFlag
         ? fs::path("/dev/shm")
         : (!opts.workDir.empty() ? fs::path(opts.workDir) : fs::temp_directory_path());
-    fs::path nodeSharedDir = baseStage / ("rc_mpi_" + std::to_string(jobUid) + "_n" + std::to_string(mpi.node_id()));
+    fs::path nodeSharedDir  = baseStage / ("rc_mpi_" + std::to_string(jobUid) + "_n" + std::to_string(mpi.node_id()));
     fs::path rankPrivateDir = nodeSharedDir / ("rank_" + std::to_string(R));
-    fs::path shmIdxDir = nodeSharedDir / "lastz_idx";
 
     if (nodeLocalRank == 0) {
-        fs::create_directories(shmIdxDir);
         fs::create_directories(nodeSharedDir / "pp");
         fs::create_directories(nodeSharedDir / "refs");
-        fs::create_directories(nodeSharedDir / "chunks");
     }
     mpi.node_barrier();
     fs::create_directories(rankPrivateDir);
@@ -625,10 +1088,10 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         }
     }
 
-    /* Count how many ranks on this physical node actually received leaf genomes so active ranks get full node cores! */
     int myHasLeafWork = myInputSubset.empty() ? 0 : 1;
     int activeLeafRanksOnNode = 0;
     MPI_Allreduce(&myHasLeafWork, &activeLeafRanksOnNode, 1, MPI_INT, MPI_SUM, mpi.node_comm());
+    setRankAffinity(activeLeafRanksOnNode >= 2);
     const int leafPpThreads = std::max(1, nodeCores / std::max(1, activeLeafRanksOnNode));
 
     std::unordered_map<std::string, PreprocessedGenomeInfo> myLeafDone;
@@ -638,10 +1101,11 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                                             /*allowForkParallel=*/false);
     }
 
-    /* Broadcast preprocessed leaf FASTAs & place in `MPI_Win_allocate_shared` + node-shared `/dev/shm` once per node! */
     std::unordered_map<std::string, std::string> readyFasta;
     std::vector<NodeSharedSeqView> nodeSharedSeqs;
     nodeSharedSeqs.reserve(orderedLeaves.size() + plan.subproblemsPostOrder.size());
+    std::unordered_map<std::string, std::pair<const char *, size_t>> sharedMemByPath;
+    std::unordered_map<std::string, std::string> virtualSubseqBlobs;
 
     for (size_t gi = 0; gi < orderedLeaves.size(); ++gi) {
         const std::string &ev = orderedLeaves[gi].eventName;
@@ -654,76 +1118,58 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         }
         mpi.bcast_string(ownerRank, fastaBytes);
 
-        /* Allocate ONCE per physical node in MPI_Win_allocate_shared & write ONCE per node to nodeSharedDir! */
         NodeSharedSeqView view;
         view.mpi     = &mpi;
         view.byteLen = fastaBytes.size();
         view.basePtr = static_cast<char *>(mpi.alloc_node_shared(view.byteLen, &view.winHandle));
         fs::path sharedFaPath = nodeSharedDir / "pp" / (ev + ".fa");
         if (nodeLocalRank == 0) {
-            if (view.byteLen > 0) {
-                std::memcpy(view.basePtr, fastaBytes.data(), view.byteLen);
-            }
+            if (view.byteLen > 0) std::memcpy(view.basePtr, fastaBytes.data(), view.byteLen);
             writeBytesToFile(sharedFaPath.string(), fastaBytes.data(), fastaBytes.size());
         }
-        /* Free rank-local std::string immediately so only 1 shared copy remains in RAM per node! */
         fastaBytes.clear();
         fastaBytes.shrink_to_fit();
         MPI_Win_fence(0, *static_cast<MPI_Win *>(view.winHandle));
 
         readyFasta[ev] = sharedFaPath.string();
+        sharedMemByPath[sharedFaPath.string()] = {view.basePtr, view.byteLen};
         nodeSharedSeqs.push_back(std::move(view));
     }
     mpi.node_barrier();
     stats.preprocessSeconds = nowSec() - tPp0;
 
-    /* 3. Distributed Cross-Layer Alignment + Concurrent Multi-Rank Ancestor Reconstruction */
+    /* 3. Phase 4 (v4.4) In-Process Zero-Copy Alignment + P2P Direct-to-Owner Routing + Distributed BAR */
     const double tDag0 = nowSec();
     const size_t nAnc  = plan.subproblemsPostOrder.size();
 
-    /* Node-shared chunk cache (`node_local_rank == 0` chunks once into `nodeSharedDir/chunks`, all ranks read) */
-    std::unordered_map<std::string, std::shared_ptr<NodeChunkedGenome>> chunkCache;
-    uint64_t nextChunkId = 0;
-
-    auto getNodeChunkedGenome = [&](const std::string &faPath, int stepNeeded) -> std::shared_ptr<NodeChunkedGenome> {
-        auto it = chunkCache.find(faPath);
+    std::unordered_map<std::string, std::shared_ptr<MpiVirtualGenome>> chunkCache;
+    auto getVirtualGenome = [&](const std::string &faKey, int stepNeeded) -> std::shared_ptr<MpiVirtualGenome> {
+        auto it = chunkCache.find(faKey);
         if (it == chunkCache.end()) {
-            uint64_t cid = nextChunkId++;
-            fs::path cDir = nodeSharedDir / "chunks" / ("cg_" + std::to_string(cid));
-            std::string listBlob;
-            if (nodeLocalRank == 0) {
-                fs::create_directories(cDir);
-                SubprocResult cr = runSubprocessMpiSafe({
-                    bins.faffyBin, "chunk",
-                    "-c", std::to_string(config.chunkSize),
-                    "-o", std::to_string(config.overlapSize),
-                    "--dir", cDir.string(),
-                    faPath
-                });
-                listBlob = std::move(cr.stdoutBytes);
+            std::shared_ptr<MpiVirtualGenome> entry;
+            auto itShm = sharedMemByPath.find(faKey);
+            auto itSub = virtualSubseqBlobs.find(faKey);
+            if (itShm != sharedMemByPath.end()) {
+                entry = MpiVirtualGenome::buildFromBuffer(
+                    faKey, itShm->second.first, itShm->second.second, config.chunkSize, config.overlapSize);
+            } else if (itSub != virtualSubseqBlobs.end()) {
+                entry = MpiVirtualGenome::buildFromBuffer(
+                    faKey, itSub->second.data(), itSub->second.size(), config.chunkSize, config.overlapSize);
+            } else {
+                std::string raw = slurpFile(faKey);
+                entry = MpiVirtualGenome::buildFromBuffer(
+                    faKey, raw.data(), raw.size(), config.chunkSize, config.overlapSize);
             }
-            uint64_t lbLen = (nodeLocalRank == 0) ? listBlob.size() : 0ULL;
-            MPI_Bcast(&lbLen, 1, MPI_UINT64_T, 0, mpi.node_comm());
-            if (nodeLocalRank != 0) listBlob.resize(static_cast<size_t>(lbLen));
-            if (lbLen > 0) MPI_Bcast(&listBlob[0], static_cast<int>(lbLen), MPI_CHAR, 0, mpi.node_comm());
-            mpi.node_barrier();
-
-            auto entry = std::make_shared<NodeChunkedGenome>();
-            entry->fastaPath = faPath;
-            std::istringstream iss(listBlob);
-            std::string cp;
-            while (iss >> cp) entry->chunkPaths.push_back(cp);
-            it = chunkCache.emplace(faPath, std::move(entry)).first;
+            it = chunkCache.emplace(faKey, std::move(entry)).first;
         }
         auto &entry = it->second;
-        /* Rank 0 builds HitMeters per step in parallel with adaptive sampling step to score LPT cost in milliseconds */
         if (R == 0 && stepNeeded > 0 && !entry->metersByStep.count(stepNeeded)) {
-            const size_t nC = entry->chunkPaths.size();
+            const size_t nC = entry->chunkFastas.size();
             auto &vec = entry->metersByStep[stepNeeded];
             vec.assign(nC, nullptr);
             #pragma omp parallel for num_threads(std::max(1, std::min<int>(nodeCores, static_cast<int>(nC)))) schedule(dynamic, 1)
             for (size_t i = 0; i < nC; ++i) {
-                std::string cb = slurpFile(entry->chunkPaths[i]);
+                const std::string &cb = entry->chunkFastas[i];
                 int effTgtStep = std::max(stepNeeded, static_cast<int>(cb.size() / 3000000ULL));
                 vec[i] = rc_lastz_meter_create_from_fasta(cb.data(), cb.size(), effTgtStep, 1, 1);
             }
@@ -737,63 +1183,112 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         size_t      nextOgIdx = 0;
         bool        inFlight  = false;
         bool        exhausted = false;
-        std::vector<std::string> stageDechunkedPafs; /* Stored on all ranks via collective gather or on Rank 0 / owner */
+        std::vector<std::string> stageDechunkedPafs; /* Kept ONLY on ancStates[ai].ownerRank! */
     };
 
     struct AncestorRuntimeState {
         bool consolidatedDone = false;
         int  ownerRank        = 0;
+        int  treeHeight       = 0;
         std::unordered_map<std::string, std::string> effectiveIngroupFasta;
 
         std::vector<bool>        ingroupPairLaunched;
         std::vector<bool>        ingroupPairDone;
-        std::vector<std::string> ingroupPairPafs;
+        std::vector<std::string> ingroupPairPafs; /* Kept ONLY on ownerRank! */
         std::vector<IngroupOgChainState> ogChains;
 
-        std::string c2hBytes;   /* Kept on ownerRank until final export (or written to shardSubtreesDir!) */
+        std::string c2hBytes;
         std::string c2hFaBytes;
     };
 
+    /* Pre-assign ancestor ownerRank per tree height so sibling clades land on distinct ranks and
+     * completed PAF alignments stream directly via P2P MPI_Isend to ownerRank without global MPI_Bcast! */
     std::vector<AncestorRuntimeState> ancStates(nAnc);
-    for (size_t ai = 0; ai < nAnc; ++ai) {
-        const auto &sp = plan.subproblemsPostOrder[ai];
-        auto &st = ancStates[ai];
-        st.ingroupPairLaunched.assign(sp.ingroupPairs.size(), false);
-        st.ingroupPairDone.assign(sp.ingroupPairs.size(), false);
-        st.ingroupPairPafs.resize(sp.ingroupPairs.size());
-        st.ogChains.resize(sp.ingroups.size());
-        for (size_t k = 0; k < sp.ingroups.size(); ++k) {
-            st.ogChains[k].ingroupName = sp.ingroups[k];
+    {
+        std::unordered_map<std::string, int> evHeight;
+        std::unordered_map<int, int> levelCursor;
+        for (size_t ai = 0; ai < nAnc; ++ai) {
+            const auto &sp = plan.subproblemsPostOrder[ai];
+            auto &st = ancStates[ai];
+            int h = 0;
+            for (const auto &ig : sp.ingroups) {
+                auto itH = evHeight.find(ig);
+                if (itH != evHeight.end()) h = std::max(h, itH->second + 1);
+            }
+            evHeight[sp.eventName] = h;
+            st.treeHeight = h;
+            if (ai + 1 == nAnc) {
+                st.ownerRank = 0; /* Root ancestor owned by Rank 0 */
+            } else {
+                st.ownerRank = (levelCursor[h]++) % W;
+            }
+            st.ingroupPairLaunched.assign(sp.ingroupPairs.size(), false);
+            st.ingroupPairDone.assign(sp.ingroupPairs.size(), false);
+            st.ingroupPairPafs.resize(sp.ingroupPairs.size());
+            st.ogChains.resize(sp.ingroups.size());
+            for (size_t k = 0; k < sp.ingroups.size(); ++k) {
+                st.ogChains[k].ingroupName = sp.ingroups[k];
+            }
         }
     }
+
+    /* Persistent per-rank NUMA-local TargetIndex & RcBpafBlock reused across batches and waves! */
+    RcLastzTargetIndex *rankCachedTargetIdx = nullptr;
+    std::string         rankCachedTargetKey;
+    RcBpafBlock         rankBpaf;
+    rc_bpaf_block_init(&rankBpaf);
+    struct RankLzCleaner {
+        RcLastzTargetIndex *&idx;
+        RcBpafBlock &bpaf;
+        ~RankLzCleaner() {
+            if (idx) {
+                rc_lastz_target_index_destroy(idx);
+                idx = nullptr;
+            }
+            rc_bpaf_block_free(&bpaf);
+        }
+    } lzCleaner{rankCachedTargetIdx, rankBpaf};
+
+    std::unordered_map<std::string, int> globalTargetWarmRank;
 
     struct PairBatchOwner {
         size_t ancIdx = 0;
         bool   isIngroupPair = true;
         size_t slotIdx = 0;
         size_t ogStage = 0;
+        int    ownerRank = 0;
         std::string targetFasta;
         std::string queryFasta;
         double      distance = 0.0;
         size_t      numChunksA = 0;
         size_t      numChunksB = 0;
-        std::vector<std::string> dechunkedPieces;
+        std::vector<std::string> dechunkedPieces; /* Populated ONLY on ownerRank! */
     };
 
     struct ChunkJob {
-        size_t   ownerIdx = 0;
-        size_t   pieceSlot = 0;
-        std::string chunkAPath;
-        std::string chunkBPath;
-        std::vector<std::string> lzArgs;
-        uint64_t estHits = 0;
-        int      assignedRank = 0;
+        size_t                           ownerIdx = 0;
+        size_t                           pieceSlot = 0;
+        std::shared_ptr<MpiVirtualGenome> genomeA;
+        std::shared_ptr<MpiVirtualGenome> genomeB;
+        size_t                           chunkAIdx = 0;
+        size_t                           chunkBIdx = 0;
+        std::string                      targetKey;
+        std::vector<std::string>         lzArgs;
+        uint64_t                         estHits = 0;
+        int                              assignedRank = 0;
+        int                              destOwnerRank = 0;
     };
 
     if (!mopts.shardSubtreesDir.empty() && R == 0) {
         fs::create_directories(mopts.shardSubtreesDir);
     }
     mpi.barrier();
+
+    const int alignMode = (config.leftAlign == "canonical")
+                              ? RC_PAFFY_CANONICAL_ALIGN
+                              : ((config.leftAlign == "left") ? RC_PAFFY_LEFT_ALIGN : RC_PAFFY_NO_ALIGN);
+    const bool forceDistBar = (std::getenv("RC_MPI_DIST_BAR") != nullptr &&
+                               std::getenv("RC_MPI_DIST_BAR")[0] == '1');
 
     size_t completedAncestors = 0;
     while (completedAncestors < nAnc) {
@@ -816,7 +1311,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                         uint64_t pLen = (nodeLocalRank == 0) ? umFa.size() : 0ULL;
                         MPI_Bcast(&pLen, 1, MPI_UINT64_T, 0, mpi.node_comm());
                         if (nodeLocalRank != 0) umFa.resize(static_cast<size_t>(pLen));
-                        MPI_Bcast(&umFa[0], static_cast<int>(pLen), MPI_CHAR, 0, mpi.node_comm());
+                        if (pLen > 0) MPI_Bcast(&umFa[0], static_cast<int>(pLen), MPI_CHAR, 0, mpi.node_comm());
                         mpi.node_barrier();
                     }
                     st.effectiveIngroupFasta[ig] = umFa;
@@ -832,7 +1327,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                 if (st.effectiveIngroupFasta.count(pr.eventA) && st.effectiveIngroupFasta.count(pr.eventB)) {
                     st.ingroupPairLaunched[pi] = true;
                     runnablePairs.push_back(PairBatchOwner{
-                        ai, true, pi, 0,
+                        ai, true, pi, 0, st.ownerRank,
                         st.effectiveIngroupFasta.at(pr.eventA),
                         st.effectiveIngroupFasta.at(pr.eventB),
                         pr.distance, 0, 0, {}
@@ -852,7 +1347,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                             oc.inFlight = true;
                             const auto &spec = sp.ingroupOutgroupChains.at(oc.ingroupName)[oc.nextOgIdx];
                             runnablePairs.push_back(PairBatchOwner{
-                                ai, false, ki, oc.nextOgIdx,
+                                ai, false, ki, oc.nextOgIdx, st.ownerRank,
                                 readyFasta.at(ogName),
                                 oc.curQueryFasta,
                                 spec.distance, 0, 0, {}
@@ -865,7 +1360,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                         if (!readyFasta.count(ogName)) break;
                         const auto &spec = sp.ingroupOutgroupChains.at(oc.ingroupName)[oc.nextOgIdx];
                         runnablePairs.push_back(PairBatchOwner{
-                            ai, false, ki, oc.nextOgIdx,
+                            ai, false, ki, oc.nextOgIdx, st.ownerRank,
                             st.effectiveIngroupFasta.at(oc.ingroupName),
                             readyFasta.at(ogName),
                             spec.distance, 0, 0, {}
@@ -876,12 +1371,11 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             }
         }
 
-        /* B. Distributed Hit-Metered LPT + Target-Pinned `lastz` Execution Across All `W` MPI Ranks */
+        /* B. In-Process `librc_lastz -> RcBpafBlock -> librc_paffy` + P2P Async `MPI_Isend` to `ownerRank`! */
         if (!runnablePairs.empty()) {
             std::vector<ChunkJob> jobs;
             std::vector<const RcLastzHitMeter *> jobMeters;
             std::vector<int> jobWithTrans;
-            std::unordered_set<std::string> uniqQSet;
 
             for (size_t oi = 0; oi < runnablePairs.size(); ++oi) {
                 auto &ow = runnablePairs[oi];
@@ -889,24 +1383,26 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                 int step = 1, withTrans = 1;
                 extractLastzSeedMeta(lzArgs, step, withTrans);
 
-                auto cgA = getNodeChunkedGenome(ow.targetFasta, step);
-                auto cgB = getNodeChunkedGenome(ow.queryFasta, 0);
-                ow.numChunksA = cgA->chunkPaths.size();
-                ow.numChunksB = cgB->chunkPaths.size();
-                ow.dechunkedPieces.resize(ow.numChunksA * ow.numChunksB);
-                if (R == 0) {
-                    for (const auto &qp : cgB->chunkPaths) uniqQSet.insert(qp);
+                auto cgA = getVirtualGenome(ow.targetFasta, step);
+                auto cgB = getVirtualGenome(ow.queryFasta, 0);
+                ow.numChunksA = cgA->chunkFastas.size();
+                ow.numChunksB = cgB->chunkFastas.size();
+                if (R == ow.ownerRank) {
+                    ow.dechunkedPieces.resize(ow.numChunksA * ow.numChunksB);
                 }
 
                 for (size_t ia = 0; ia < ow.numChunksA; ++ia) {
+                    std::string tKey = cgA->fastaPath + "#" + std::to_string(ia);
+                    for (const auto &a : lzArgs) {
+                        tKey.push_back('\x1f');
+                        tKey += a;
+                    }
                     for (size_t ib = 0; ib < ow.numChunksB; ++ib) {
                         jobs.push_back(ChunkJob{
                             oi, ia * ow.numChunksB + ib,
-                            cgA->chunkPaths[ia],
-                            cgB->chunkPaths[ib],
-                            lzArgs,
-                            1000ULL,
-                            0
+                            cgA, cgB, ia, ib,
+                            tKey, lzArgs,
+                            1000ULL, 0, ow.ownerRank
                         });
                         if (R == 0) {
                             const auto &mVec = cgA->metersByStep.at(step);
@@ -918,17 +1414,11 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             }
 
             if (R == 0 && !jobs.empty()) {
-                std::vector<std::string> uniqQPaths(uniqQSet.begin(), uniqQSet.end());
-                std::vector<std::string> uniqQData(uniqQPaths.size());
-                #pragma omp parallel for num_threads(std::min<int>(nodeCores, std::max<int>(1, static_cast<int>(uniqQPaths.size())))) schedule(dynamic, 1)
-                for (size_t qi = 0; qi < uniqQPaths.size(); ++qi) uniqQData[qi] = slurpFile(uniqQPaths[qi]);
-                std::unordered_map<std::string, size_t> qMap;
-                for (size_t qi = 0; qi < uniqQPaths.size(); ++qi) qMap.emplace(uniqQPaths[qi], qi);
-
+                setRankAffinity(false);
                 #pragma omp parallel for num_threads(nodeCores) schedule(dynamic, 16)
                 for (size_t ji = 0; ji < jobs.size(); ++ji) {
                     if (jobMeters[ji] != nullptr) {
-                        const std::string &qb = uniqQData[qMap.at(jobs[ji].chunkBPath)];
+                        const std::string &qb = jobs[ji].genomeB->chunkFastas[jobs[ji].chunkBIdx];
                         int sampleQStep = std::max(1, static_cast<int>(qb.size() / 500000ULL));
                         jobs[ji].estHits += rc_lastz_count_hits(
                             jobMeters[ji], qb.data(), qb.size(), sampleQStep, jobWithTrans[ji], 1, nullptr, 0, nullptr);
@@ -940,7 +1430,6 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             stats.totalChunkPairsAligned += nJobs;
 
             if (nJobs > 0) {
-                /* Broadcast exact seed-hit costs from Rank 0 & compute Target-Pinned LPT bin-packing across `W` ranks! */
                 std::vector<uint64_t> allHits(nJobs, 0);
                 if (R == 0) {
                     for (size_t j = 0; j < nJobs; ++j) allHits[j] = jobs[j].estHits;
@@ -956,22 +1445,22 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                     return jobs[a].pieceSlot < jobs[b].pieceSlot;
                 });
 
-                /* Greedy LPT load balancing across `W` ranks with Target-Pinned affinity */
+                /* Greedy LPT load balancing with persistent cross-wave NUMA rank affinity! */
                 std::vector<double> rankLoad(W, 0.0);
-                std::unordered_map<std::string, int> targetPreferredNode;
                 for (size_t jIdx : lptOrder) {
                     ChunkJob &cj = jobs[jIdx];
-                    int prefNode = -1;
-                    auto itP = targetPreferredNode.find(cj.chunkAPath);
-                    if (itP != targetPreferredNode.end()) prefNode = itP->second;
+                    int prefRank = -1;
+                    auto itW = globalTargetWarmRank.find(cj.targetKey);
+                    if (itW != globalTargetWarmRank.end()) prefRank = itW->second;
 
                     int bestRank = 0;
                     double bestEffLoad = 1e300;
                     for (int r = 0; r < W; ++r) {
-                        int rNode = r / std::max(1, nodeLocalSize);
                         double eff = rankLoad[r];
-                        if (prefNode >= 0 && rNode != prefNode) {
-                            eff = eff * 1.10 + 5000.0; /* Prefer node already holding target index in /dev/shm! */
+                        if (prefRank >= 0 && r != prefRank) {
+                            eff = eff * 1.15 + 8000.0; /* Prefer rank already holding target index in L3/NUMA RAM */
+                        } else if (prefRank < 0 && r == cj.destOwnerRank) {
+                            eff = eff * 0.98; /* Slight tie-breaker favoring ownerRank to avoid P2P send */
                         }
                         if (eff < bestEffLoad) {
                             bestEffLoad = eff;
@@ -980,266 +1469,265 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                     }
                     cj.assignedRank = bestRank;
                     rankLoad[bestRank] += static_cast<double>(cj.estHits);
-                    if (prefNode < 0) {
-                        targetPreferredNode[cj.chunkAPath] = bestRank / std::max(1, nodeLocalSize);
+                    if (prefRank < 0) {
+                        globalTargetWarmRank[cj.targetKey] = bestRank;
                     }
                 }
 
                 std::vector<size_t> myJobIdxs;
-                for (size_t jIdx : lptOrder) {
-                    if (jobs[jIdx].assignedRank == R) myJobIdxs.push_back(jIdx);
+                size_t expectedRemoteRecvs = 0;
+                for (size_t j = 0; j < nJobs; ++j) {
+                    if (jobs[j].assignedRank == R) myJobIdxs.push_back(j);
+                    if (jobs[j].destOwnerRank == R && jobs[j].assignedRank != R) ++expectedRemoteRecvs;
                 }
 
-                /* Reclaim idle cores on this physical node when `nJobs < nodeLocalSize` (e.g. tail or small pilot)! */
                 int myActive = myJobIdxs.empty() ? 0 : 1;
                 int activeRanksOnNode = 0;
                 MPI_Allreduce(&myActive, &activeRanksOnNode, 1, MPI_INT, MPI_SUM, mpi.node_comm());
+                setRankAffinity(activeRanksOnNode >= 2);
                 const int myBudgetCores = std::max(1, nodeCores / std::max(1, activeRanksOnNode));
 
-                std::vector<std::string> jobOutputs(nJobs);
+                /* P2P async send/recv state (overlaps computation with network delivery to ownerRank!) */
+                constexpr int kTagPafHdr  = 310;
+                constexpr int kTagPafBody = 311;
+                struct PafPktHdr {
+                    uint64_t jobIdx  = 0;
+                    uint64_t byteLen = 0;
+                };
+                struct OutgoingP2PPaf {
+                    PafPktHdr                hdr;
+                    std::string              body;
+                    std::vector<MPI_Request> reqs;
+                };
+                std::vector<std::unique_ptr<OutgoingP2PPaf>> outFlight;
+                size_t receivedRemoteCount = 0;
+
+                auto drainIncomingP2P = [&](bool blockForOne) {
+                    while (receivedRemoteCount < expectedRemoteRecvs) {
+                        if (!blockForOne) {
+                            int flag = 0;
+                            MPI_Iprobe(MPI_ANY_SOURCE, kTagPafHdr, MPI_COMM_WORLD, &flag, MPI_STATUS_IGNORE);
+                            if (!flag) break;
+                        }
+                        MPI_Status st{};
+                        PafPktHdr phdr{};
+                        MPI_Recv(&phdr, sizeof(phdr), MPI_BYTE, MPI_ANY_SOURCE, kTagPafHdr, MPI_COMM_WORLD, &st);
+                        const int srcRank = st.MPI_SOURCE;
+                        std::string pafStr(static_cast<size_t>(phdr.byteLen), '\0');
+                        size_t off = 0;
+                        while (off < phdr.byteLen) {
+                            int chunk = static_cast<int>(std::min<size_t>(kMaxMpiChunkBytes, static_cast<size_t>(phdr.byteLen) - off));
+                            MPI_Recv(&pafStr[0] + off, chunk, MPI_CHAR, srcRank, kTagPafBody, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                            off += static_cast<size_t>(chunk);
+                        }
+                        const ChunkJob &rj = jobs[static_cast<size_t>(phdr.jobIdx)];
+                        runnablePairs[rj.ownerIdx].dechunkedPieces[rj.pieceSlot] = std::move(pafStr);
+                        ++receivedRemoteCount;
+                        if (blockForOne) break;
+                    }
+                };
+
+                auto progressOutgoingP2P = [&]() {
+                    for (auto &pkt : outFlight) {
+                        for (MPI_Request &rq : pkt->reqs) {
+                            if (rq != MPI_REQUEST_NULL) {
+                                int done = 0;
+                                MPI_Test(&rq, &done, MPI_STATUS_IGNORE);
+                            }
+                        }
+                    }
+                };
+
                 if (!myJobIdxs.empty()) {
                     struct MpiTargetGroup {
-                        std::string              chunkAPath;
-                        std::vector<std::string> lzArgs;
-                        uint64_t                 totalEstHits = 0;
-                        std::vector<size_t>      jobIndices;
+                        std::string                      targetKey;
+                        std::shared_ptr<MpiVirtualGenome> genomeA;
+                        size_t                           chunkAIdx = 0;
+                        std::vector<std::string>         lzArgs;
+                        uint64_t                         totalEstHits = 0;
+                        std::vector<size_t>              jobIndices;
                     };
 
                     std::vector<MpiTargetGroup> groups;
                     {
                         std::unordered_map<std::string, size_t> gMap;
                         for (size_t jIdx : myJobIdxs) {
-                            std::string key = jobs[jIdx].chunkAPath;
-                            for (const auto &a : jobs[jIdx].lzArgs) {
-                                key.push_back('\x1f');
-                                key += a;
-                            }
-                            auto [it, ins] = gMap.emplace(key, groups.size());
+                            const auto &cj = jobs[jIdx];
+                            auto [it, ins] = gMap.emplace(cj.targetKey, groups.size());
                             if (ins) {
-                                groups.push_back(MpiTargetGroup{jobs[jIdx].chunkAPath, jobs[jIdx].lzArgs, 0ULL, {}});
+                                groups.push_back(MpiTargetGroup{cj.targetKey, cj.genomeA, cj.chunkAIdx, cj.lzArgs, 0ULL, {}});
                             }
-                            groups[it->second].totalEstHits += jobs[jIdx].estHits;
+                            groups[it->second].totalEstHits += cj.estHits;
                             groups[it->second].jobIndices.push_back(jIdx);
                         }
                     }
 
-                    std::sort(groups.begin(), groups.end(), [](const MpiTargetGroup &x, const MpiTargetGroup &y) {
+                    /* Execute warm target group first (0.000s target rebuild!), then descending LPT! */
+                    std::sort(groups.begin(), groups.end(), [&](const MpiTargetGroup &x, const MpiTargetGroup &y) {
+                        const bool xWarm = (!rankCachedTargetKey.empty() && x.targetKey == rankCachedTargetKey);
+                        const bool yWarm = (!rankCachedTargetKey.empty() && y.targetKey == rankCachedTargetKey);
+                        if (xWarm != yWarm) return xWarm > yWarm;
                         if (x.totalEstHits != y.totalEstHits) return x.totalEstHits > y.totalEstHits;
-                        return x.chunkAPath < y.chunkAPath;
+                        return x.targetKey < y.targetKey;
                     });
 
-                    const int alignMode = (config.leftAlign == "canonical")
-                                              ? RC_PAFFY_CANONICAL_ALIGN
-                                              : ((config.leftAlign == "left") ? RC_PAFFY_LEFT_ALIGN : RC_PAFFY_NO_ALIGN);
-                    const int lzThreads = std::max(1, std::min(64, myBudgetCores));
+                    const int lzThreads    = std::max(1, std::min(64, myBudgetCores));
                     const int paffyThreads = std::max(1, std::min(18, lzThreads));
 
                     for (const auto &grp : groups) {
-                        RcPaffySeqMap *targetMap = nullptr;
-                        if (alignMode != RC_PAFFY_NO_ALIGN) {
-                            targetMap = rc_paffy_seqmap_load_fasta(grp.chunkAPath.c_str());
-                            if (!targetMap) throw std::runtime_error("Failed loading target FASTA: " + grp.chunkAPath);
-                        }
-                        struct TGuard {
-                            RcPaffySeqMap *m;
-                            ~TGuard() { if (m) rc_paffy_seqmap_destroy(m); }
-                        } tGuard{targetMap};
+                        const RcPaffySeqMap *targetMap = (alignMode != RC_PAFFY_NO_ALIGN)
+                                                             ? grp.genomeA->getOrBuildSeqMap(grp.chunkAIdx)
+                                                             : nullptr;
+                        const std::string &targetChunkFa = grp.genomeA->chunkFastas[grp.chunkAIdx];
 
-                        int inPipe[2]  = {-1, -1};
-                        int outPipe[2] = {-1, -1};
-                        int errPipe[2] = {-1, -1};
-                        if (::pipe2(inPipe, O_CLOEXEC) != 0 ||
-                            ::pipe2(outPipe, O_CLOEXEC) != 0 ||
-                            ::pipe2(errPipe, O_CLOEXEC) != 0) {
-                            throw std::runtime_error("pipe2 failed in MPI RABBITLASTZ_BATCH_PIPE");
-                        }
-
-                        const ChunkJob &firstJob = jobs[grp.jobIndices[0]];
-                        std::vector<std::string> lzCmd = {
-                            bins.lastzBin,
-                            grp.chunkAPath + "[multiple][nameparse=darkspace]",
-                            firstJob.chunkBPath + "[nameparse=darkspace]",
-                            "--threads=" + std::to_string(lzThreads),
-                            "--format=paf:wfmash"
-                        };
-                        lzCmd.insert(lzCmd.end(), grp.lzArgs.begin(), grp.lzArgs.end());
-
-                        pid_t pid = ::fork();
-                        if (pid < 0) throw std::runtime_error("fork() failed in MPI RABBITLASTZ_BATCH_PIPE");
-                        if (pid == 0) {
-                            ::unsetenv("OMPI_COMM_WORLD_RANK");
-                            ::unsetenv("OMPI_COMM_WORLD_SIZE");
-                            ::unsetenv("PMIX_NAMESPACE");
-                            ::setenv("RABBITLASTZ_BATCH_PIPE", "1", 1);
-                            ::setenv("RABBITLASTZ_SHM_CACHE", "0", 1);
-                            ::close(inPipe[1]);
-                            ::dup2(inPipe[0], STDIN_FILENO);
-                            ::close(inPipe[0]);
-                            ::close(outPipe[0]);
-                            ::dup2(outPipe[1], STDOUT_FILENO);
-                            ::close(outPipe[1]);
-                            ::close(errPipe[0]);
-                            ::dup2(errPipe[1], STDERR_FILENO);
-                            ::close(errPipe[1]);
-
-                            std::vector<char *> cargs;
-                            cargs.reserve(lzCmd.size() + 1);
-                            for (const auto &s : lzCmd) cargs.push_back(const_cast<char *>(s.c_str()));
-                            cargs.push_back(nullptr);
-                            ::execv(lzCmd[0].c_str(), cargs.data());
-                            ::_exit(127);
-                        }
-
-                        ::close(inPipe[0]);
-                        ::close(outPipe[1]);
-                        ::close(errPipe[1]);
-
-                        std::string errBytes;
-                        std::thread errThread([fd = errPipe[0], &errBytes]() {
-                            char buf[16384];
-                            for (;;) {
-                                ssize_t r = ::read(fd, buf, sizeof(buf));
-                                if (r < 0) {
-                                    if (errno == EINTR) continue;
-                                    break;
-                                }
-                                if (r == 0) break;
-                                errBytes.append(buf, static_cast<size_t>(r));
+                        if (grp.targetKey != rankCachedTargetKey || rankCachedTargetIdx == nullptr) {
+                            if (rankCachedTargetIdx) {
+                                rc_lastz_target_index_destroy(rankCachedTargetIdx);
+                                rankCachedTargetIdx = nullptr;
                             }
-                            ::close(fd);
-                        });
+                            std::vector<const char *> cargs;
+                            cargs.reserve(grp.lzArgs.size() + 1);
+                            cargs.push_back("--format=paf:wfmash");
+                            for (const auto &s : grp.lzArgs) cargs.push_back(s.c_str());
+                            rankCachedTargetIdx = rc_lastz_target_index_build(
+                                targetChunkFa.data(), targetChunkFa.size(),
+                                cargs.data(), static_cast<int>(cargs.size()), lzThreads);
+                            if (!rankCachedTargetIdx) {
+                                rankCachedTargetKey.clear();
+                                throw std::runtime_error("MPI rc_lastz_target_index_build failed on " + grp.targetKey);
+                            }
+                            rankCachedTargetKey = grp.targetKey;
+                        }
 
-                        std::string rawPaf;
-                        bool ioFailed = false;
-                        std::string ioErrMsg;
-
-                        for (size_t k = 0; k < grp.jobIndices.size(); ++k) {
-                            const size_t jIdx = grp.jobIndices[k];
+                        for (size_t jIdx : grp.jobIndices) {
                             const ChunkJob &cj = jobs[jIdx];
-                            if (k > 0) {
-                                std::string nextLine = cj.chunkBPath + "[nameparse=darkspace]\n";
-                                if (!writePipeExactMpi(inPipe[1], nextLine.data(), nextLine.size())) {
-                                    ioFailed = true;
-                                    ioErrMsg = "Failed writing next query spec in MPI batch pipe";
-                                    break;
-                                }
-                            }
-                            uint64_t pktHdr[2] = {0, 0};
-                            if (!readPipeExactMpi(outPipe[0], pktHdr, sizeof(pktHdr)) ||
-                                pktHdr[0] != 0x524C5A5041463031ULL) {
-                                ioFailed = true;
-                                ioErrMsg = "Invalid packet header from MPI rabbitlastz batch pipe";
-                                break;
-                            }
-                            const size_t pafLen = static_cast<size_t>(pktHdr[1]);
-                            rawPaf.resize(pafLen);
-                            if (pafLen > 0 && !readPipeExactMpi(outPipe[0], &rawPaf[0], pafLen)) {
-                                ioFailed = true;
-                                ioErrMsg = "Truncated PAF payload from MPI rabbitlastz batch pipe";
-                                break;
+                            const std::string &queryChunkFa = cj.genomeB->chunkFastas[cj.chunkBIdx];
+                            rc_bpaf_block_clear(&rankBpaf);
+                            int lrc = rc_lastz_align_bpaf(
+                                rankCachedTargetIdx, queryChunkFa.data(), queryChunkFa.size(), lzThreads, &rankBpaf);
+                            if (lrc != 0) {
+                                throw std::runtime_error("MPI rc_lastz_align_bpaf failed (rc=" + std::to_string(lrc) + ")");
                             }
 
-                            if (pafLen > 0) {
-                                RcPaffySeqMap *queryMap = nullptr;
-                                if (alignMode != RC_PAFFY_NO_ALIGN && cj.chunkBPath != grp.chunkAPath) {
-                                    queryMap = rc_paffy_seqmap_load_fasta(cj.chunkBPath.c_str());
-                                    if (!queryMap) {
-                                        ioFailed = true;
-                                        ioErrMsg = "Failed loading query FASTA: " + cj.chunkBPath;
-                                        break;
-                                    }
-                                }
-                                struct QGuard {
-                                    RcPaffySeqMap *m;
-                                    ~QGuard() { if (m) rc_paffy_seqmap_destroy(m); }
-                                } qGuard{queryMap};
-
+                            std::string finalPaf;
+                            if (rankBpaf.num_records > 0) {
+                                const bool sameChunk = (cj.genomeB.get() == grp.genomeA.get() && cj.chunkBIdx == grp.chunkAIdx);
+                                const RcPaffySeqMap *queryMap = (alignMode == RC_PAFFY_NO_ALIGN)
+                                                                    ? nullptr
+                                                                    : (sameChunk ? targetMap : cj.genomeB->getOrBuildSeqMap(cj.chunkBIdx));
                                 char *outBuf = nullptr;
                                 size_t outLen = 0;
-                                int rc = rc_paffy_left_align_dechunk_mem(
-                                    rawPaf.data(), rawPaf.size(),
-                                    targetMap,
-                                    (cj.chunkBPath == grp.chunkAPath) ? targetMap : queryMap,
-                                    alignMode,
-                                    /*dechunk_query=*/true,
-                                    /*dechunk_target=*/true,
-                                    paffyThreads,
-                                    &outBuf, &outLen);
-                                if (rc != 0) {
+                                int prc = rc_paffy_left_align_dechunk_bpaf(
+                                    &rankBpaf, targetMap, queryMap, alignMode,
+                                    /*dechunk_query=*/true, /*dechunk_target=*/true,
+                                    paffyThreads, &outBuf, &outLen);
+                                if (prc != 0) {
                                     std::free(outBuf);
-                                    ioFailed = true;
-                                    ioErrMsg = "rc_paffy_left_align_dechunk_mem failed in MPI";
-                                    break;
+                                    throw std::runtime_error("MPI rc_paffy_left_align_dechunk_bpaf failed");
                                 }
-                                std::string finalPaf;
                                 if (outBuf && outLen > 0) finalPaf.assign(outBuf, outLen);
                                 std::free(outBuf);
-                                jobOutputs[jIdx] = std::move(finalPaf);
-                            } else {
-                                jobOutputs[jIdx].clear();
                             }
-                        }
 
-                        if (!ioFailed) {
-                            (void)writePipeExactMpi(inPipe[1], "QUIT\n", 5);
-                        }
-                        ::close(inPipe[1]);
-                        ::close(outPipe[0]);
-                        errThread.join();
+                            if (cj.destOwnerRank == R) {
+                                runnablePairs[cj.ownerIdx].dechunkedPieces[cj.pieceSlot] = std::move(finalPaf);
+                            } else {
+                                auto pkt = std::make_unique<OutgoingP2PPaf>();
+                                pkt->hdr.jobIdx  = jIdx;
+                                pkt->hdr.byteLen = finalPaf.size();
+                                pkt->body        = std::move(finalPaf);
 
-                        int status = 0;
-                        ::waitpid(pid, &status, 0);
-                        int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
-                        if (ioFailed || rc != 0) {
-                            std::ostringstream oss;
-                            oss << (ioFailed ? ioErrMsg : "MPI rabbitlastz batch worker failed")
-                                << " (rc=" << rc << ")";
-                            if (!errBytes.empty()) oss << "\nSTDERR:\n" << errBytes;
-                            throw std::runtime_error(oss.str());
+                                MPI_Request rHdr = MPI_REQUEST_NULL;
+                                MPI_Isend(&pkt->hdr, sizeof(pkt->hdr), MPI_BYTE,
+                                          cj.destOwnerRank, kTagPafHdr, MPI_COMM_WORLD, &rHdr);
+                                pkt->reqs.push_back(rHdr);
+
+                                size_t off = 0;
+                                while (off < pkt->hdr.byteLen) {
+                                    int chunk = static_cast<int>(std::min<size_t>(
+                                        kMaxMpiChunkBytes, static_cast<size_t>(pkt->hdr.byteLen) - off));
+                                    MPI_Request rBody = MPI_REQUEST_NULL;
+                                    MPI_Isend(pkt->body.data() + off, chunk, MPI_CHAR,
+                                              cj.destOwnerRank, kTagPafBody, MPI_COMM_WORLD, &rBody);
+                                    pkt->reqs.push_back(rBody);
+                                    off += static_cast<size_t>(chunk);
+                                }
+                                outFlight.push_back(std::move(pkt));
+                            }
+
+                            drainIncomingP2P(/*blockForOne=*/false);
+                            progressOutgoingP2P();
                         }
                     }
                 }
 
-                /* Synchronize dechunked PAF pieces in exact canonical `(ownerIdx, pieceSlot)` order! */
-                for (size_t j = 0; j < nJobs; ++j) {
-                    mpi.bcast_string(jobs[j].assignedRank, jobOutputs[j]);
-                    runnablePairs[jobs[j].ownerIdx].dechunkedPieces[jobs[j].pieceSlot] = std::move(jobOutputs[j]);
+                /* Finish receiving any remaining P2P packets destined for our owned ancestors & wait on our sends */
+                while (receivedRemoteCount < expectedRemoteRecvs) {
+                    progressOutgoingP2P();
+                    drainIncomingP2P(/*blockForOne=*/true);
                 }
+                for (auto &pkt : outFlight) {
+                    if (!pkt->reqs.empty()) {
+                        MPI_Waitall(static_cast<int>(pkt->reqs.size()), pkt->reqs.data(), MPI_STATUSES_IGNORE);
+                    }
+                }
+                outFlight.clear();
             }
 
-            /* Harvest finished PairBatchOwners & advance `trimIngroups` identically across nodes */
-            for (auto &ow : runnablePairs) {
-                size_t totalLen = 0;
-                for (const auto &pc : ow.dechunkedPieces) totalLen += pc.size();
-                std::string combined;
-                combined.reserve(totalLen);
-                for (auto &pc : ow.dechunkedPieces) { combined += pc; pc.clear(); }
+            /* Harvest finished PairBatchOwners directly on each `ow.ownerRank` (parallel trimIngroups across owners!) */
+            struct NextTrimResult {
+                size_t      pairIdx = 0;
+                int         ownerRank = 0;
+                std::string subFaBytes;
+            };
+            std::vector<NextTrimResult> pendingTrims;
 
+            for (size_t oi = 0; oi < runnablePairs.size(); ++oi) {
+                auto &ow = runnablePairs[oi];
                 auto &st = ancStates[ow.ancIdx];
                 const auto &sp = plan.subproblemsPostOrder[ow.ancIdx];
 
+                std::string combined;
+                if (R == ow.ownerRank) {
+                    size_t totalLen = 0;
+                    for (const auto &pc : ow.dechunkedPieces) totalLen += pc.size();
+                    combined.reserve(totalLen);
+                    for (auto &pc : ow.dechunkedPieces) { combined += pc; pc.clear(); }
+                    ow.dechunkedPieces.clear();
+                }
+
                 if (ow.isIngroupPair) {
-                    st.ingroupPairPafs[ow.slotIdx] = std::move(combined);
+                    if (R == ow.ownerRank) {
+                        st.ingroupPairPafs[ow.slotIdx] = std::move(combined);
+                    }
                     st.ingroupPairDone[ow.slotIdx] = true;
                 } else {
                     auto &oc = st.ogChains[ow.slotIdx];
                     if (config.trimIngroups) {
-                        std::string mappedToOrig;
-                        if (R == 0) {
-                            mappedToOrig = combined;
+                        if (R == ow.ownerRank) {
+                            std::string mappedToOrig = combined;
                             for (size_t d = 0; d < ow.ogStage && !mappedToOrig.empty(); ++d) {
                                 mappedToOrig = dechunkQueryOnlyMemMpi(mappedToOrig, std::min(16, nodeCores));
                             }
+                            oc.stageDechunkedPafs.push_back(std::move(mappedToOrig));
                         }
-                        mpi.bcast_string(0, mappedToOrig);
-                        oc.stageDechunkedPafs.push_back(std::move(mappedToOrig));
                         oc.inFlight = false;
                         ++oc.nextOgIdx;
 
                         if (oc.nextOgIdx < sp.outgroups.size()) {
                             std::string subFaBytes;
-                            if (R == 0) {
-                                fs::path trimDir = rankPrivateDir / ("trim_ig_" + sp.eventName + "_" + oc.ingroupName + "_" + std::to_string(oc.nextOgIdx));
+                            if (R == ow.ownerRank) {
+                                std::string prevQPath = oc.curQueryFasta;
+                                bool tempQCreated = false;
+                                auto itSub = virtualSubseqBlobs.find(oc.curQueryFasta);
+                                if (itSub != virtualSubseqBlobs.end()) {
+                                    fs::path tmpQ = rankPrivateDir / ("prev_q_" + std::to_string(oi) + ".fa");
+                                    writeBytesToFile(tmpQ.string(), itSub->second.data(), itSub->second.size());
+                                    prevQPath = tmpQ.string();
+                                    tempQCreated = true;
+                                }
+                                fs::path trimDir = rankPrivateDir /
+                                    ("trim_ig_" + sp.eventName + "_" + oc.ingroupName + "_" + std::to_string(oc.nextOgIdx));
                                 fs::create_directories(trimDir);
                                 fs::path pafTmp = trimDir / "aln.paf";
                                 writeBytesToFile(pafTmp.string(), combined.data(), combined.size());
@@ -1248,7 +1736,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                                     "--excludeAligned", "--binary",
                                     "--minSize", std::to_string(config.trimMinSize),
                                     "-i", pafTmp.string(),
-                                    "--queryFastaFile", oc.curQueryFasta,
+                                    "--queryFastaFile", prevQPath,
                                     "--logLevel", "CRITICAL"
                                 });
                                 fs::path bedTmp = trimDir / "unaligned.bed";
@@ -1257,35 +1745,48 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                                 runSubprocessMpiSafe({
                                     bins.faffyBin, "extract",
                                     "-i", bedTmp.string(),
-                                    oc.curQueryFasta,
+                                    prevQPath,
                                     "--flank", std::to_string(config.trimFlanking),
                                     "--logLevel", "CRITICAL"
                                 }, "", {}, nullptr, subFa.string());
                                 subFaBytes = slurpFile(subFa.string());
                                 fs::remove_all(trimDir);
+                                if (tempQCreated) fs::remove(prevQPath);
                             }
-                            mpi.bcast_string(0, subFaBytes);
-                            if (subFaBytes.empty()) {
-                                oc.exhausted = true;
-                            } else {
-                                fs::path sharedSubFa = nodeSharedDir / "chunks" /
-                                    ("subseq_" + sp.eventName + "_" + oc.ingroupName + "_" + std::to_string(oc.nextOgIdx) + ".fa");
-                                if (nodeLocalRank == 0) {
-                                    writeBytesToFile(sharedSubFa.string(), subFaBytes.data(), subFaBytes.size());
-                                }
-                                mpi.node_barrier();
-                                oc.curQueryFasta = sharedSubFa.string();
-                            }
+                            pendingTrims.push_back(NextTrimResult{oi, ow.ownerRank, std::move(subFaBytes)});
                         }
                     } else {
-                        oc.stageDechunkedPafs.push_back(std::move(combined));
+                        if (R == ow.ownerRank) {
+                            oc.stageDechunkedPafs.push_back(std::move(combined));
+                        }
                     }
+                }
+            }
+
+            /* Sync compact trimmed unaligned query sub-FASTAs purely in memory (zero disk files!) */
+            for (auto &tr : pendingTrims) {
+                const auto &ow = runnablePairs[tr.pairIdx];
+                auto &st       = ancStates[ow.ancIdx];
+                const auto &sp = plan.subproblemsPostOrder[ow.ancIdx];
+                auto &oc       = st.ogChains[ow.slotIdx];
+
+                mpi.bcast_string(tr.ownerRank, tr.subFaBytes);
+                /* Evict previous trimmed virtual genome if it was an in-memory subseq */
+                if (virtualSubseqBlobs.erase(oc.curQueryFasta) > 0) {
+                    chunkCache.erase(oc.curQueryFasta);
+                }
+                if (tr.subFaBytes.empty()) {
+                    oc.exhausted = true;
+                } else {
+                    std::string vKey = "mem://subseq_" + sp.eventName + "_" + oc.ingroupName + "_" + std::to_string(oc.nextOgIdx);
+                    virtualSubseqBlobs[vKey] = std::move(tr.subFaBytes);
+                    oc.curQueryFasta = vKey;
                 }
             }
             continue;
         }
 
-        /* C. Collect ALL ready ancestors in this wave and reconstruct them CONCURRENTLY across MPI ranks! */
+        /* C. Reconstruct all ready ancestors concurrently across owners (+ cross-rank BAR helpers when < W active!) */
         std::vector<size_t> readyAncIdxs;
         for (size_t ai = 0; ai < nAnc; ++ai) {
             const auto &sp = plan.subproblemsPostOrder[ai];
@@ -1305,27 +1806,46 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             throw std::runtime_error("Internal MPI DAG deadlock: no runnable alignments or ancestors");
         }
 
-        /* Assign ready ancestors across distinct MPI ranks (`wIdx % W`) */
         std::vector<size_t> myAncWave;
-        for (size_t wIdx = 0; wIdx < readyAncIdxs.size(); ++wIdx) {
-            size_t ai = readyAncIdxs[wIdx];
-            int owner = static_cast<int>(wIdx % static_cast<size_t>(W));
-            ancStates[ai].ownerRank = owner;
-            if (owner == R) {
-                myAncWave.push_back(ai);
-            } else {
-                /* Non-owner ranks immediately free raw PAF buffers for `ai`! */
-                for (auto &s : ancStates[ai].ingroupPairPafs) { s.clear(); s.shrink_to_fit(); }
-                for (auto &oc : ancStates[ai].ogChains) { oc.stageDechunkedPafs.clear(); }
+        std::unordered_set<int> busyOwnerRanks;
+        for (size_t ai : readyAncIdxs) {
+            busyOwnerRanks.insert(ancStates[ai].ownerRank);
+            if (ancStates[ai].ownerRank == R) myAncWave.push_back(ai);
+        }
+
+        /* Form cross-rank BAR helper teams when multi-node (or RC_MPI_DIST_BAR=1) and idle ranks exist! */
+        const bool enableDistBar = (mpi.num_nodes() > 1 || forceDistBar) &&
+                                   (busyOwnerRanks.size() < static_cast<size_t>(W)) &&
+                                   (readyAncIdxs.size() == busyOwnerRanks.size());
+        std::unordered_map<size_t, std::vector<int>> ancBarTeams;
+        int myHelperForOwner = -1;
+
+        if (enableDistBar) {
+            for (size_t ai : readyAncIdxs) {
+                ancBarTeams[ai].push_back(ancStates[ai].ownerRank);
+            }
+            size_t rr = 0;
+            for (int r = 0; r < W; ++r) {
+                if (busyOwnerRanks.count(r)) continue;
+                size_t targetAi = readyAncIdxs[rr % readyAncIdxs.size()];
+                ancBarTeams[targetAi].push_back(r);
+                if (r == R) myHelperForOwner = ancStates[targetAi].ownerRank;
+                ++rr;
             }
         }
 
-        int myHasAnc = myAncWave.empty() ? 0 : 1;
-        int activeAncRanksOnNode = 0;
-        MPI_Allreduce(&myHasAnc, &activeAncRanksOnNode, 1, MPI_INT, MPI_SUM, mpi.node_comm());
-        const int myConsThreads = std::max(1, std::min(maxConsCores, nodeCores / std::max(1, activeAncRanksOnNode)));
+        int myParticipating = (!myAncWave.empty() || myHelperForOwner >= 0) ? 1 : 0;
+        int activeConsRanksOnNode = 0;
+        MPI_Allreduce(&myParticipating, &activeConsRanksOnNode, 1, MPI_INT, MPI_SUM, mpi.node_comm());
+        const bool pinDedicatedSock = (activeConsRanksOnNode >= 2) && !mySocketCpus.empty();
+        setRankAffinity(pinDedicatedSock);
+        const std::vector<int> *pinPtr = pinDedicatedSock ? &mySocketCpus : nullptr;
+        const int myConsThreads = std::max(1, std::min(maxConsCores, nodeCores / std::max(1, activeConsRanksOnNode)));
 
-        /* Execute owned ancestors in parallel across MPI ranks! */
+        if (myHelperForOwner >= 0) {
+            runHelperDistBarLoop(myHelperForOwner, bins, rankPrivateDir, myConsThreads, pinPtr);
+        }
+
         for (size_t ai : myAncWave) {
             const auto &sp = plan.subproblemsPostOrder[ai];
             auto &st = ancStates[ai];
@@ -1340,7 +1860,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                 for (auto &s : oc.stageDechunkedPafs) { mergedOg += s; s.clear(); }
                 oc.stageDechunkedPafs.clear();
                 if (config.trimIngroups && !mergedOg.empty()) {
-                    mergedOg = runSubprocessMpiSafe({bins.paffyBin, "invert"}, "", {}, &mergedOg).stdoutBytes;
+                    mergedOg = runSubprocessMpiSafe({bins.paffyBin, "invert"}, "", {}, &mergedOg, "", false, true, pinPtr).stdoutBytes;
                 }
                 ogPafBuffers.push_back(std::move(mergedOg));
             }
@@ -1439,7 +1959,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                     "--binary", "--excludeUnaligned", "--includeInverted",
                     "-i", untrimmedPaf.string(),
                     "--logLevel", "CRITICAL"
-                }, "", {}, nullptr, covBed.string());
+                }, "", {}, nullptr, covBed.string(), false, true, pinPtr);
 
                 std::vector<std::string> trimmedOgFiles;
                 for (size_t oi = 0; oi < sp.outgroups.size(); ++oi) {
@@ -1452,7 +1972,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                         "--skipMissing", "--minSize", "1",
                         "--flank", std::to_string(config.trimOutgroupFlanking),
                         "--logLevel", "CRITICAL"
-                    }, "", {}, nullptr, tOg.string());
+                    }, "", {}, nullptr, tOg.string(), false, true, pinPtr);
                     subSeqMap[ogName] = tOg.string();
                     trimmedOgFiles.push_back(tOg.string());
                 }
@@ -1463,7 +1983,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                     "--logLevel", "CRITICAL"
                 };
                 upCmd.insert(upCmd.end(), trimmedOgFiles.begin(), trimmedOgFiles.end());
-                chainedFinalPaf = runSubprocessMpiSafe(upCmd).stdoutBytes;
+                chainedFinalPaf = runSubprocessMpiSafe(upCmd, "", {}, nullptr, "", false, true, pinPtr).stdoutBytes;
                 fs::remove(untrimmedPaf);
                 fs::remove(covBed);
             }
@@ -1561,9 +2081,13 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                 consCmd.push_back(conPaf.string());
             }
 
-            runSubprocessMpiSafe(consCmd, ancDir.string());
+            auto itTeam = ancBarTeams.find(ai);
+            if (itTeam != ancBarTeams.end() && itTeam->second.size() >= 2) {
+                runOwnerConsolidatedWithDistBar(consCmd, ancDir.string(), cfgXml, itTeam->second, pinPtr);
+            } else {
+                runSubprocessMpiSafe(consCmd, ancDir.string(), {}, nullptr, "", false, true, pinPtr);
+            }
 
-            /* Optional B10K distributed clade-sharded `.chal` export directly on owning rank! */
             if (!mopts.shardSubtreesDir.empty()) {
                 fs::path nwTmp = ancDir / (sp.eventName + ".nw");
                 writeBytesToFile(nwTmp.string(), sp.unscaledHalSubtreeNewick.data(), sp.unscaledHalSubtreeNewick.size());
@@ -1581,12 +2105,11 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             std::string refBytes = slurpFile(outRef.string());
             fs::remove_all(ancDir);
 
-            /* Temporarily stash refBytes in c2h's companion map? Broadcast right below! */
             fs::path myRefTmp = rankPrivateDir / (sp.eventName + ".ref.tmp");
             writeBytesToFile(myRefTmp.string(), refBytes.data(), refBytes.size());
         }
 
-        /* Broadcast each reconstructed ancestor's `.ref.fa` to `MPI_Win_allocate_shared` + `nodeSharedDir/refs`! */
+        /* Publish reconstructed `.ref.fa` into `MPI_Win_allocate_shared` + `nodeSharedDir/refs` once per node! */
         for (size_t ai : readyAncIdxs) {
             const auto &sp = plan.subproblemsPostOrder[ai];
             auto &st = ancStates[ai];
@@ -1612,6 +2135,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             MPI_Win_fence(0, *static_cast<MPI_Win *>(view.winHandle));
 
             readyFasta[sp.eventName] = sharedRef.string();
+            sharedMemByPath[sharedRef.string()] = {view.basePtr, view.byteLen};
             nodeSharedSeqs.push_back(std::move(view));
             st.consolidatedDone = true;
             ++completedAncestors;
@@ -1619,6 +2143,15 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         }
         mpi.node_barrier();
     }
+
+    /* Release in-memory virtual chunks & target index before final CHAL assembly */
+    chunkCache.clear();
+    virtualSubseqBlobs.clear();
+    if (rankCachedTargetIdx) {
+        rc_lastz_target_index_destroy(rankCachedTargetIdx);
+        rankCachedTargetIdx = nullptr;
+    }
+    setRankAffinity(false);
     stats.alignAndConsSeconds = nowSec() - tDag0;
 
     /* 4. Finalize Monolithic CHAL0001 Archive + Optional Clade-Shard Manifest! */

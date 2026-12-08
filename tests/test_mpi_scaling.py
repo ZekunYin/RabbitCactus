@@ -232,6 +232,27 @@ def main():
             assert got_maf_gz_sha == ref_maf_gz_sha, f"Compressed BGZF MAF mismatch at np={np}!"
             print(f"        OK: np={np} CHAL + BGZF MAF 100% SHA-256 identical to single-node!", flush=True)
 
+        print("  [2b/3] Verifying cross-rank distributed Stage-A BAR (RC_MPI_DIST_BAR=1) across np=2, np=4...", flush=True)
+        dist_bar_env = env.copy()
+        dist_bar_env["RC_MPI_DIST_BAR"] = "1"
+        for np in (2, 4):
+            hal_dbar = tmp / f"mpi_distbar_np{np}.hal"
+            cmd_dbar = mpi_prefix(np) + [
+                BIN_DIR / "rabbit-cactus-mpi",
+                tmp / f"js_dbar_np{np}",
+                seqfile,
+                hal_dbar,
+                "--maxCores",
+                "8",
+                "--validate",
+            ]
+            run_cmd(cmd_dbar, env=dist_bar_env)
+            got_dbar_sha = sha256_file(hal_dbar)
+            assert got_dbar_sha == ref_hal_sha, (
+                f"Distributed BAR CHAL SHA-256 mismatch at np={np}: {got_dbar_sha} != {ref_hal_sha}"
+            )
+            print(f"        OK: RC_MPI_DIST_BAR=1 np={np} CHAL 100% SHA-256 identical to single-node!", flush=True)
+
         print("  [3/3] Verifying --shardSubtrees clade-sharded CHAL output & /dev/shm hygiene...", flush=True)
         manifest_path = shard_dir / "manifest.json"
         assert manifest_path.is_file(), "Missing manifest.json in --shardSubtrees output"

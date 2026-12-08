@@ -35,6 +35,19 @@ stSortedSet *makeFlowerAlignment3(StateMachine *sM, Flower *flower, stList *list
         PairwiseAlignmentParameters *pairwiseAlignmentBandingParameters, bool pruneOutStubAlignments);
 
 /*
+ * Returns the exact set of ends that BAR needs to construct alignments for in this flower.
+ */
+stSortedSet *getEndsToAlignForBar(Flower *flower, int64_t maxSequenceLength);
+
+/*
+ * Constructs a flower alignment consuming precomputed (End * -> stSortedSet *) alignments
+ * (ownership of precomputedEndAlignments is transferred to and destroyed by this call).
+ */
+stSortedSet *makeFlowerAlignmentWithPrecomputed(StateMachine *sM, Flower *flower, stHash *precomputedEndAlignments,
+        int64_t spanningTrees, int64_t maxSequenceLength, bool useProgressiveMerging, float gapGamma,
+        PairwiseAlignmentParameters *pairwiseAlignmentBandingParameters, bool pruneOutStubAlignments);
+
+/*
  * Returns an end, if exists, that has cap involved in every adjacency, else returns null.
  */
 End *getDominantEnd(Flower *flower);

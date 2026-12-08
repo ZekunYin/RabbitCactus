@@ -8,19 +8,24 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <omp.h>
 #include <sched.h>
 #include <sstream>
 #include <stdexcept>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -412,25 +417,158 @@ static std::string dechunkQueryOnlyMem(const std::string &inPaf, int threads) {
     return res;
 }
 
-/* Cached chunked FASTA + HitMeter for one `(fastaPath)` */
-struct ChunkedGenomeEntry {
-    std::string fastaPath;
-    std::vector<std::string> chunkPaths;
-    std::mutex meterMutex;
+/* In-memory virtual chunked genome (exact replica of faffy chunk, zero disk/shm chunk files!) */
+struct RcVirtualGenome {
+    uint64_t                 genomeId = 0;
+    std::string              fastaPath;
+    std::vector<std::string> chunkFastas;
+
+    std::mutex               seqMapMutex;
+    std::vector<RcPaffySeqMap *> seqMaps;
+
+    std::mutex               meterMutex;
     std::unordered_map<int, std::vector<RcLastzHitMeter *>> metersByStep;
 
-    ~ChunkedGenomeEntry() {
-        clearMeters();
+    ~RcVirtualGenome() {
+        clearCaches();
     }
 
-    void clearMeters() {
-        std::lock_guard<std::mutex> lk(meterMutex);
-        for (auto &kv : metersByStep) {
-            for (RcLastzHitMeter *m : kv.second) {
-                if (m) rc_lastz_meter_destroy(m);
+    void clearCaches() {
+        {
+            std::lock_guard<std::mutex> lk(meterMutex);
+            for (auto &kv : metersByStep) {
+                for (RcLastzHitMeter *m : kv.second) {
+                    if (m) rc_lastz_meter_destroy(m);
+                }
+            }
+            metersByStep.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lk(seqMapMutex);
+            for (RcPaffySeqMap *sm : seqMaps) {
+                if (sm) rc_paffy_seqmap_destroy(sm);
+            }
+            seqMaps.clear();
+        }
+    }
+
+    static std::shared_ptr<RcVirtualGenome> buildFromFastaFile(uint64_t id,
+                                                               const std::string &faPath,
+                                                               int64_t chunkSize,
+                                                               int64_t overlapSize) {
+        if (chunkSize <= overlapSize) {
+            throw std::runtime_error("Invalid chunkSize <= overlapSize in RcVirtualGenome");
+        }
+        auto g = std::make_shared<RcVirtualGenome>();
+        g->genomeId  = id;
+        g->fastaPath = faPath;
+
+        FILE *fp = std::fopen(faPath.c_str(), "rb");
+        if (!fp) throw std::runtime_error("Cannot open FASTA for virtual chunking: " + faPath);
+
+        std::string curChunk;
+        bool        chunkOpen      = false;
+        int64_t     chunkRemaining = 0;
+
+        auto emitSequence = [&](const std::string &hdr, const std::string &seq) {
+            const int64_t seqLen = static_cast<int64_t>(seq.size());
+            for (int64_t i = 0; i < seqLen; i += chunkSize) {
+                if (!chunkOpen) {
+                    curChunk.clear();
+                    curChunk.reserve(static_cast<size_t>(std::min<int64_t>(seqLen - i + 256, chunkSize + overlapSize + 4096)));
+                    chunkRemaining = chunkSize;
+                    chunkOpen      = true;
+                }
+                const int64_t j        = std::min<int64_t>(i + chunkSize + overlapSize, seqLen);
+                const int64_t sliceLen = j - i;
+
+                curChunk.push_back('>');
+                curChunk.append(hdr);
+                curChunk.push_back('|');
+                curChunk.append(std::to_string(seqLen));
+                curChunk.push_back('|');
+                curChunk.append(std::to_string(i));
+                curChunk.push_back('\n');
+                curChunk.append(seq.data() + i, static_cast<size_t>(sliceLen));
+                curChunk.push_back('\n');
+
+                chunkRemaining -= sliceLen;
+                if (chunkRemaining <= 0) {
+                    g->chunkFastas.push_back(std::move(curChunk));
+                    curChunk.clear();
+                    chunkOpen = false;
+                }
+            }
+        };
+
+        enum { kBeforeFirst, kInHeader, kInSeq } state = kBeforeFirst;
+        std::string curHdr;
+        std::string curSeq;
+        char buf[1 << 16];
+        for (;;) {
+            size_t nr = std::fread(buf, 1, sizeof(buf), fp);
+            if (nr == 0) break;
+            size_t idx = 0;
+            while (idx < nr) {
+                char c = buf[idx];
+                if (state == kBeforeFirst) {
+                    if (c == '>') {
+                        state = kInHeader;
+                        curHdr.clear();
+                        curSeq.clear();
+                    }
+                    ++idx;
+                } else if (state == kInHeader) {
+                    if (c == '\n') {
+                        if (!curHdr.empty() && curHdr.back() == '\r') curHdr.pop_back();
+                        state = kInSeq;
+                    } else {
+                        curHdr.push_back(c);
+                    }
+                    ++idx;
+                } else {
+                    if (c == '>') {
+                        emitSequence(curHdr, curSeq);
+                        curHdr.clear();
+                        curSeq.clear();
+                        state = kInHeader;
+                        ++idx;
+                    } else if (c == '\n' || c == '\r' || c == ' ' || c == '\t') {
+                        ++idx;
+                    } else {
+                        size_t j = idx + 1;
+                        while (j < nr && buf[j] != '\n' && buf[j] != '\r' &&
+                               buf[j] != ' ' && buf[j] != '\t' && buf[j] != '>') {
+                            ++j;
+                        }
+                        curSeq.append(buf + idx, j - idx);
+                        idx = j;
+                    }
+                }
             }
         }
-        metersByStep.clear();
+        std::fclose(fp);
+        if (state != kBeforeFirst) {
+            if (state == kInHeader && !curHdr.empty() && curHdr.back() == '\r') curHdr.pop_back();
+            emitSequence(curHdr, curSeq);
+        }
+        if (chunkOpen) {
+            g->chunkFastas.push_back(std::move(curChunk));
+            curChunk.clear();
+        }
+        return g;
+    }
+
+    const RcPaffySeqMap *getOrBuildSeqMap(size_t chunkIdx) {
+        std::lock_guard<std::mutex> lk(seqMapMutex);
+        if (seqMaps.empty()) {
+            seqMaps.assign(chunkFastas.size(), nullptr);
+        }
+        if (!seqMaps[chunkIdx]) {
+            const std::string &cb = chunkFastas[chunkIdx];
+            seqMaps[chunkIdx] = rc_paffy_seqmap_from_mem(cb.data(), cb.size());
+        }
+        return seqMaps[chunkIdx];
     }
 
     const std::vector<RcLastzHitMeter *> &getOrBuildMeters(int step, int threads) {
@@ -438,16 +576,230 @@ struct ChunkedGenomeEntry {
         auto it = metersByStep.find(step);
         if (it != metersByStep.end()) return it->second;
         auto &vec = metersByStep[step];
-        const size_t nC = chunkPaths.size();
+        const size_t nC = chunkFastas.size();
         vec.resize(nC, nullptr);
         #pragma omp parallel for num_threads(std::max(1, std::min<int>(threads, static_cast<int>(nC)))) schedule(dynamic, 1)
         for (size_t i = 0; i < nC; ++i) {
-            std::string cb = slurpFile(chunkPaths[i]);
-            /* Sampled target step (>= step, capped so 90 Mbp builds in ~15 ms) for LPT cost ranking */
+            const std::string &cb = chunkFastas[i];
             int effTgtStep = std::max(step, static_cast<int>(cb.size() / 3000000ULL));
             vec[i] = rc_lastz_meter_create_from_fasta(cb.data(), cb.size(), effTgtStep, 1, 1);
         }
         return vec;
+    }
+};
+
+/* Zero-exec, zero-/dev/shm-file NUMA-pinned companion process for Socket >= 1 in-process librc_lastz */
+enum CompanionCmd : uint32_t {
+    kCompCmdSetTarget  = 1u,
+    kCompCmdAlignQuery = 2u,
+    kCompCmdDropTarget = 3u,
+    kCompCmdQuit       = 4u
+};
+
+struct CompanionReqHdr {
+    uint32_t cmd         = 0;
+    int32_t  threads     = 1;
+    uint64_t payloadLen  = 0;
+    uint32_t viaShm      = 0;
+    uint32_t numArgs     = 0;
+    uint64_t keyLen      = 0;
+};
+
+struct CompanionBpafRespHdr {
+    int32_t  status        = 0;
+    uint32_t viaShm        = 0;
+    uint64_t totalWireSize = 0;
+    uint64_t numRecords    = 0;
+    uint64_t numCigarOps   = 0;
+    uint64_t numNames      = 0;
+    uint64_t nameBytes     = 0;
+};
+
+static inline size_t alignUp8(size_t x) {
+    return (x + 7u) & ~static_cast<size_t>(7u);
+}
+
+static size_t computeBpafWireBytes(const RcBpafBlock &b) {
+    return alignUp8(b.num_records * sizeof(RcBpafRecord)) +
+           alignUp8(b.num_cigar_ops * sizeof(uint32_t)) +
+           alignUp8(b.num_names * sizeof(uint32_t)) +
+           b.name_bytes;
+}
+
+static void packBpafToWire(const RcBpafBlock &b, uint8_t *dst) {
+    size_t off = 0;
+    const size_t szRec = b.num_records * sizeof(RcBpafRecord);
+    if (szRec > 0) std::memcpy(dst + off, b.records, szRec);
+    off += alignUp8(szRec);
+
+    const size_t szCig = b.num_cigar_ops * sizeof(uint32_t);
+    if (szCig > 0) std::memcpy(dst + off, b.cigar_pool, szCig);
+    off += alignUp8(szCig);
+
+    const size_t szNoff = b.num_names * sizeof(uint32_t);
+    if (szNoff > 0) std::memcpy(dst + off, b.name_offsets, szNoff);
+    off += alignUp8(szNoff);
+
+    if (b.name_bytes > 0) std::memcpy(dst + off, b.name_arena, b.name_bytes);
+}
+
+static RcBpafBlock viewBpafFromWire(const CompanionBpafRespHdr &hdr, uint8_t *src) {
+    RcBpafBlock v{};
+    size_t off = 0;
+    v.num_records = static_cast<size_t>(hdr.numRecords);
+    v.records     = (v.num_records > 0) ? reinterpret_cast<RcBpafRecord *>(src + off) : nullptr;
+    off += alignUp8(v.num_records * sizeof(RcBpafRecord));
+
+    v.num_cigar_ops = static_cast<size_t>(hdr.numCigarOps);
+    v.cigar_pool    = (v.num_cigar_ops > 0) ? reinterpret_cast<uint32_t *>(src + off) : nullptr;
+    off += alignUp8(v.num_cigar_ops * sizeof(uint32_t));
+
+    v.num_names    = static_cast<uint32_t>(hdr.numNames);
+    v.name_offsets = (v.num_names > 0) ? reinterpret_cast<uint32_t *>(src + off) : nullptr;
+    off += alignUp8(static_cast<size_t>(v.num_names) * sizeof(uint32_t));
+
+    v.name_bytes = static_cast<size_t>(hdr.nameBytes);
+    v.name_arena     = (v.name_bytes > 0) ? reinterpret_cast<char *>(src + off) : nullptr;
+    return v;
+}
+
+static void runNumaCompanionLoop(int sockFd, uint8_t *shmBuf, size_t shmCap) {
+    std::string         cachedKey;
+    RcLastzTargetIndex *cachedIdx = nullptr;
+    RcBpafBlock         bpaf;
+    rc_bpaf_block_init(&bpaf);
+    std::string         dynBuf;
+
+    for (;;) {
+        CompanionReqHdr req{};
+        if (!readPipeExact(sockFd, &req, sizeof(req))) break;
+        if (req.cmd == kCompCmdQuit) break;
+
+        if (req.cmd == kCompCmdDropTarget) {
+            if (cachedIdx) {
+                rc_lastz_target_index_destroy(cachedIdx);
+                cachedIdx = nullptr;
+            }
+            cachedKey.clear();
+            int32_t ack = 0;
+            if (!writePipeExact(sockFd, &ack, sizeof(ack))) break;
+            continue;
+        }
+
+        if (req.cmd == kCompCmdSetTarget) {
+            std::string key(static_cast<size_t>(req.keyLen), '\0');
+            if (req.keyLen > 0 && !readPipeExact(sockFd, &key[0], key.size())) break;
+
+            std::vector<std::string> args(req.numArgs);
+            for (uint32_t i = 0; i < req.numArgs; ++i) {
+                uint32_t alen = 0;
+                if (!readPipeExact(sockFd, &alen, sizeof(alen))) goto out_loop;
+                args[i].resize(alen);
+                if (alen > 0 && !readPipeExact(sockFd, &args[i][0], alen)) goto out_loop;
+            }
+
+            const char *tPtr = nullptr;
+            const size_t tLen = static_cast<size_t>(req.payloadLen);
+            if (req.viaShm) {
+                tPtr = reinterpret_cast<const char *>(shmBuf);
+            } else {
+                dynBuf.resize(tLen);
+                if (tLen > 0 && !readPipeExact(sockFd, &dynBuf[0], tLen)) break;
+                tPtr = dynBuf.data();
+            }
+
+            int32_t ack = 0;
+            if (key != cachedKey || cachedIdx == nullptr) {
+                if (cachedIdx) {
+                    rc_lastz_target_index_destroy(cachedIdx);
+                    cachedIdx = nullptr;
+                }
+                std::vector<const char *> cargs;
+                cargs.reserve(args.size());
+                for (const auto &s : args) cargs.push_back(s.c_str());
+                cachedIdx = rc_lastz_target_index_build(
+                    tPtr, tLen, cargs.data(), static_cast<int>(cargs.size()), req.threads);
+                if (!cachedIdx) {
+                    cachedKey.clear();
+                    ack = -1;
+                } else {
+                    cachedKey = std::move(key);
+                }
+            }
+            dynBuf.clear();
+            if (!writePipeExact(sockFd, &ack, sizeof(ack))) break;
+        } else if (req.cmd == kCompCmdAlignQuery) {
+            const char *qPtr = nullptr;
+            const size_t qLen = static_cast<size_t>(req.payloadLen);
+            if (req.viaShm) {
+                qPtr = reinterpret_cast<const char *>(shmBuf);
+            } else {
+                dynBuf.resize(qLen);
+                if (qLen > 0 && !readPipeExact(sockFd, &dynBuf[0], qLen)) break;
+                qPtr = dynBuf.data();
+            }
+
+            int rc = cachedIdx
+                         ? rc_lastz_align_bpaf(cachedIdx, qPtr, qLen, req.threads, &bpaf)
+                         : -2;
+            dynBuf.clear();
+
+            CompanionBpafRespHdr resp{};
+            resp.status = rc;
+            if (rc == 0 && bpaf.num_records > 0) {
+                const size_t wireBytes = computeBpafWireBytes(bpaf);
+                resp.totalWireSize = wireBytes;
+                resp.numRecords    = bpaf.num_records;
+                resp.numCigarOps   = bpaf.num_cigar_ops;
+                resp.numNames      = bpaf.num_names;
+                resp.nameBytes     = bpaf.name_bytes;
+                if (wireBytes <= shmCap) {
+                    resp.viaShm = 1u;
+                    packBpafToWire(bpaf, shmBuf);
+                    if (!writePipeExact(sockFd, &resp, sizeof(resp))) break;
+                } else {
+                    resp.viaShm = 0u;
+                    std::vector<uint8_t> tmp(wireBytes);
+                    packBpafToWire(bpaf, tmp.data());
+                    if (!writePipeExact(sockFd, &resp, sizeof(resp))) break;
+                    if (!writePipeExact(sockFd, tmp.data(), wireBytes)) break;
+                }
+            } else {
+                if (!writePipeExact(sockFd, &resp, sizeof(resp))) break;
+            }
+        }
+    }
+
+out_loop:
+    if (cachedIdx) rc_lastz_target_index_destroy(cachedIdx);
+    rc_bpaf_block_free(&bpaf);
+    ::close(sockFd);
+}
+
+struct NumaCompanionHandle {
+    pid_t    pid    = -1;
+    int      sockFd = -1;
+    uint8_t *shmBuf = nullptr;
+    size_t   shmCap = 0;
+
+    void shutdown() {
+        if (sockFd >= 0) {
+            CompanionReqHdr q{};
+            q.cmd = kCompCmdQuit;
+            (void)writePipeExact(sockFd, &q, sizeof(q));
+            ::close(sockFd);
+            sockFd = -1;
+        }
+        if (pid > 0) {
+            int st = 0;
+            (void)::waitpid(pid, &st, 0);
+            pid = -1;
+        }
+        if (shmBuf && shmBuf != MAP_FAILED && shmCap > 0) {
+            ::munmap(shmBuf, shmCap);
+            shmBuf = nullptr;
+            shmCap = 0;
+        }
     }
 };
 
@@ -746,21 +1098,122 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     const std::string sessionTag = std::to_string(::getpid()) + "_" +
                                    std::to_string(static_cast<uint64_t>(tStart * 1000.0));
     fs::path stageRoot = baseStage / ("rc_engine_" + sessionTag);
-    fs::path shmIdxDir = (shmFreeBytes >= (16ULL << 30))
-        ? (fs::path("/dev/shm") / ("rc_lzidx_" + sessionTag))
-        : (stageRoot / "lastz_idx");
     fs::create_directories(stageRoot);
-    fs::create_directories(shmIdxDir);
 
     struct StageCleaner {
         fs::path p1;
-        fs::path p2;
         ~StageCleaner() {
             std::error_code ec;
             if (!p1.empty()) fs::remove_all(p1, ec);
-            if (!p2.empty()) fs::remove_all(p2, ec);
         }
-    } cleaner{stageRoot, shmIdxDir};
+    } cleaner{stageRoot};
+
+    cpu_set_t origAffinity;
+    CPU_ZERO(&origAffinity);
+    const bool haveOrigAffinity = (::sched_getaffinity(0, sizeof(origAffinity), &origAffinity) == 0);
+
+    /* Determine NUMA socket worker topology before OpenMP initialization so any Socket >= 1
+     * companion process can fork cleanly with <10 MiB RSS and 100% NUMA-local memory allocation! */
+    int maxPerSock = 1;
+    if (!sockets.empty() && sockets[0].numThreads >= 48) {
+        maxPerSock = 2;
+    }
+    if (const char *wpsEnv = std::getenv("RC_WORKERS_PER_SOCKET")) {
+        int wps = std::atoi(wpsEnv);
+        if (wps >= 1 && wps <= 16) maxPerSock = wps;
+    }
+    {
+        uint64_t availRam = queryMemAvailableBytes();
+        size_t maxByRam = (availRam > (18ULL << 30))
+            ? std::max<size_t>(sockets.size(), static_cast<size_t>((availRam - (16ULL << 30)) / (2560ULL << 20)))
+            : std::max<size_t>(1u, sockets.size());
+        int ramPerSock = std::max(1, static_cast<int>(maxByRam / std::max<size_t>(1u, sockets.size())));
+        maxPerSock = std::min(maxPerSock, ramPerSock);
+    }
+
+    std::vector<CpuSocketInfo> execSockets;
+    std::vector<size_t>        workerPhysSock;
+    for (size_t ps = 0; ps < sockets.size(); ++ps) {
+        const auto &phys = sockets[ps];
+        int subN = std::min(maxPerSock, std::max(1, phys.numThreads));
+        int baseT = phys.numThreads / subN;
+        int remT  = phys.numThreads % subN;
+        size_t cpuCur = 0;
+        for (int w = 0; w < subN; ++w) {
+            int wT = baseT + (w < remT ? 1 : 0);
+            std::vector<int> subCpus;
+            if (!phys.cpus.empty() && cpuCur < phys.cpus.size()) {
+                size_t take = std::min<size_t>(static_cast<size_t>(wT), phys.cpus.size() - cpuCur);
+                subCpus.assign(phys.cpus.begin() + static_cast<std::ptrdiff_t>(cpuCur),
+                               phys.cpus.begin() + static_cast<std::ptrdiff_t>(cpuCur + take));
+                cpuCur += take;
+            }
+            execSockets.push_back(CpuSocketInfo{
+                phys.nodeId,
+                std::max(1, std::min(64, wT)),
+                std::move(subCpus)
+            });
+            workerPhysSock.push_back(ps);
+        }
+    }
+    if (execSockets.empty()) {
+        execSockets.push_back(CpuSocketInfo{0, std::max(1, std::min(64, totalCores)), {}});
+        workerPhysSock.push_back(0);
+    }
+    const size_t nWorkers   = execSockets.size();
+    const size_t nPhysSocks = std::max<size_t>(1u, sockets.size());
+
+    std::vector<NumaCompanionHandle> companions(nWorkers);
+    struct CompanionPoolGuard {
+        std::vector<NumaCompanionHandle> &vec;
+        ~CompanionPoolGuard() {
+            for (auto &c : vec) c.shutdown();
+        }
+    } compGuard{companions};
+
+    for (size_t s = 1; s < nWorkers; ++s) {
+        const size_t kShmCap = 256ULL << 20; /* 256 MiB anonymous shared-memory zero-copy window */
+        void *shmPtr = ::mmap(nullptr, kShmCap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (shmPtr == MAP_FAILED) {
+            throw std::runtime_error("mmap(MAP_SHARED|MAP_ANONYMOUS) failed for NUMA companion worker");
+        }
+        int sv[2] = {-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+            ::munmap(shmPtr, kShmCap);
+            throw std::runtime_error("socketpair() failed for NUMA companion worker");
+        }
+        (void)::fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+        (void)::fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+
+        pid_t cpid = ::fork();
+        if (cpid < 0) {
+            ::close(sv[0]);
+            ::close(sv[1]);
+            ::munmap(shmPtr, kShmCap);
+            throw std::runtime_error("fork() failed spawning NUMA companion worker");
+        }
+        if (cpid == 0) {
+            ::close(sv[0]);
+            for (size_t p = 1; p < s; ++p) {
+                if (companions[p].sockFd >= 0) ::close(companions[p].sockFd);
+            }
+            if (!execSockets[s].cpus.empty()) {
+                cpu_set_t cs;
+                CPU_ZERO(&cs);
+                for (int c : execSockets[s].cpus) {
+                    if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
+                }
+                (void)::sched_setaffinity(0, sizeof(cs), &cs);
+            }
+            runNumaCompanionLoop(sv[1], static_cast<uint8_t *>(shmPtr), kShmCap);
+            ::_exit(0);
+        }
+        ::close(sv[1]);
+        companions[s].pid    = cpid;
+        companions[s].sockFd = sv[0];
+        companions[s].shmBuf = static_cast<uint8_t *>(shmPtr);
+        companions[s].shmCap = kShmCap;
+    }
 
     auto logProgress = [&](const std::string &msg) {
         const double el = nowSec() - tStart;
@@ -796,35 +1249,19 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         genomeFileBytes[ev] = inf.fileBytes;
     }
 
-    /* Global chunk cache: fastaPath -> shared_ptr<ChunkedGenomeEntry> */
+    /* Global in-memory virtual genome cache: fastaPath -> shared_ptr<RcVirtualGenome> */
     std::mutex chunkCacheMutex;
-    std::unordered_map<std::string, std::shared_ptr<ChunkedGenomeEntry>> chunkCache;
-    std::atomic<uint64_t> chunkDirSeq{0};
+    std::unordered_map<std::string, std::shared_ptr<RcVirtualGenome>> chunkCache;
+    std::atomic<uint64_t> virtualGenomeSeq{0};
 
-    auto getChunkedGenome = [&](const std::string &faPath) -> std::shared_ptr<ChunkedGenomeEntry> {
+    auto getChunkedGenome = [&](const std::string &faPath) -> std::shared_ptr<RcVirtualGenome> {
         {
             std::lock_guard<std::mutex> lk(chunkCacheMutex);
             auto it = chunkCache.find(faPath);
             if (it != chunkCache.end()) return it->second;
         }
-        auto entry = std::make_shared<ChunkedGenomeEntry>();
-        entry->fastaPath = faPath;
-        uint64_t id = chunkDirSeq.fetch_add(1);
-        fs::path cDir = stageRoot / "chunks" / ("cg_" + std::to_string(id));
-        fs::create_directories(cDir);
-
-        SubprocResult cr = runSubprocess({
-            bins.faffyBin, "chunk",
-            "-c", std::to_string(config.chunkSize),
-            "-o", std::to_string(config.overlapSize),
-            "--dir", cDir.string(),
-            faPath
-        });
-        std::istringstream iss(cr.stdoutBytes);
-        std::string cp;
-        while (iss >> cp) {
-            entry->chunkPaths.push_back(cp);
-        }
+        uint64_t gid = virtualGenomeSeq.fetch_add(1, std::memory_order_relaxed) + 1ULL;
+        auto entry = RcVirtualGenome::buildFromFastaFile(gid, faPath, config.chunkSize, config.overlapSize);
 
         std::lock_guard<std::mutex> lk(chunkCacheMutex);
         auto [it, inserted] = chunkCache.emplace(faPath, entry);
@@ -835,16 +1272,15 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     struct IngroupOgChainState {
         std::string ingroupName;
         std::string curQueryFasta;     /* Initially ingroupFasta, trimmed after each outgroup when trimIngroups=1 */
-        size_t      nextOgIdx = 0;     /* 0 .. outgroups.size() */
-        bool        inFlight  = false;
-        bool        exhausted = false; /* True if unaligned remainder became empty */
+        size_t      nextOgIdx        = 0; /* 0 .. outgroups.size() */
+        size_t      completedOgCount = 0; /* Used when trimIngroups=0 (parallel outgroup stages) */
+        bool        inFlight         = false;
+        bool        exhausted        = false; /* True if unaligned remainder became empty */
         std::vector<std::string> stageDechunkedPafs;
-        std::string finalOutgroupPaf;  /* Inverted when trimIngroups=1 */
     };
 
     struct AncestorRuntimeState {
-        bool   ingroupsUnmasked = false;
-        bool   alignmentsDone   = false;
+        bool   consQueued       = false;
         bool   consolidatedDone = false;
         std::unordered_map<std::string, std::string> effectiveIngroupFasta;
 
@@ -870,52 +1306,152 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         st.ogChains.resize(sp.ingroups.size());
         for (size_t k = 0; k < sp.ingroups.size(); ++k) {
             st.ogChains[k].ingroupName = sp.ingroups[k];
+            st.ogChains[k].stageDechunkedPafs.resize(sp.outgroups.size());
         }
     }
 
-    /* Fine-grained chunk-pair alignment descriptor for global LPT + Target-Pinned batch execution */
+    /* Fine-grained chunk-pair alignment descriptor for event-driven LPT + Target-Pinned async execution */
     struct PairBatchOwner {
         size_t ancIdx = 0;
         bool   isIngroupPair = true;
         size_t slotIdx = 0;     /* index into ingroupPairs or ogChains */
-        size_t ogStage = 0;     /* for ogChains when trimIngroups=0 or 1 */
+        size_t ogStage = 0;     /* outgroup index 0 .. outgroups.size()-1 */
         std::string targetFasta;
         std::string queryFasta;
         double      distance = 0.0;
         size_t      numChunksA = 0;
         size_t      numChunksB = 0;
+        std::atomic<size_t>      remainingJobs{0};
         std::vector<std::string> dechunkedPieces;
     };
 
     struct ChunkJob {
-        size_t   ownerIdx = 0;
+        std::shared_ptr<PairBatchOwner>  owner;
+        std::shared_ptr<RcVirtualGenome> genomeA;
+        std::shared_ptr<RcVirtualGenome> genomeB;
         size_t   chunkAIdx = 0;
         size_t   chunkBIdx = 0;
         size_t   pieceSlot = 0;
-        std::string chunkAPath;
-        std::string chunkBPath;
         std::vector<std::string> lzArgs;
         uint64_t estHits = 0;
     };
 
-    size_t completedAncestors = 0;
-    while (completedAncestors < nAnc) {
-        /* A. Refresh ingroup unmasking & collect all newly runnable pairwise alignment batches across ALL layers! */
-        std::vector<PairBatchOwner> runnablePairs;
+    /* Compute bottom-up tree height of each ancestor subproblem (0 = leaf-only ingroups)
+     * so critical early ancestors & their trimIngroups stages always preempt higher-tree pre-alignments! */
+    std::vector<size_t> ancTreeHeight(nAnc, 0);
+    {
+        std::unordered_map<std::string, size_t> eventHeight;
+        for (size_t ai = 0; ai < nAnc; ++ai) {
+            const auto &sp = plan.subproblemsPostOrder[ai];
+            size_t h = 0;
+            for (const auto &ig : sp.ingroups) {
+                auto it = eventHeight.find(ig);
+                if (it != eventHeight.end()) {
+                    h = std::max(h, it->second + 1u);
+                }
+            }
+            ancTreeHeight[ai] = h;
+            eventHeight[sp.eventName] = h;
+        }
+    }
+
+    struct TargetBatchGroup {
+        std::string                      targetCacheKey;
+        std::shared_ptr<RcVirtualGenome> genomeA;
+        size_t                           chunkAIdx = 0;
+        std::vector<std::string>         lzArgs;
+        size_t                           minTreeHeight = 0;
+        size_t                           minAncIdx = 0;
+        uint64_t                         totalEstHits = 0;
+        std::vector<ChunkJob>            jobs;
+    };
+
+    const int alignMode = (config.leftAlign == "canonical")
+                              ? RC_PAFFY_CANONICAL_ALIGN
+                              : ((config.leftAlign == "left") ? RC_PAFFY_LEFT_ALIGN : RC_PAFFY_NO_ALIGN);
+
+    /* Lock hierarchy: discoverMtx -> chainOmpMutex -> dagMtx (never acquire discoverMtx while holding dagMtx!) */
+    std::mutex              discoverMtx;
+    std::mutex              chainOmpMutex;
+    std::mutex              logMutex;
+    std::mutex              dagMtx;
+    std::condition_variable dagCv;
+
+    std::vector<TargetBatchGroup> alignQueue; /* .back() pops smallest (minTreeHeight, minAncIdx), then LPT largest */
+    std::deque<size_t>            readyAncQueue;
+    std::vector<bool>             workerAlignBusy(nWorkers, false);
+    std::vector<bool>             physSockConsReserved(nPhysSocks, false);
+    std::vector<std::string>      workerWarmTargetKey(nWorkers);
+    RcLastzTargetIndex           *worker0CachedIdx = nullptr;
+    std::string                   worker0CachedKey;
+    struct Worker0IdxGuard {
+        RcLastzTargetIndex *&idx;
+        ~Worker0IdxGuard() {
+            if (idx) {
+                rc_lastz_target_index_destroy(idx);
+                idx = nullptr;
+            }
+        }
+    } w0Guard{worker0CachedIdx};
+    bool                          fullNodeAlignBusy  = false;
+    bool                          fullNodeConsBusy   = false;
+    size_t                        inFlightAlignCount = 0;
+    size_t                        inFlightConsCount  = 0;
+    size_t                        activePostproc     = 0;
+    size_t                        completedAncestors = 0;
+    std::atomic<size_t>           launchedAncSeq{0};
+    std::atomic<uint64_t>         totalAlignedJobsAtomic{0};
+    std::string                   fatalErr;
+
+    auto anyAlignBusyOnPhysSockLocked = [&](size_t ps) -> bool {
+        for (size_t w = 0; w < nWorkers; ++w) {
+            if (workerPhysSock[w] == ps && workerAlignBusy[w]) return true;
+        }
+        return false;
+    };
+
+    auto sortAlignQueueLocked = [&]() {
+        std::sort(alignQueue.begin(), alignQueue.end(), [](const TargetBatchGroup &x, const TargetBatchGroup &y) {
+            /* Ascending priority so alignQueue.back() pops:
+             *   1. Smallest minTreeHeight (bottom-level leaf ancestors & their trimIngroups waves first!)
+             *   2. Smallest minAncIdx (completes an ancestor early to overlap consolidated behind lastz!)
+             *   3. Largest totalEstHits (LPT straggler elimination within that ancestor!) */
+            if (x.minTreeHeight != y.minTreeHeight) return x.minTreeHeight > y.minTreeHeight;
+            if (x.minAncIdx != y.minAncIdx) return x.minAncIdx > y.minAncIdx;
+            if (x.totalEstHits != y.totalEstHits) return x.totalEstHits < y.totalEstHits;
+            if (x.targetCacheKey != y.targetCacheKey) return x.targetCacheKey > y.targetCacheKey;
+            return x.jobs.size() < y.jobs.size();
+        });
+    };
+
+    /* Scan ancStates under discoverMtx for any newly runnable PairBatchOwners & ready ancestors,
+     * chunk/score any new pairs, and push directly into live alignQueue & readyAncQueue! */
+    auto discoverAndEnqueueLocked = [&](int helperThreads) {
+        std::unordered_map<std::string, std::string> snapReadyFasta;
+        {
+            std::lock_guard<std::mutex> lk(dagMtx);
+            snapReadyFasta = readyFasta;
+        }
+
+        std::vector<std::shared_ptr<PairBatchOwner>> newOwners;
+        std::vector<size_t> newlyReadyAncs;
 
         for (size_t ai = 0; ai < nAnc; ++ai) {
             const auto &sp = plan.subproblemsPostOrder[ai];
             auto &st = ancStates[ai];
-            if (st.consolidatedDone) continue;
+            if (st.consQueued || st.consolidatedDone) continue;
 
-            /* Unmask any ready ingroup once */
+            /* 1. Unmask any newly ready ingroup once */
             for (const auto &ig : sp.ingroups) {
-                if (!st.effectiveIngroupFasta.count(ig) && readyFasta.count(ig)) {
-                    std::string umFa = maybeUnmaskIngroupFasta(
-                        ig, readyFasta.at(ig), config,
-                        (stageRoot / ("unmask_" + sp.eventName)).string(), totalCores);
+                if (!st.effectiveIngroupFasta.count(ig) && snapReadyFasta.count(ig)) {
+                    std::string umFa;
+                    {
+                        std::lock_guard<std::mutex> ompLk(chainOmpMutex);
+                        umFa = maybeUnmaskIngroupFasta(
+                            ig, snapReadyFasta.at(ig), config,
+                            (stageRoot / ("unmask_" + sp.eventName)).string(), helperThreads);
+                    }
                     st.effectiveIngroupFasta[ig] = umFa;
-                    /* Seed ogChain initial query FASTA */
                     for (auto &oc : st.ogChains) {
                         if (oc.ingroupName == ig && oc.curQueryFasta.empty()) {
                             oc.curQueryFasta = umFa;
@@ -924,22 +1460,25 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 }
             }
 
-            /* Check ingroup-vs-ingroup pairs */
+            /* 2. Check ingroup-vs-ingroup pairs */
             for (size_t pi = 0; pi < sp.ingroupPairs.size(); ++pi) {
                 if (st.ingroupPairLaunched[pi]) continue;
                 const auto &pr = sp.ingroupPairs[pi];
                 if (st.effectiveIngroupFasta.count(pr.eventA) && st.effectiveIngroupFasta.count(pr.eventB)) {
                     st.ingroupPairLaunched[pi] = true;
-                    runnablePairs.push_back(PairBatchOwner{
-                        ai, true, pi, 0,
-                        st.effectiveIngroupFasta.at(pr.eventA),
-                        st.effectiveIngroupFasta.at(pr.eventB),
-                        pr.distance, 0, 0, {}
-                    });
+                    auto ow = std::make_shared<PairBatchOwner>();
+                    ow->ancIdx        = ai;
+                    ow->isIngroupPair = true;
+                    ow->slotIdx       = pi;
+                    ow->ogStage       = 0;
+                    ow->targetFasta   = st.effectiveIngroupFasta.at(pr.eventA);
+                    ow->queryFasta    = st.effectiveIngroupFasta.at(pr.eventB);
+                    ow->distance      = pr.distance;
+                    newOwners.push_back(std::move(ow));
                 }
             }
 
-            /* Check ingroup-vs-outgroup pairs */
+            /* 3. Check ingroup-vs-outgroup pairs */
             for (size_t ki = 0; ki < st.ogChains.size(); ++ki) {
                 auto &oc = st.ogChains[ki];
                 if (!st.effectiveIngroupFasta.count(oc.ingroupName)) continue;
@@ -948,49 +1487,81 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 if (config.trimIngroups) {
                     if (!oc.inFlight && oc.nextOgIdx < sp.outgroups.size()) {
                         const std::string &ogName = sp.outgroups[oc.nextOgIdx];
-                        if (readyFasta.count(ogName)) {
+                        if (snapReadyFasta.count(ogName)) {
                             oc.inFlight = true;
                             const auto &spec = sp.ingroupOutgroupChains.at(oc.ingroupName)[oc.nextOgIdx];
-                            /* Note: With trimIngroups=1, outgroup is TARGET and ingroup is QUERY! */
-                            runnablePairs.push_back(PairBatchOwner{
-                                ai, false, ki, oc.nextOgIdx,
-                                readyFasta.at(ogName),
-                                oc.curQueryFasta,
-                                spec.distance, 0, 0, {}
-                            });
+                            auto ow = std::make_shared<PairBatchOwner>();
+                            ow->ancIdx        = ai;
+                            ow->isIngroupPair = false;
+                            ow->slotIdx       = ki;
+                            ow->ogStage       = oc.nextOgIdx;
+                            ow->targetFasta   = snapReadyFasta.at(ogName);
+                            ow->queryFasta    = oc.curQueryFasta;
+                            ow->distance      = spec.distance;
+                            newOwners.push_back(std::move(ow));
                         }
                     }
                 } else {
-                    /* trimIngroups=0: launch all ready outgroups in parallel (ingroup is TARGET, outgroup is QUERY) */
                     while (oc.nextOgIdx < sp.outgroups.size()) {
                         const std::string &ogName = sp.outgroups[oc.nextOgIdx];
-                        if (!readyFasta.count(ogName)) break;
+                        if (!snapReadyFasta.count(ogName)) break;
                         const auto &spec = sp.ingroupOutgroupChains.at(oc.ingroupName)[oc.nextOgIdx];
-                        runnablePairs.push_back(PairBatchOwner{
-                            ai, false, ki, oc.nextOgIdx,
-                            st.effectiveIngroupFasta.at(oc.ingroupName),
-                            readyFasta.at(ogName),
-                            spec.distance, 0, 0, {}
-                        });
+                        auto ow = std::make_shared<PairBatchOwner>();
+                        ow->ancIdx        = ai;
+                        ow->isIngroupPair = false;
+                        ow->slotIdx       = ki;
+                        ow->ogStage       = oc.nextOgIdx;
+                        ow->targetFasta   = st.effectiveIngroupFasta.at(oc.ingroupName);
+                        ow->queryFasta    = snapReadyFasta.at(ogName);
+                        ow->distance      = spec.distance;
+                        newOwners.push_back(std::move(ow));
                         ++oc.nextOgIdx;
                     }
                 }
             }
+
+            /* 4. Check if all pairwise alignments for this ancestor are 100% done! */
+            bool allIgDone = std::all_of(st.ingroupPairDone.begin(), st.ingroupPairDone.end(), [](bool v) { return v; });
+            if (allIgDone) {
+                bool allOgDone = true;
+                for (const auto &oc : st.ogChains) {
+                    if (sp.outgroups.empty()) continue;
+                    if (config.trimIngroups) {
+                        if (!oc.exhausted && (oc.inFlight || oc.nextOgIdx < sp.outgroups.size())) {
+                            allOgDone = false;
+                            break;
+                        }
+                    } else {
+                        if (oc.completedOgCount < sp.outgroups.size()) {
+                            allOgDone = false;
+                            break;
+                        }
+                    }
+                }
+                if (allOgDone) {
+                    st.consQueued = true;
+                    newlyReadyAncs.push_back(ai);
+                }
+            }
         }
 
-        /* B. Execute all runnable chunk-pair alignments across all tree layers using Hit-Metered LPT + Target-Pinning! */
-        if (!runnablePairs.empty()) {
-            /* 1. Chunk all unique FASTAs referenced in this wave in parallel! */
+        std::vector<TargetBatchGroup> newGroups;
+        size_t nNewJobs = 0;
+
+        if (!newOwners.empty()) {
+            /* Chunk all newly referenced FASTAs */
+            std::unordered_set<std::string> uniqSet;
+            for (const auto &ow : newOwners) {
+                uniqSet.insert(ow->targetFasta);
+                uniqSet.insert(ow->queryFasta);
+            }
+            std::vector<std::string> uniqFastas(uniqSet.begin(), uniqSet.end());
+            std::sort(uniqFastas.begin(), uniqFastas.end());
             {
-                std::unordered_set<std::string> uniqSet;
-                for (const auto &ow : runnablePairs) {
-                    uniqSet.insert(ow.targetFasta);
-                    uniqSet.insert(ow.queryFasta);
-                }
-                std::vector<std::string> uniqFastas(uniqSet.begin(), uniqSet.end());
-                std::sort(uniqFastas.begin(), uniqFastas.end());
+                std::lock_guard<std::mutex> ompLk(chainOmpMutex);
                 std::string chunkErr;
-                #pragma omp parallel for num_threads(std::min<int>(totalCores, std::max<int>(1, static_cast<int>(uniqFastas.size())))) schedule(dynamic, 1)
+                int cThreads = std::min<int>(helperThreads, std::max<int>(1, static_cast<int>(uniqFastas.size())));
+                #pragma omp parallel for num_threads(cThreads) schedule(dynamic, 1)
                 for (size_t ui = 0; ui < uniqFastas.size(); ++ui) {
                     try {
                         (void)getChunkedGenome(uniqFastas[ui]);
@@ -1004,33 +1575,38 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 if (!chunkErr.empty()) throw std::runtime_error(chunkErr);
             }
 
-            /* 2. Build HitMeters per target & collect ChunkJobs, then score all ChunkJobs in parallel via OpenMP! */
             std::vector<ChunkJob> jobs;
             std::vector<const RcLastzHitMeter *> jobMeters;
             std::vector<int> jobWithTrans;
-            std::unordered_set<std::string> uniqQueryChunkSet;
+            std::vector<std::shared_ptr<PairBatchOwner>> zeroJobOwners;
 
-            for (size_t oi = 0; oi < runnablePairs.size(); ++oi) {
-                auto &ow = runnablePairs[oi];
-                auto cgA = getChunkedGenome(ow.targetFasta);
-                auto cgB = getChunkedGenome(ow.queryFasta);
-                ow.numChunksA = cgA->chunkPaths.size();
-                ow.numChunksB = cgB->chunkPaths.size();
-                ow.dechunkedPieces.resize(ow.numChunksA * ow.numChunksB);
+            for (auto &ow : newOwners) {
+                auto cgA = getChunkedGenome(ow->targetFasta);
+                auto cgB = getChunkedGenome(ow->queryFasta);
+                ow->numChunksA = cgA->chunkFastas.size();
+                ow->numChunksB = cgB->chunkFastas.size();
+                const size_t pairTotal = ow->numChunksA * ow->numChunksB;
+                ow->dechunkedPieces.resize(pairTotal);
+                ow->remainingJobs.store(pairTotal, std::memory_order_relaxed);
 
-                auto lzArgs = config.getLastzArgsForDistance(ow.distance);
+                if (pairTotal == 0) {
+                    zeroJobOwners.push_back(ow);
+                    continue;
+                }
+
+                auto lzArgs = config.getLastzArgsForDistance(ow->distance);
                 int step = 1, withTrans = 1;
                 extractLastzSeedMeta(lzArgs, step, withTrans);
-                const auto &meters = cgA->getOrBuildMeters(step, totalCores);
+                const auto *metersPtr = [&]() -> const std::vector<RcLastzHitMeter *> * {
+                    std::lock_guard<std::mutex> ompLk(chainOmpMutex);
+                    return &cgA->getOrBuildMeters(step, helperThreads);
+                }();
+                const auto &meters = *metersPtr;
 
-                for (const auto &qp : cgB->chunkPaths) uniqQueryChunkSet.insert(qp);
-
-                for (size_t ia = 0; ia < ow.numChunksA; ++ia) {
-                    for (size_t ib = 0; ib < ow.numChunksB; ++ib) {
+                for (size_t ia = 0; ia < ow->numChunksA; ++ia) {
+                    for (size_t ib = 0; ib < ow->numChunksB; ++ib) {
                         jobs.push_back(ChunkJob{
-                            oi, ia, ib, ia * ow.numChunksB + ib,
-                            cgA->chunkPaths[ia],
-                            cgB->chunkPaths[ib],
+                            ow, cgA, cgB, ia, ib, ia * ow->numChunksB + ib,
                             lzArgs,
                             1000ULL
                         });
@@ -1040,24 +1616,13 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 }
             }
 
-            /* Load unique query chunks once into a wave-local map, score all jobs across all cores, then free immediately! */
-            {
-                std::vector<std::string> uniqQPaths(uniqQueryChunkSet.begin(), uniqQueryChunkSet.end());
-                std::vector<std::string> uniqQData(uniqQPaths.size());
-                #pragma omp parallel for num_threads(std::min<int>(totalCores, std::max<int>(1, static_cast<int>(uniqQPaths.size())))) schedule(dynamic, 1)
-                for (size_t qi = 0; qi < uniqQPaths.size(); ++qi) {
-                    uniqQData[qi] = slurpFile(uniqQPaths[qi]);
-                }
-                std::unordered_map<std::string, size_t> qIdxMap;
-                qIdxMap.reserve(uniqQPaths.size() * 2);
-                for (size_t qi = 0; qi < uniqQPaths.size(); ++qi) qIdxMap.emplace(uniqQPaths[qi], qi);
-
-                #pragma omp parallel for num_threads(totalCores) schedule(dynamic, 16)
+            if (!jobs.empty()) {
+                std::lock_guard<std::mutex> ompLk(chainOmpMutex);
+                #pragma omp parallel for num_threads(std::max(1, helperThreads)) schedule(dynamic, 16)
                 for (size_t ji = 0; ji < jobs.size(); ++ji) {
                     const RcLastzHitMeter *m = jobMeters[ji];
                     if (m != nullptr) {
-                        const std::string &qb = uniqQData[qIdxMap.at(jobs[ji].chunkBPath)];
-                        /* Uniformly sample ~500k k-mers per query chunk (exact step=1 on <=500 kb chunks) */
+                        const std::string &qb = jobs[ji].genomeB->chunkFastas[jobs[ji].chunkBIdx];
                         int sampleQStep = std::max(1, static_cast<int>(qb.size() / 500000ULL));
                         jobs[ji].estHits += rc_lastz_count_hits(
                             m, qb.data(), qb.size(), sampleQStep, jobWithTrans[ji], 1, nullptr, 0, nullptr);
@@ -1065,798 +1630,984 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 }
             }
 
-            /* Sort LPT (descending estHits), breaking ties by target chunk path for /dev/shm index locality! */
             std::sort(jobs.begin(), jobs.end(), [](const ChunkJob &x, const ChunkJob &y) {
                 if (x.estHits != y.estHits) return x.estHits > y.estHits;
-                if (x.chunkAPath != y.chunkAPath) return x.chunkAPath < y.chunkAPath;
-                return x.chunkBPath < y.chunkBPath;
+                if (x.genomeA->fastaPath != y.genomeA->fastaPath) return x.genomeA->fastaPath < y.genomeA->fastaPath;
+                if (x.chunkAIdx != y.chunkAIdx) return x.chunkAIdx < y.chunkAIdx;
+                if (x.genomeB->fastaPath != y.genomeB->fastaPath) return x.genomeB->fastaPath < y.genomeB->fastaPath;
+                return x.chunkBIdx < y.chunkBIdx;
             });
 
-            const size_t nJobs = jobs.size();
-            stats.totalChunkPairsAligned += nJobs;
-            const double tWave0 = nowSec();
+            nNewJobs = jobs.size();
+            totalAlignedJobsAtomic.fetch_add(nNewJobs, std::memory_order_relaxed);
 
-            if (nJobs > 0) {
-                /* Group chunk-pairs by (targetChunk, lzArgs) so each NUMA socket builds a target CSR + 4-bit t_cls4
-                 * index ONCE in socket-local RAM (0 /dev/shm thrashing, 0 cross-socket UPI!) and streams all queries
-                 * against that warm L3-resident target via RABBITLASTZ_BATCH_PIPE + fused in-memory paffy! */
-                struct TargetBatchGroup {
-                    std::string              chunkAPath;
-                    std::vector<std::string> lzArgs;
-                    uint64_t                 totalEstHits = 0;
-                    std::vector<size_t>      jobIndices;
-                };
-
-                std::vector<TargetBatchGroup> groups;
-                {
-                    std::unordered_map<std::string, size_t> gMap;
-                    for (size_t ji = 0; ji < nJobs; ++ji) {
-                        std::string key = jobs[ji].chunkAPath;
-                        for (const auto &a : jobs[ji].lzArgs) {
-                            key.push_back('\x1f');
-                            key += a;
-                        }
-                        auto [it, ins] = gMap.emplace(key, groups.size());
-                        if (ins) {
-                            groups.push_back(TargetBatchGroup{jobs[ji].chunkAPath, jobs[ji].lzArgs, 0ULL, {}});
-                        }
-                        auto &g = groups[it->second];
-                        g.totalEstHits += jobs[ji].estHits;
-                        g.jobIndices.push_back(ji);
+            {
+                std::unordered_map<std::string, size_t> gMap;
+                for (auto &cj : jobs) {
+                    const size_t cjAnc = cj.owner->ancIdx;
+                    const size_t cjH   = ancTreeHeight[cjAnc];
+                    std::string cacheKey = cj.genomeA->fastaPath + "#" + std::to_string(cj.chunkAIdx);
+                    for (const auto &a : cj.lzArgs) {
+                        cacheKey.push_back('\x1f');
+                        cacheKey += a;
                     }
+                    std::string grpKey = std::to_string(cjH) + ":" + std::to_string(cjAnc) + ":" + cacheKey;
+                    auto [it, ins] = gMap.emplace(grpKey, newGroups.size());
+                    if (ins) {
+                        newGroups.push_back(TargetBatchGroup{
+                            cacheKey, cj.genomeA, cj.chunkAIdx, cj.lzArgs, cjH, cjAnc, 0ULL, {}
+                        });
+                    }
+                    auto &g = newGroups[it->second];
+                    g.totalEstHits += cj.estHits;
+                    g.jobs.push_back(std::move(cj));
                 }
-
-                /* Determine max NUMA-local sub-socket worker slots (~6 cores/worker, capped by MemAvailable)
-                 * so single-contig macrochromosome gapped_extend never starves 35 sibling cores on a 36-core socket! */
-                int maxPerSock = 1;
-                if (!sockets.empty()) {
-                    int sCores = sockets[0].numThreads;
-                    if (sCores >= 12)     maxPerSock = sCores / 6;
-                    else if (sCores >= 8) maxPerSock = 2;
-                }
-                {
-                    uint64_t availRam = queryMemAvailableBytes();
-                    size_t maxByRam = (availRam > (18ULL << 30))
-                        ? std::max<size_t>(sockets.size(), static_cast<size_t>((availRam - (16ULL << 30)) / (2560ULL << 20)))
-                        : std::max<size_t>(1u, sockets.size());
-                    int ramPerSock = std::max(1, static_cast<int>(maxByRam / std::max<size_t>(1u, sockets.size())));
-                    maxPerSock = std::min(maxPerSock, ramPerSock);
-                }
-                const size_t targetMaxWorkers = std::max<size_t>(1u, sockets.size() * static_cast<size_t>(maxPerSock));
-
-                /* Split large multi-query groups when a wave has fewer groups than workers (require >=4 queries
-                 * after filling physical sockets so target index build always amortizes over >=2 queries!). */
-                while (groups.size() < targetMaxWorkers * 2u) {
-                    const size_t minSplitQueries = (groups.size() < sockets.size()) ? 2u : 4u;
-                    size_t bestIdx = groups.size();
-                    size_t bestCnt = minSplitQueries - 1u;
-                    for (size_t gi = 0; gi < groups.size(); ++gi) {
-                        if (groups[gi].jobIndices.size() > bestCnt) {
-                            bestCnt = groups[gi].jobIndices.size();
-                            bestIdx = gi;
-                        }
-                    }
-                    if (bestIdx == groups.size()) break;
-                    TargetBatchGroup orig = std::move(groups[bestIdx]);
-                    TargetBatchGroup gA{orig.chunkAPath, orig.lzArgs, 0ULL, {}};
-                    TargetBatchGroup gB{orig.chunkAPath, orig.lzArgs, 0ULL, {}};
-                    for (size_t k = 0; k < orig.jobIndices.size(); ++k) {
-                        size_t jIdx = orig.jobIndices[k];
-                        if ((k & 1u) == 0u) { gA.jobIndices.push_back(jIdx); gA.totalEstHits += jobs[jIdx].estHits; }
-                        else                { gB.jobIndices.push_back(jIdx); gB.totalEstHits += jobs[jIdx].estHits; }
-                    }
-                    groups[bestIdx] = std::move(gA);
-                    groups.push_back(std::move(gB));
-                }
-
-                std::sort(groups.begin(), groups.end(), [](const TargetBatchGroup &x, const TargetBatchGroup &y) {
-                    if (x.totalEstHits != y.totalEstHits) return x.totalEstHits > y.totalEstHits;
-                    if (x.chunkAPath != y.chunkAPath) return x.chunkAPath < y.chunkAPath;
-                    return x.jobIndices.size() > y.jobIndices.size();
-                });
-
-                /* Release HitMeters before launching NUMA target servers so alignment workers have maximum free RAM! */
-                {
-                    std::lock_guard<std::mutex> lk(chunkCacheMutex);
-                    for (auto &kv : chunkCache) kv.second->clearMeters();
-                }
-
-                const int alignMode = (config.leftAlign == "canonical")
-                                          ? RC_PAFFY_CANONICAL_ALIGN
-                                          : ((config.leftAlign == "left") ? RC_PAFFY_LEFT_ALIGN : RC_PAFFY_NO_ALIGN);
-
-                /* Partition each physical NUMA socket into NUMA-pinned sub-socket workers proportional to active groups! */
-                std::vector<CpuSocketInfo> execSockets;
-                if (groups.size() == 1 && sockets.size() >= 2) {
-                    CpuSocketInfo fullNode;
-                    fullNode.nodeId     = 0;
-                    fullNode.numThreads = std::max(1, std::min(64, totalCores));
-                    execSockets         = {fullNode};
-                } else {
-                    int perSock = std::clamp(static_cast<int>(groups.size() / std::max<size_t>(1u, sockets.size())), 1, maxPerSock);
-                    for (const auto &phys : sockets) {
-                        int subN = std::min(perSock, std::max(1, phys.numThreads));
-                        int baseT = phys.numThreads / subN;
-                        int remT  = phys.numThreads % subN;
-                        size_t cpuCur = 0;
-                        for (int w = 0; w < subN; ++w) {
-                            int wT = baseT + (w < remT ? 1 : 0);
-                            std::vector<int> subCpus;
-                            if (!phys.cpus.empty() && cpuCur < phys.cpus.size()) {
-                                size_t take = std::min<size_t>(static_cast<size_t>(wT), phys.cpus.size() - cpuCur);
-                                subCpus.assign(phys.cpus.begin() + static_cast<std::ptrdiff_t>(cpuCur),
-                                               phys.cpus.begin() + static_cast<std::ptrdiff_t>(cpuCur + take));
-                                cpuCur += take;
-                            }
-                            execSockets.push_back(CpuSocketInfo{
-                                phys.nodeId,
-                                std::max(1, std::min(64, wT)),
-                                std::move(subCpus)
-                            });
-                        }
-                    }
-                }
-
-                logProgress("Aligning wave of " + std::to_string(nJobs) + " chunk-pairs (" +
-                            std::to_string(groups.size()) + " target batches across " +
-                            std::to_string(execSockets.size()) + " NUMA socket workers)...");
-
-                std::atomic<size_t> nextGroup{0};
-                std::mutex errMutex;
-                std::string workerErr;
-
-                auto runOneGroupOnSocket = [&](const TargetBatchGroup &grp, const CpuSocketInfo &sock) {
-                    RcPaffySeqMap *targetMap = nullptr;
-                    if (alignMode != RC_PAFFY_NO_ALIGN) {
-                        targetMap = rc_paffy_seqmap_load_fasta(grp.chunkAPath.c_str());
-                        if (!targetMap) throw std::runtime_error("Failed loading target FASTA for left_align: " + grp.chunkAPath);
-                    }
-                    struct SeqMapGuard {
-                        RcPaffySeqMap *m;
-                        ~SeqMapGuard() { if (m) rc_paffy_seqmap_destroy(m); }
-                    } tGuard{targetMap};
-
-                    int inPipe[2]  = {-1, -1};
-                    int outPipe[2] = {-1, -1};
-                    int errPipe[2] = {-1, -1};
-                    if (::pipe2(inPipe, O_CLOEXEC) != 0 ||
-                        ::pipe2(outPipe, O_CLOEXEC) != 0 ||
-                        ::pipe2(errPipe, O_CLOEXEC) != 0) {
-                        throw std::runtime_error("pipe2 failed launching RABBITLASTZ_BATCH_PIPE");
-                    }
-
-                    const ChunkJob &firstJob = jobs[grp.jobIndices[0]];
-                    std::vector<std::string> lzCmd = {
-                        bins.lastzBin,
-                        grp.chunkAPath + "[multiple][nameparse=darkspace]",
-                        firstJob.chunkBPath + "[nameparse=darkspace]",
-                        "--threads=" + std::to_string(sock.numThreads),
-                        "--format=paf:wfmash"
-                    };
-                    lzCmd.insert(lzCmd.end(), grp.lzArgs.begin(), grp.lzArgs.end());
-
-                    pid_t pid = ::fork();
-                    if (pid < 0) throw std::runtime_error("fork() failed launching rabbitlastz batch worker");
-                    if (pid == 0) {
-                        if (!sock.cpus.empty()) {
-                            cpu_set_t cs;
-                            CPU_ZERO(&cs);
-                            for (int c : sock.cpus) {
-                                if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
-                            }
-                            (void)::sched_setaffinity(0, sizeof(cs), &cs);
-                        }
-                        ::setenv("RABBITLASTZ_BATCH_PIPE", "1", 1);
-                        ::setenv("RABBITLASTZ_SHM_CACHE", "0", 1);
-                        ::close(inPipe[1]);
-                        ::dup2(inPipe[0], STDIN_FILENO);
-                        ::close(inPipe[0]);
-                        ::close(outPipe[0]);
-                        ::dup2(outPipe[1], STDOUT_FILENO);
-                        ::close(outPipe[1]);
-                        ::close(errPipe[0]);
-                        ::dup2(errPipe[1], STDERR_FILENO);
-                        ::close(errPipe[1]);
-
-                        std::vector<char *> cargs;
-                        cargs.reserve(lzCmd.size() + 1);
-                        for (const auto &s : lzCmd) cargs.push_back(const_cast<char *>(s.c_str()));
-                        cargs.push_back(nullptr);
-                        ::execv(lzCmd[0].c_str(), cargs.data());
-                        ::_exit(127);
-                    }
-
-                    ::close(inPipe[0]);
-                    ::close(outPipe[1]);
-                    ::close(errPipe[1]);
-
-                    std::string errBytes;
-                    std::thread errThread([fd = errPipe[0], &errBytes]() {
-                        char buf[16384];
-                        for (;;) {
-                            ssize_t r = ::read(fd, buf, sizeof(buf));
-                            if (r < 0) {
-                                if (errno == EINTR) continue;
-                                break;
-                            }
-                            if (r == 0) break;
-                            errBytes.append(buf, static_cast<size_t>(r));
-                        }
-                        ::close(fd);
-                    });
-
-                    std::string rawPaf;
-                    const int paffyThreads = std::max(1, std::min(18, sock.numThreads));
-                    bool ioFailed = false;
-                    std::string ioErrMsg;
-
-                    for (size_t k = 0; k < grp.jobIndices.size(); ++k) {
-                        const ChunkJob &cj = jobs[grp.jobIndices[k]];
-                        if (k > 0) {
-                            std::string nextLine = cj.chunkBPath + "[nameparse=darkspace]\n";
-                            if (!writePipeExact(inPipe[1], nextLine.data(), nextLine.size())) {
-                                ioFailed = true;
-                                ioErrMsg = "Failed writing next query spec to rabbitlastz batch pipe";
-                                break;
-                            }
-                        }
-
-                        uint64_t pktHdr[2] = {0, 0};
-                        if (!readPipeExact(outPipe[0], pktHdr, sizeof(pktHdr)) ||
-                            pktHdr[0] != 0x524C5A5041463031ULL) {
-                            ioFailed = true;
-                            ioErrMsg = "Invalid or truncated packet header from rabbitlastz batch pipe";
-                            break;
-                        }
-                        const size_t pafLen = static_cast<size_t>(pktHdr[1]);
-                        rawPaf.resize(pafLen);
-                        if (pafLen > 0 && !readPipeExact(outPipe[0], &rawPaf[0], pafLen)) {
-                            ioFailed = true;
-                            ioErrMsg = "Truncated PAF payload from rabbitlastz batch pipe";
-                            break;
-                        }
-
-                        if (pafLen > 0) {
-                            RcPaffySeqMap *queryMap = nullptr;
-                            if (alignMode != RC_PAFFY_NO_ALIGN && cj.chunkBPath != grp.chunkAPath) {
-                                queryMap = rc_paffy_seqmap_load_fasta(cj.chunkBPath.c_str());
-                                if (!queryMap) {
-                                    ioFailed = true;
-                                    ioErrMsg = "Failed loading query FASTA for left_align: " + cj.chunkBPath;
-                                    break;
-                                }
-                            }
-                            struct QGuard {
-                                RcPaffySeqMap *m;
-                                ~QGuard() { if (m) rc_paffy_seqmap_destroy(m); }
-                            } qGuard{queryMap};
-
-                            char *outBuf = nullptr;
-                            size_t outLen = 0;
-                            int rc = rc_paffy_left_align_dechunk_mem(
-                                rawPaf.data(), rawPaf.size(),
-                                targetMap,
-                                (cj.chunkBPath == grp.chunkAPath) ? targetMap : queryMap,
-                                alignMode,
-                                /*dechunk_query=*/true,
-                                /*dechunk_target=*/true,
-                                paffyThreads,
-                                &outBuf, &outLen);
-                            if (rc != 0) {
-                                std::free(outBuf);
-                                ioFailed = true;
-                                ioErrMsg = "rc_paffy_left_align_dechunk_mem failed (rc=" + std::to_string(rc) + ")";
-                                break;
-                            }
-                            std::string finalPaf;
-                            if (outBuf && outLen > 0) finalPaf.assign(outBuf, outLen);
-                            std::free(outBuf);
-                            runnablePairs[cj.ownerIdx].dechunkedPieces[cj.pieceSlot] = std::move(finalPaf);
-                        } else {
-                            runnablePairs[cj.ownerIdx].dechunkedPieces[cj.pieceSlot].clear();
-                        }
-                    }
-
-                    if (!ioFailed) {
-                        (void)writePipeExact(inPipe[1], "QUIT\n", 5);
-                    }
-                    ::close(inPipe[1]);
-                    ::close(outPipe[0]);
-                    errThread.join();
-
-                    int status = 0;
-                    ::waitpid(pid, &status, 0);
-                    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
-                    if (ioFailed || rc != 0) {
-                        std::ostringstream oss;
-                        oss << (ioFailed ? ioErrMsg : "rabbitlastz batch worker failed")
-                            << " (rc=" << rc << ", target=" << grp.chunkAPath << ")";
-                        if (!errBytes.empty()) oss << "\nSTDERR:\n" << errBytes;
-                        throw std::runtime_error(oss.str());
-                    }
-                };
-
-                auto socketCoordFn = [&](size_t sockIdx) {
-                    const CpuSocketInfo &sock = execSockets[sockIdx];
-                    for (;;) {
-                        size_t gi = nextGroup.fetch_add(1);
-                        if (gi >= groups.size()) break;
-                        {
-                            std::lock_guard<std::mutex> lk(errMutex);
-                            if (!workerErr.empty()) return;
-                        }
-                        try {
-                            runOneGroupOnSocket(groups[gi], sock);
-                        } catch (const std::exception &e) {
-                            std::lock_guard<std::mutex> lk(errMutex);
-                            if (workerErr.empty()) workerErr = e.what();
-                            return;
-                        }
-                    }
-                };
-
-                if (execSockets.size() == 1) {
-                    socketCoordFn(0);
-                } else {
-                    std::vector<std::thread> pool;
-                    pool.reserve(execSockets.size());
-                    for (size_t s = 0; s < execSockets.size(); ++s) pool.emplace_back(socketCoordFn, s);
-                    for (auto &th : pool) th.join();
-                }
-
-                if (!workerErr.empty()) throw std::runtime_error(workerErr);
-                logProgress("Alignment wave (" + std::to_string(nJobs) + " chunk-pairs, " +
-                            std::to_string(groups.size()) + " target batches) done in " +
-                            std::to_string(nowSec() - tWave0) + "s");
             }
 
-            /* Harvest finished PairBatchOwners and advance trimIngroups cascades! */
-            for (auto &ow : runnablePairs) {
-                size_t totalLen = 0;
-                for (const auto &pc : ow.dechunkedPieces) totalLen += pc.size();
-                std::string combined;
-                combined.reserve(totalLen);
-                for (auto &pc : ow.dechunkedPieces) {
-                    combined += pc;
-                    pc.clear();
-                }
-
-                auto &st = ancStates[ow.ancIdx];
-                const auto &sp = plan.subproblemsPostOrder[ow.ancIdx];
-
-                if (ow.isIngroupPair) {
-                    st.ingroupPairPafs[ow.slotIdx] = std::move(combined);
-                    st.ingroupPairDone[ow.slotIdx] = true;
+            /* Handle degenerate 0-chunk owners (e.g. empty FASTA) cleanly */
+            for (auto &zow : zeroJobOwners) {
+                auto &st = ancStates[zow->ancIdx];
+                if (zow->isIngroupPair) {
+                    st.ingroupPairDone[zow->slotIdx] = true;
                 } else {
-                    auto &oc = st.ogChains[ow.slotIdx];
+                    auto &oc = st.ogChains[zow->slotIdx];
                     if (config.trimIngroups) {
-                        /* Apply `ogStage` passes of `paffy dechunk --query` to map nested subseq coords back to full ingroup! */
-                        std::string mappedToOrig = combined;
-                        for (size_t d = 0; d < ow.ogStage && !mappedToOrig.empty(); ++d) {
-                            mappedToOrig = dechunkQueryOnlyMem(mappedToOrig, std::min(16, totalCores));
-                        }
-                        oc.stageDechunkedPafs.push_back(std::move(mappedToOrig));
                         oc.inFlight = false;
                         ++oc.nextOgIdx;
-
-                        if (oc.nextOgIdx < sp.outgroups.size()) {
-                            /* Extract remaining unaligned intervals on `oc.curQueryFasta` (`combined` is in curQueryFasta coords!) */
-                            fs::path trimDir = stageRoot / ("trim_ig_" + sp.eventName + "_" + oc.ingroupName + "_" + std::to_string(oc.nextOgIdx));
-                            fs::create_directories(trimDir);
-                            fs::path pafTmp = trimDir / "aln.paf";
-                            writeBytesToFile(pafTmp.string(), combined.data(), combined.size());
-                            SubprocResult bedRes = runSubprocess({
-                                bins.paffyBin, "to_bed",
-                                "--excludeAligned", "--binary",
-                                "--minSize", std::to_string(config.trimMinSize),
-                                "-i", pafTmp.string(),
-                                "--queryFastaFile", oc.curQueryFasta,
-                                "--logLevel", "CRITICAL"
-                            });
-                            fs::path bedTmp = trimDir / "unaligned.bed";
-                            writeBytesToFile(bedTmp.string(), bedRes.stdoutBytes.data(), bedRes.stdoutBytes.size());
-                            fs::path subFa = trimDir / "subseq.fa";
-                            runSubprocess({
-                                bins.faffyBin, "extract",
-                                "-i", bedTmp.string(),
-                                oc.curQueryFasta,
-                                "--flank", std::to_string(config.trimFlanking),
-                                "--logLevel", "CRITICAL"
-                            }, "", {}, nullptr, subFa.string());
-                            fs::remove(pafTmp);
-                            fs::remove(bedTmp);
-
-                            if (fs::file_size(subFa) == 0) {
-                                oc.exhausted = true;
-                            } else {
-                                oc.curQueryFasta = subFa.string();
-                            }
-                        }
+                        oc.exhausted = true;
                     } else {
-                        oc.stageDechunkedPafs.push_back(std::move(combined));
+                        ++oc.completedOgCount;
                     }
                 }
             }
-            /* Loop immediately to launch any next-stage `trimIngroups` outgroup pairs before consolidating! */
-            continue;
         }
 
-        /* C. Find all ancestors whose alignments are 100% complete and reconstruct (up to 2 sibling ancestors concurrently across NUMA sockets!) */
-        std::vector<size_t> readyAncs;
-        for (size_t ai = 0; ai < nAnc; ++ai) {
-            const auto &sp = plan.subproblemsPostOrder[ai];
-            const auto &st = ancStates[ai];
-            if (st.consolidatedDone) continue;
-
-            bool allIgDone = std::all_of(st.ingroupPairDone.begin(), st.ingroupPairDone.end(), [](bool v) { return v; });
-            if (!allIgDone) continue;
-
-            bool allOgDone = true;
-            for (const auto &oc : st.ogChains) {
-                if (!sp.outgroups.empty() && !oc.exhausted && oc.nextOgIdx < sp.outgroups.size()) {
-                    allOgDone = false;
-                    break;
+        if (!newGroups.empty() || !newlyReadyAncs.empty()) {
+            size_t curQueuedGroups = 0;
+            {
+                std::lock_guard<std::mutex> lk(dagMtx);
+                curQueuedGroups = alignQueue.size();
+            }
+            while (curQueuedGroups + newGroups.size() < nWorkers * 2u) {
+                const size_t minSplitQueries = (curQueuedGroups + newGroups.size() < sockets.size()) ? 2u : 4u;
+                size_t bestIdx = newGroups.size();
+                size_t bestCnt = minSplitQueries - 1u;
+                for (size_t gi = 0; gi < newGroups.size(); ++gi) {
+                    if (newGroups[gi].jobs.size() > bestCnt) {
+                        bestCnt = newGroups[gi].jobs.size();
+                        bestIdx = gi;
+                    }
                 }
-                if (oc.inFlight) {
-                    allOgDone = false;
-                    break;
+                if (bestIdx == newGroups.size()) break;
+                TargetBatchGroup orig = std::move(newGroups[bestIdx]);
+                TargetBatchGroup gA{orig.targetCacheKey, orig.genomeA, orig.chunkAIdx, orig.lzArgs,
+                                    orig.minTreeHeight, orig.minAncIdx, 0ULL, {}};
+                TargetBatchGroup gB{orig.targetCacheKey, orig.genomeA, orig.chunkAIdx, orig.lzArgs,
+                                    orig.minTreeHeight, orig.minAncIdx, 0ULL, {}};
+                for (size_t k = 0; k < orig.jobs.size(); ++k) {
+                    if ((k & 1u) == 0u) {
+                        gA.totalEstHits += orig.jobs[k].estHits;
+                        gA.jobs.push_back(std::move(orig.jobs[k]));
+                    } else {
+                        gB.totalEstHits += orig.jobs[k].estHits;
+                        gB.jobs.push_back(std::move(orig.jobs[k]));
+                    }
+                }
+                newGroups[bestIdx] = std::move(gA);
+                newGroups.push_back(std::move(gB));
+            }
+
+            if (!newGroups.empty()) {
+                std::lock_guard<std::mutex> lk(logMutex);
+                logProgress("Enqueued " + std::to_string(nNewJobs) + " chunk-pairs (" +
+                            std::to_string(newGroups.size()) + " target batches across " +
+                            std::to_string(nWorkers) + " NUMA socket workers)");
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(dagMtx);
+                for (auto &g : newGroups) alignQueue.push_back(std::move(g));
+                if (!newGroups.empty()) sortAlignQueueLocked();
+                for (size_t ai : newlyReadyAncs) readyAncQueue.push_back(ai);
+                dagCv.notify_all();
+            }
+        }
+    };
+
+    /* Called immediately when the final ChunkJob of a PairBatchOwner finishes (`remainingJobs == 0`):
+     * performs lock-free dechunk/trimIngroups extraction, then advances DAG state without wave barriers! */
+    auto handlePairOwnerCompletion = [&](const std::shared_ptr<PairBatchOwner> &ow) {
+        size_t totalLen = 0;
+        for (const auto &pc : ow->dechunkedPieces) totalLen += pc.size();
+        std::string combined;
+        combined.reserve(totalLen);
+        for (auto &pc : ow->dechunkedPieces) {
+            combined += pc;
+            pc.clear();
+        }
+        ow->dechunkedPieces.clear();
+
+        const auto &sp = plan.subproblemsPostOrder[ow->ancIdx];
+        std::string mappedToOrig;
+        std::string nextTrimSubFa;
+        bool        trimExhausted = false;
+
+        if (!ow->isIngroupPair && config.trimIngroups) {
+            mappedToOrig = combined;
+            for (size_t d = 0; d < ow->ogStage && !mappedToOrig.empty(); ++d) {
+                mappedToOrig = dechunkQueryOnlyMem(mappedToOrig, std::min(8, totalCores));
+            }
+            if (ow->ogStage + 1 < sp.outgroups.size()) {
+                const std::string &igName = sp.ingroups[ow->slotIdx];
+                fs::path trimDir = stageRoot / ("trim_ig_" + sp.eventName + "_" + igName + "_" + std::to_string(ow->ogStage + 1));
+                fs::create_directories(trimDir);
+                fs::path pafTmp = trimDir / "aln.paf";
+                writeBytesToFile(pafTmp.string(), combined.data(), combined.size());
+                SubprocResult bedRes = runSubprocess({
+                    bins.paffyBin, "to_bed",
+                    "--excludeAligned", "--binary",
+                    "--minSize", std::to_string(config.trimMinSize),
+                    "-i", pafTmp.string(),
+                    "--queryFastaFile", ow->queryFasta,
+                    "--logLevel", "CRITICAL"
+                });
+                fs::path bedTmp = trimDir / "unaligned.bed";
+                writeBytesToFile(bedTmp.string(), bedRes.stdoutBytes.data(), bedRes.stdoutBytes.size());
+                fs::path subFa = trimDir / "subseq.fa";
+                runSubprocess({
+                    bins.faffyBin, "extract",
+                    "-i", bedTmp.string(),
+                    ow->queryFasta,
+                    "--flank", std::to_string(config.trimFlanking),
+                    "--logLevel", "CRITICAL"
+                }, "", {}, nullptr, subFa.string());
+                fs::remove(pafTmp);
+                fs::remove(bedTmp);
+
+                if (fs::file_size(subFa) == 0) {
+                    trimExhausted = true;
+                } else {
+                    nextTrimSubFa = subFa.string();
                 }
             }
-            if (allOgDone) readyAncs.push_back(ai);
         }
 
-        if (readyAncs.empty()) {
-            throw std::runtime_error("Internal DAG deadlock: no runnable alignments or ancestors found");
-        }
-
-        auto estimateAncestorRamBytes = [&](size_t ai) -> uint64_t {
-            const auto &sp = plan.subproblemsPostOrder[ai];
-            uint64_t seqSum = 0;
-            for (const auto &ig : sp.ingroups) {
-                auto it = genomeFileBytes.find(ig);
-                if (it != genomeFileBytes.end()) seqSum += it->second;
-            }
-            for (const auto &og : sp.outgroups) {
-                auto it = genomeFileBytes.find(og);
-                if (it != genomeFileBytes.end()) seqSum += it->second;
-            }
-            return seqSum * 13ULL + (2ULL << 30);
-        };
-
-        bool runTwoConcurrent = false;
-        if (readyAncs.size() >= 2 && totalCores >= 8 && consCores >= 8) {
-            uint64_t availRam = queryMemAvailableBytes();
-            uint64_t needRam  = estimateAncestorRamBytes(readyAncs[0]) +
-                                estimateAncestorRamBytes(readyAncs[1]) +
-                                (16ULL << 30);
-            if (needRam <= availRam) {
-                runTwoConcurrent = true;
-            }
-        }
-
-        const size_t batchAncCount = runTwoConcurrent ? 2u : 1u;
-        std::vector<CpuSocketInfo> ancSlots(batchAncCount);
-        if (batchAncCount == 2u) {
-            if (sockets.size() >= 2) {
-                ancSlots[0] = sockets[0];
-                ancSlots[1] = sockets[1];
-                ancSlots[0].numThreads = std::max(1, std::min(ancSlots[0].numThreads, consCores / 2));
-                ancSlots[1].numThreads = std::max(1, std::min(ancSlots[1].numThreads, consCores - ancSlots[0].numThreads));
+        std::lock_guard<std::mutex> dlk(discoverMtx);
+        auto &st = ancStates[ow->ancIdx];
+        if (ow->isIngroupPair) {
+            st.ingroupPairPafs[ow->slotIdx] = std::move(combined);
+            st.ingroupPairDone[ow->slotIdx] = true;
+        } else {
+            auto &oc = st.ogChains[ow->slotIdx];
+            if (config.trimIngroups) {
+                oc.stageDechunkedPafs[ow->ogStage] = std::move(mappedToOrig);
+                oc.inFlight = false;
+                ++oc.nextOgIdx;
+                if (oc.nextOgIdx < sp.outgroups.size()) {
+                    if (trimExhausted) oc.exhausted = true;
+                    else               oc.curQueryFasta = std::move(nextTrimSubFa);
+                }
             } else {
-                ancSlots[0] = CpuSocketInfo{0, consCores / 2, {}};
-                ancSlots[1] = CpuSocketInfo{0, consCores - consCores / 2, {}};
+                oc.stageDechunkedPafs[ow->ogStage] = std::move(combined);
+                ++oc.completedOgCount;
+            }
+        }
+
+        const int midHelperThreads = std::max(1, std::min(8, totalCores / 4));
+        discoverAndEnqueueLocked(midHelperThreads);
+    };
+
+    auto runOneGroupOnSocket = [&](size_t workerIdx,
+                                   const TargetBatchGroup &grp,
+                                   const CpuSocketInfo &sock,
+                                   RcBpafBlock &tlsBpaf,
+                                   std::vector<uint8_t> &tlsWireFallback,
+                                   std::vector<std::shared_ptr<PairBatchOwner>> &completedOwners) {
+        /* Pin this coordinator thread to `sock.cpus` (or full-node `origAffinity`) so all child
+         * librc_lastz pthreads & rc_paffy_left_align_dechunk_bpaf std::threads stay strictly NUMA-local! */
+        if (!sock.cpus.empty()) {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            for (int c : sock.cpus) {
+                if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
+            }
+            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cs), &cs);
+        } else if (haveOrigAffinity) {
+            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(origAffinity), &origAffinity);
+        }
+
+        const RcPaffySeqMap *targetMap = (alignMode != RC_PAFFY_NO_ALIGN)
+                                             ? grp.genomeA->getOrBuildSeqMap(grp.chunkAIdx)
+                                             : nullptr;
+        const std::string &targetChunkFa = grp.genomeA->chunkFastas[grp.chunkAIdx];
+        const int paffyThreads = std::max(1, std::min(18, sock.numThreads));
+
+        if (workerIdx == 0) {
+            /* Direct 100% in-process execution on Socket 0 (with persistent target index reuse!) */
+            if (grp.targetCacheKey != worker0CachedKey || worker0CachedIdx == nullptr) {
+                if (worker0CachedIdx) {
+                    rc_lastz_target_index_destroy(worker0CachedIdx);
+                    worker0CachedIdx = nullptr;
+                }
+                std::vector<const char *> cargs;
+                cargs.reserve(grp.lzArgs.size() + 1);
+                cargs.push_back("--format=paf:wfmash");
+                for (const auto &s : grp.lzArgs) cargs.push_back(s.c_str());
+                worker0CachedIdx = rc_lastz_target_index_build(
+                    targetChunkFa.data(), targetChunkFa.size(),
+                    cargs.data(), static_cast<int>(cargs.size()), sock.numThreads);
+                if (!worker0CachedIdx) {
+                    worker0CachedKey.clear();
+                    throw std::runtime_error("rc_lastz_target_index_build failed on target " + grp.targetCacheKey);
+                }
+                worker0CachedKey = grp.targetCacheKey;
+            }
+
+            for (const ChunkJob &cj : grp.jobs) {
+                const std::string &queryChunkFa = cj.genomeB->chunkFastas[cj.chunkBIdx];
+                rc_bpaf_block_clear(&tlsBpaf);
+                int lrc = rc_lastz_align_bpaf(
+                    worker0CachedIdx, queryChunkFa.data(), queryChunkFa.size(), sock.numThreads, &tlsBpaf);
+                if (lrc != 0) {
+                    throw std::runtime_error("rc_lastz_align_bpaf failed (rc=" + std::to_string(lrc) + ")");
+                }
+
+                if (tlsBpaf.num_records > 0) {
+                    const bool sameChunk = (cj.genomeB.get() == grp.genomeA.get() && cj.chunkBIdx == grp.chunkAIdx);
+                    const RcPaffySeqMap *queryMap = (alignMode == RC_PAFFY_NO_ALIGN)
+                                                        ? nullptr
+                                                        : (sameChunk ? targetMap : cj.genomeB->getOrBuildSeqMap(cj.chunkBIdx));
+                    char *outBuf = nullptr;
+                    size_t outLen = 0;
+                    int prc = rc_paffy_left_align_dechunk_bpaf(
+                        &tlsBpaf, targetMap, queryMap, alignMode,
+                        /*dechunk_query=*/true, /*dechunk_target=*/true,
+                        paffyThreads, &outBuf, &outLen);
+                    if (prc != 0) {
+                        std::free(outBuf);
+                        throw std::runtime_error("rc_paffy_left_align_dechunk_bpaf failed (rc=" + std::to_string(prc) + ")");
+                    }
+                    std::string finalPaf;
+                    if (outBuf && outLen > 0) finalPaf.assign(outBuf, outLen);
+                    std::free(outBuf);
+                    cj.owner->dechunkedPieces[cj.pieceSlot] = std::move(finalPaf);
+                } else {
+                    cj.owner->dechunkedPieces[cj.pieceSlot].clear();
+                }
+
+                if (cj.owner->remainingJobs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    completedOwners.push_back(cj.owner);
+                }
             }
         } else {
-            ancSlots[0] = CpuSocketInfo{0, consCores, {}};
+            /* Persistent NUMA-pinned companion process on Socket >= 1 over zero-copy anonymous shared memory! */
+            NumaCompanionHandle &comp = companions[workerIdx];
+            {
+                CompanionReqHdr req{};
+                req.cmd        = kCompCmdSetTarget;
+                req.threads    = sock.numThreads;
+                req.payloadLen = targetChunkFa.size();
+                req.viaShm     = (targetChunkFa.size() <= comp.shmCap) ? 1u : 0u;
+                req.numArgs    = static_cast<uint32_t>(grp.lzArgs.size() + 1u);
+                req.keyLen     = grp.targetCacheKey.size();
+
+                if (req.viaShm && !targetChunkFa.empty()) {
+                    std::memcpy(comp.shmBuf, targetChunkFa.data(), targetChunkFa.size());
+                }
+                if (!writePipeExact(comp.sockFd, &req, sizeof(req)) ||
+                    (req.keyLen > 0 && !writePipeExact(comp.sockFd, grp.targetCacheKey.data(), grp.targetCacheKey.size()))) {
+                    throw std::runtime_error("Failed sending SetTarget to NUMA companion worker");
+                }
+                const std::string fmtArg = "--format=paf:wfmash";
+                uint32_t flen = static_cast<uint32_t>(fmtArg.size());
+                if (!writePipeExact(comp.sockFd, &flen, sizeof(flen)) ||
+                    !writePipeExact(comp.sockFd, fmtArg.data(), flen)) {
+                    throw std::runtime_error("Failed sending format arg to NUMA companion worker");
+                }
+                for (const auto &a : grp.lzArgs) {
+                    uint32_t alen = static_cast<uint32_t>(a.size());
+                    if (!writePipeExact(comp.sockFd, &alen, sizeof(alen)) ||
+                        (alen > 0 && !writePipeExact(comp.sockFd, a.data(), alen))) {
+                        throw std::runtime_error("Failed sending lastz arg to NUMA companion worker");
+                    }
+                }
+                if (!req.viaShm && !targetChunkFa.empty() &&
+                    !writePipeExact(comp.sockFd, targetChunkFa.data(), targetChunkFa.size())) {
+                    throw std::runtime_error("Failed streaming oversized target FASTA to NUMA companion worker");
+                }
+                int32_t ack = -1;
+                if (!readPipeExact(comp.sockFd, &ack, sizeof(ack)) || ack != 0) {
+                    throw std::runtime_error("NUMA companion rc_lastz_target_index_build failed on " + grp.targetCacheKey);
+                }
+            }
+
+            for (const ChunkJob &cj : grp.jobs) {
+                const std::string &queryChunkFa = cj.genomeB->chunkFastas[cj.chunkBIdx];
+                CompanionReqHdr req{};
+                req.cmd        = kCompCmdAlignQuery;
+                req.threads    = sock.numThreads;
+                req.payloadLen = queryChunkFa.size();
+                req.viaShm     = (queryChunkFa.size() <= comp.shmCap) ? 1u : 0u;
+                if (req.viaShm && !queryChunkFa.empty()) {
+                    std::memcpy(comp.shmBuf, queryChunkFa.data(), queryChunkFa.size());
+                }
+                if (!writePipeExact(comp.sockFd, &req, sizeof(req)) ||
+                    (!req.viaShm && !queryChunkFa.empty() &&
+                     !writePipeExact(comp.sockFd, queryChunkFa.data(), queryChunkFa.size()))) {
+                    throw std::runtime_error("Failed sending AlignQuery to NUMA companion worker");
+                }
+
+                CompanionBpafRespHdr resp{};
+                if (!readPipeExact(comp.sockFd, &resp, sizeof(resp)) || resp.status != 0) {
+                    throw std::runtime_error("NUMA companion rc_lastz_align_bpaf failed (rc=" +
+                                             std::to_string(resp.status) + ")");
+                }
+
+                if (resp.numRecords > 0) {
+                    uint8_t *wirePtr = comp.shmBuf;
+                    if (!resp.viaShm) {
+                        tlsWireFallback.resize(static_cast<size_t>(resp.totalWireSize));
+                        if (!readPipeExact(comp.sockFd, tlsWireFallback.data(), tlsWireFallback.size())) {
+                            throw std::runtime_error("Truncated oversized BPAF wire payload from NUMA companion");
+                        }
+                        wirePtr = tlsWireFallback.data();
+                    }
+                    RcBpafBlock view = viewBpafFromWire(resp, wirePtr);
+                    const bool sameChunk = (cj.genomeB.get() == grp.genomeA.get() && cj.chunkBIdx == grp.chunkAIdx);
+                    const RcPaffySeqMap *queryMap = (alignMode == RC_PAFFY_NO_ALIGN)
+                                                        ? nullptr
+                                                        : (sameChunk ? targetMap : cj.genomeB->getOrBuildSeqMap(cj.chunkBIdx));
+                    char *outBuf = nullptr;
+                    size_t outLen = 0;
+                    int prc = rc_paffy_left_align_dechunk_bpaf(
+                        &view, targetMap, queryMap, alignMode,
+                        /*dechunk_query=*/true, /*dechunk_target=*/true,
+                        paffyThreads, &outBuf, &outLen);
+                    if (prc != 0) {
+                        std::free(outBuf);
+                        throw std::runtime_error("rc_paffy_left_align_dechunk_bpaf failed (rc=" + std::to_string(prc) + ")");
+                    }
+                    std::string finalPaf;
+                    if (outBuf && outLen > 0) finalPaf.assign(outBuf, outLen);
+                    std::free(outBuf);
+                    cj.owner->dechunkedPieces[cj.pieceSlot] = std::move(finalPaf);
+                } else {
+                    cj.owner->dechunkedPieces[cj.pieceSlot].clear();
+                }
+
+                if (cj.owner->remainingJobs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    completedOwners.push_back(cj.owner);
+                }
+            }
+        }
+    };
+
+    auto estimateAncestorRamBytes = [&](size_t ai) -> uint64_t {
+        std::lock_guard<std::mutex> lk(dagMtx);
+        const auto &sp = plan.subproblemsPostOrder[ai];
+        uint64_t seqSum = 0;
+        for (const auto &ig : sp.ingroups) {
+            auto it = genomeFileBytes.find(ig);
+            if (it != genomeFileBytes.end()) seqSum += it->second;
+        }
+        for (const auto &og : sp.outgroups) {
+            auto it = genomeFileBytes.find(og);
+            if (it != genomeFileBytes.end()) seqSum += it->second;
+        }
+        return seqSum * 13ULL + (2ULL << 30);
+    };
+
+    auto buildOneAncestorFn = [&](size_t ai, const CpuSocketInfo &slot, bool pinnedSocket) -> double {
+        const auto &sp = plan.subproblemsPostOrder[ai];
+        auto &st = ancStates[ai];
+        const std::vector<int> *pinPtr = slot.cpus.empty() ? nullptr : &slot.cpus;
+        const int chainThreads = std::max(1, slot.numThreads);
+        const double tAnc0 = nowSec();
+        const size_t ordNum = launchedAncSeq.fetch_add(1) + 1;
+
+        {
+            std::lock_guard<std::mutex> lk(logMutex);
+            logProgress("Reconstructing ancestor " + sp.eventName + " (" +
+                        std::to_string(ordNum) + "/" + std::to_string(nAnc) +
+                        ", ingroups=" + std::to_string(sp.ingroups.size()) +
+                        ", outgroups=" + std::to_string(sp.outgroups.size()) +
+                        ", consCores=" + std::to_string(slot.numThreads) +
+                        (pinnedSocket ? (", socket=" + std::to_string(slot.nodeId)) : "") + ")...");
         }
 
-        std::mutex chainOmpMutex;
-        std::mutex logMutex;
-
-        auto buildOneAncestorFn = [&](size_t slotIdx, size_t ai, double *outElapsed) {
-            const auto &sp = plan.subproblemsPostOrder[ai];
-            auto &st = ancStates[ai];
-            const CpuSocketInfo &slot = ancSlots[slotIdx];
-            const std::vector<int> *pinPtr = slot.cpus.empty() ? nullptr : &slot.cpus;
-            const double tAnc0 = nowSec();
-
-            {
-                std::lock_guard<std::mutex> lk(logMutex);
-                logProgress("Reconstructing ancestor " + sp.eventName + " (" +
-                            std::to_string(completedAncestors + slotIdx + 1) + "/" + std::to_string(nAnc) +
-                            ", ingroups=" + std::to_string(sp.ingroups.size()) +
-                            ", outgroups=" + std::to_string(sp.outgroups.size()) +
-                            ", consCores=" + std::to_string(slot.numThreads) +
-                            (batchAncCount == 2u ? (", socket=" + std::to_string(slot.nodeId)) : "") + ")...");
-            }
-
-            /* Finalize per-ingroup outgroup PAFs (invert if trimIngroups=1) */
-            std::vector<std::string> ogPafBuffers;
-            for (auto &oc : st.ogChains) {
-                if (oc.stageDechunkedPafs.empty()) continue;
-                size_t sz = 0;
-                for (const auto &s : oc.stageDechunkedPafs) sz += s.size();
-                std::string mergedOg;
-                mergedOg.reserve(sz);
-                for (auto &s : oc.stageDechunkedPafs) {
-                    mergedOg += s;
-                    s.clear();
-                }
+        /* Finalize per-ingroup outgroup PAFs (invert if trimIngroups=1) */
+        std::vector<std::string> ogPafBuffers;
+        for (auto &oc : st.ogChains) {
+            size_t sz = 0;
+            for (const auto &s : oc.stageDechunkedPafs) sz += s.size();
+            if (sz == 0) {
                 oc.stageDechunkedPafs.clear();
-                if (config.trimIngroups && !mergedOg.empty()) {
-                    mergedOg = runSubprocess({bins.paffyBin, "invert"}, "", {}, &mergedOg, "", false, true, pinPtr).stdoutBytes;
-                }
-                ogPafBuffers.push_back(std::move(mergedOg));
+                continue;
             }
+            std::string mergedOg;
+            mergedOg.reserve(sz);
+            for (auto &s : oc.stageDechunkedPafs) {
+                mergedOg += s;
+                s.clear();
+            }
+            oc.stageDechunkedPafs.clear();
+            if (config.trimIngroups && !mergedOg.empty()) {
+                mergedOg = runSubprocess({bins.paffyBin, "invert"}, "", {}, &mergedOg, "", false, true, pinPtr).stdoutBytes;
+            }
+            ogPafBuffers.push_back(std::move(mergedOg));
+        }
 
-            /* Run chaining (`chain_alignments_splitting_ingroups_and_outgroups` or `chain_alignments`).
-             * Serialize the brief (~2s) OpenMP chaining step at full totalCores to avoid nested libgomp pools! */
-            fs::path ancDir = stageRoot / ("anc_" + sp.eventName);
-            fs::create_directories(ancDir);
+        fs::path ancDir = stageRoot / ("anc_" + sp.eventName);
+        fs::create_directories(ancDir);
 
-            std::string chainedFinalPaf;
-            const bool pairSecs = config.useMultifurcationPairSecondaries(sp.ingroups.size()) &&
-                                  !config.outputSecondaryAlignments;
+        std::string chainedFinalPaf;
+        const bool pairSecs = config.useMultifurcationPairSecondaries(sp.ingroups.size()) &&
+                              !config.outputSecondaryAlignments;
 
-            {
-                std::lock_guard<std::mutex> ompLk(chainOmpMutex);
-                if (config.pickIngroupPrimarySeparately) {
-                    std::vector<std::string> pairSecondaryBufs;
-                    if (pairSecs) {
-                        std::vector<size_t> order(sp.ingroupPairs.size());
-                        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-                        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                            if (sp.ingroupPairs[a].distance != sp.ingroupPairs[b].distance) {
-                                return sp.ingroupPairs[a].distance < sp.ingroupPairs[b].distance;
-                            }
-                            std::string na = sp.eventName + "-" + sp.ingroupPairs[a].eventA + "_vs_" + sp.ingroupPairs[a].eventB;
-                            std::string nb = sp.eventName + "-" + sp.ingroupPairs[b].eventA + "_vs_" + sp.ingroupPairs[b].eventB;
-                            return na < nb;
-                        });
-                        for (size_t idx : order) {
-                            pairSecondaryBufs.push_back(runChainAlignmentsGroup(
-                                {st.ingroupPairPafs[idx]}, true, config, bins, ancDir,
-                                "pairsec_" + std::to_string(idx), totalCores));
+        {
+            std::lock_guard<std::mutex> ompLk(chainOmpMutex);
+            if (config.pickIngroupPrimarySeparately) {
+                std::vector<std::string> pairSecondaryBufs;
+                if (pairSecs) {
+                    std::vector<size_t> order(sp.ingroupPairs.size());
+                    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+                    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                        if (sp.ingroupPairs[a].distance != sp.ingroupPairs[b].distance) {
+                            return sp.ingroupPairs[a].distance < sp.ingroupPairs[b].distance;
+                        }
+                        std::string na = sp.eventName + "-" + sp.ingroupPairs[a].eventA + "_vs_" + sp.ingroupPairs[a].eventB;
+                        std::string nb = sp.eventName + "-" + sp.ingroupPairs[b].eventA + "_vs_" + sp.ingroupPairs[b].eventB;
+                        return na < nb;
+                    });
+                    for (size_t idx : order) {
+                        pairSecondaryBufs.push_back(runChainAlignmentsGroup(
+                            {st.ingroupPairPafs[idx]}, true, config, bins, ancDir,
+                            "pairsec_" + std::to_string(idx), chainThreads));
+                    }
+                }
+
+                std::string chainedIg = runChainAlignmentsGroup(
+                    st.ingroupPairPafs, /*includeInverted=*/true, config, bins, ancDir, "ig", chainThreads);
+                std::string chainedOg = runChainAlignmentsGroup(
+                    ogPafBuffers, /*includeInverted=*/false, config, bins, ancDir, "og", chainThreads);
+
+                for (auto &s : st.ingroupPairPafs) { s.clear(); s.shrink_to_fit(); }
+                ogPafBuffers.clear();
+
+                chainedFinalPaf.reserve(chainedIg.size() + chainedOg.size());
+                chainedFinalPaf += chainedIg;
+                chainedFinalPaf += chainedOg;
+                chainedIg.clear();
+                chainedOg.clear();
+
+                if (!pairSecondaryBufs.empty()) {
+                    std::unordered_set<std::string> seenKeys;
+                    {
+                        const char *p = chainedFinalPaf.data();
+                        const char *end = p + chainedFinalPaf.size();
+                        while (p < end) {
+                            const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                            const char *le = nl ? nl : end;
+                            if (le > p) seenKeys.insert(extractPafDedupeKey(p, static_cast<size_t>(le - p)));
+                            p = nl ? (nl + 1) : end;
                         }
                     }
+                    for (const auto &secBuf : pairSecondaryBufs) {
+                        const char *p = secBuf.data();
+                        const char *end = p + secBuf.size();
+                        while (p < end) {
+                            const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                            const char *le = nl ? nl : end;
+                            size_t len = static_cast<size_t>(le - p);
+                            if (len > 0 && seenKeys.insert(extractPafDedupeKey(p, len)).second) {
+                                std::string ln(p, len);
+                                size_t tpPos = ln.find("\ttp:A:");
+                                if (tpPos != std::string::npos && tpPos + 6 < ln.size()) {
+                                    ln[tpPos + 6] = 'S';
+                                } else {
+                                    ln += "\ttp:A:S";
+                                }
+                                ln.push_back('\n');
+                                chainedFinalPaf += ln;
+                            }
+                            p = nl ? (nl + 1) : end;
+                        }
+                    }
+                }
+            } else {
+                std::vector<std::string> allBufs = std::move(st.ingroupPairPafs);
+                for (auto &b : ogPafBuffers) allBufs.push_back(std::move(b));
+                chainedFinalPaf = runChainAlignmentsGroup(
+                    allBufs, /*includeInverted=*/true, config, bins, ancDir, "all", chainThreads);
+            }
+        }
 
-                    std::string chainedIg = runChainAlignmentsGroup(
-                        st.ingroupPairPafs, /*includeInverted=*/true, config, bins, ancDir, "ig", totalCores);
-                    std::string chainedOg = runChainAlignmentsGroup(
-                        ogPafBuffers, /*includeInverted=*/false, config, bins, ancDir, "og", totalCores);
+        std::unordered_map<std::string, std::string> subSeqMap;
+        {
+            std::lock_guard<std::mutex> lk(dagMtx);
+            for (const auto &ig : sp.ingroups) subSeqMap[ig] = readyFasta.at(ig);
+            for (const auto &og : sp.outgroups) subSeqMap[og] = readyFasta.at(og);
+        }
 
-                    for (auto &s : st.ingroupPairPafs) { s.clear(); s.shrink_to_fit(); }
-                    ogPafBuffers.clear();
+        if (!sp.outgroups.empty() && config.trimOutgroups) {
+            fs::path untrimmedPaf = ancDir / "untrimmed.paf";
+            writeBytesToFile(untrimmedPaf.string(), chainedFinalPaf.data(), chainedFinalPaf.size());
+            chainedFinalPaf.clear();
 
-                    chainedFinalPaf.reserve(chainedIg.size() + chainedOg.size());
-                    chainedFinalPaf += chainedIg;
-                    chainedFinalPaf += chainedOg;
-                    chainedIg.clear();
-                    chainedOg.clear();
+            fs::path covBed = ancDir / "og_cov.bed";
+            runSubprocess({
+                bins.paffyBin, "to_bed",
+                "--binary", "--excludeUnaligned", "--includeInverted",
+                "-i", untrimmedPaf.string(),
+                "--logLevel", "CRITICAL"
+            }, "", {}, nullptr, covBed.string(), false, true, pinPtr);
 
-                    if (!pairSecondaryBufs.empty()) {
-                        std::unordered_set<std::string> seenKeys;
-                        {
-                            const char *p = chainedFinalPaf.data();
-                            const char *end = p + chainedFinalPaf.size();
-                            while (p < end) {
-                                const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
-                                const char *le = nl ? nl : end;
-                                if (le > p) seenKeys.insert(extractPafDedupeKey(p, static_cast<size_t>(le - p)));
-                                p = nl ? (nl + 1) : end;
+            std::vector<std::string> trimmedOgFiles;
+            for (size_t oi = 0; oi < sp.outgroups.size(); ++oi) {
+                const std::string &ogName = sp.outgroups[oi];
+                fs::path tOg = ancDir / ("og_" + std::to_string(oi) + ".trim.fa");
+                runSubprocess({
+                    bins.faffyBin, "extract",
+                    "-i", covBed.string(),
+                    subSeqMap.at(ogName),
+                    "--skipMissing", "--minSize", "1",
+                    "--flank", std::to_string(config.trimOutgroupFlanking),
+                    "--logLevel", "CRITICAL"
+                }, "", {}, nullptr, tOg.string(), false, true, pinPtr);
+                subSeqMap[ogName] = tOg.string();
+                trimmedOgFiles.push_back(tOg.string());
+            }
+
+            std::vector<std::string> upCmd = {
+                bins.paffyBin, "upconvert",
+                "-i", untrimmedPaf.string(),
+                "--logLevel", "CRITICAL"
+            };
+            upCmd.insert(upCmd.end(), trimmedOgFiles.begin(), trimmedOgFiles.end());
+            chainedFinalPaf = runSubprocess(upCmd, "", {}, nullptr, "", false, true, pinPtr).stdoutBytes;
+            fs::remove(untrimmedPaf);
+            fs::remove(covBed);
+        }
+
+        fs::path primPaf = ancDir / (sp.eventName + "_primary.paf");
+        fs::path secPaf  = ancDir / (sp.eventName + "_secondary.paf");
+        fs::path conPaf  = ancDir / (sp.eventName + "_constraint.paf");
+        const bool useSec = config.outputSecondaryAlignments ||
+                            config.useMultifurcationPairSecondaries(sp.ingroups.size());
+        bool hasConstraints = false;
+        {
+            FILE *fpPrim = std::fopen(primPaf.c_str(), "wb");
+            FILE *fpSec  = useSec ? std::fopen(secPaf.c_str(), "wb") : nullptr;
+            FILE *fpCon  = nullptr;
+
+            const char *p = chainedFinalPaf.data();
+            const char *end = p + chainedFinalPaf.size();
+            while (p < end) {
+                const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                const char *le = nl ? (nl + 1) : end;
+                size_t len = static_cast<size_t>(le - p);
+                std::string_view sv(p, len);
+
+                bool isSec = (sv.find("tp:A:S") != std::string_view::npos);
+                bool isCon = (sv.find("\tct:i:1\t") != std::string_view::npos ||
+                              sv.find("\tct:i:1\n") != std::string_view::npos ||
+                              sv.find("\tct:i:1\r") != std::string_view::npos);
+                if (isCon) {
+                    if (!fpCon) fpCon = std::fopen(conPaf.c_str(), "wb");
+                    std::fwrite(p, 1, len, fpCon);
+                    hasConstraints = true;
+                } else if (isSec) {
+                    if (fpSec) std::fwrite(p, 1, len, fpSec);
+                } else {
+                    std::fwrite(p, 1, len, fpPrim);
+                }
+                p = le;
+            }
+            std::fclose(fpPrim);
+            if (fpSec) std::fclose(fpSec);
+            if (fpCon) std::fclose(fpCon);
+        }
+        chainedFinalPaf.clear();
+        chainedFinalPaf.shrink_to_fit();
+
+        uint64_t maxGBytes = 0;
+        for (const auto &kv : subSeqMap) {
+            std::error_code ec;
+            uint64_t b = fs::file_size(kv.second, ec);
+            if (b > maxGBytes) maxGBytes = b;
+        }
+        fs::path ancCfg = ancDir / (sp.eventName + ".config.xml");
+        std::string cfgXml = config.buildAncestorConfigXml(
+            static_cast<int>(sp.ingroups.size()), sp.ingroupMaxTwoBranchDivergence, maxGBytes);
+        writeBytesToFile(ancCfg.string(), cfgXml.data(), cfgXml.size());
+
+        fs::path ancSeqFile = ancDir / (sp.eventName + ".seqfile");
+        {
+            std::ostringstream sfs;
+            sfs << sp.scaledSpanningNewick << "\n";
+            for (const auto &ig : sp.ingroups) sfs << ig << "\t" << subSeqMap.at(ig) << "\n";
+            for (const auto &og : sp.outgroups) sfs << og << "\t" << subSeqMap.at(og) << "\n";
+            std::string sfText = sfs.str();
+            writeBytesToFile(ancSeqFile.string(), sfText.data(), sfText.size());
+        }
+
+        st.c2hPath   = stageRoot / "hal_parts" / (sp.eventName + ".c2h");
+        st.c2hFaPath = stageRoot / "hal_parts" / (sp.eventName + ".c2h.fa");
+        st.refFaPath = stageRoot / "refs" / (sp.eventName + ".ref.fa");
+        st.halNwPath = stageRoot / "hal_parts" / (sp.eventName + ".nw");
+        fs::create_directories(st.c2hPath.parent_path());
+        fs::create_directories(st.refFaPath.parent_path());
+        writeBytesToFile(st.halNwPath.string(),
+                         sp.unscaledHalSubtreeNewick.data(), sp.unscaledHalSubtreeNewick.size());
+
+        std::string ogSpaceSep;
+        for (size_t i = 0; i < sp.outgroups.size(); ++i) {
+            if (i > 0) ogSpaceSep.push_back(' ');
+            ogSpaceSep += sp.outgroups[i];
+        }
+
+        std::vector<std::string> consCmd = {
+            bins.consolidatedBin,
+            "--seqFile", ancSeqFile.string(),
+            "--logLevel", "CRITICAL",
+            "--alignments", primPaf.string(),
+            "--params", ancCfg.string(),
+            "--outputFile", st.c2hPath.string(),
+            "--outputHalFastaFile", st.c2hFaPath.string(),
+            "--outputReferenceFile", st.refFaPath.string(),
+            "--outgroupEvents", ogSpaceSep,
+            "--referenceEvent", sp.eventName,
+            "--threads", std::to_string(slot.numThreads)
+        };
+        if (useSec) {
+            consCmd.push_back("--secondaryAlignments");
+            consCmd.push_back(secPaf.string());
+        }
+        if (hasConstraints) {
+            consCmd.push_back("--constraintAlignments");
+            consCmd.push_back(conPaf.string());
+        }
+
+        runSubprocess(consCmd, ancDir.string(), {}, nullptr, "", false, true, pinPtr);
+        fs::remove_all(ancDir);
+        return nowSec() - tAnc0;
+    };
+
+    /* Seed initial Wave-0 alignments across all leaf genomes at full totalCores */
+    {
+        std::lock_guard<std::mutex> dlk(discoverMtx);
+        discoverAndEnqueueLocked(totalCores);
+    }
+
+    /* Launch persistent NUMA alignment workers */
+    std::vector<std::thread> alignWorkers;
+    alignWorkers.reserve(nWorkers);
+    for (size_t s = 0; s < nWorkers; ++s) {
+        alignWorkers.emplace_back([&, s]() {
+            RcBpafBlock tlsBpaf;
+            rc_bpaf_block_init(&tlsBpaf);
+            struct BpafGuard {
+                RcBpafBlock &b;
+                ~BpafGuard() { rc_bpaf_block_free(&b); }
+            } bGuard{tlsBpaf};
+            std::vector<uint8_t> tlsWireFallback;
+
+            for (;;) {
+                TargetBatchGroup grp;
+                CpuSocketInfo runSock = execSockets[s];
+                bool useFullNode = false;
+                {
+                    std::unique_lock<std::mutex> lk(dagMtx);
+                    const size_t myPhys = workerPhysSock[s];
+                    dagCv.wait(lk, [&]() {
+                        if (!fatalErr.empty() || completedAncestors >= nAnc) return true;
+                        if (fullNodeConsBusy || fullNodeAlignBusy || physSockConsReserved[myPhys]) return false;
+                        return !alignQueue.empty();
+                    });
+                    if (!fatalErr.empty() || completedAncestors >= nAnc) return;
+
+                    /* Prefer a queued batch matching this worker's warm NUMA target index within the active tree height! */
+                    size_t pickIdx = alignQueue.size() - 1u;
+                    const size_t topH = alignQueue.back().minTreeHeight;
+                    if (!workerWarmTargetKey[s].empty()) {
+                        for (size_t qi = alignQueue.size(); qi > 0; ) {
+                            --qi;
+                            if (alignQueue[qi].minTreeHeight != topH) break;
+                            if (alignQueue[qi].targetCacheKey == workerWarmTargetKey[s]) {
+                                pickIdx = qi;
+                                break;
                             }
                         }
-                        for (const auto &secBuf : pairSecondaryBufs) {
-                            const char *p = secBuf.data();
-                            const char *end = p + secBuf.size();
-                            while (p < end) {
-                                const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
-                                const char *le = nl ? nl : end;
-                                size_t len = static_cast<size_t>(le - p);
-                                if (len > 0 && seenKeys.insert(extractPafDedupeKey(p, len)).second) {
-                                    std::string ln(p, len);
-                                    size_t tpPos = ln.find("\ttp:A:");
-                                    if (tpPos != std::string::npos && tpPos + 6 < ln.size()) {
-                                        ln[tpPos + 6] = 'S';
-                                    } else {
-                                        ln += "\ttp:A:S";
-                                    }
-                                    ln.push_back('\n');
-                                    chainedFinalPaf += ln;
+                    }
+                    grp = std::move(alignQueue[pickIdx]);
+                    alignQueue.erase(alignQueue.begin() + static_cast<std::ptrdiff_t>(pickIdx));
+                    workerWarmTargetKey[s] = grp.targetCacheKey;
+
+                    if (nWorkers == 1 && inFlightConsCount > 0 && totalCores >= 4) {
+                        runSock.numThreads = std::max(1, totalCores / 2);
+                        runSock.cpus.clear();
+                    }
+                    workerAlignBusy[s] = true;
+                    ++inFlightAlignCount;
+                    ++activePostproc;
+                }
+
+                std::vector<std::shared_ptr<PairBatchOwner>> completedOwners;
+                try {
+                    runOneGroupOnSocket(s, grp, runSock, tlsBpaf, tlsWireFallback, completedOwners);
+                } catch (const std::exception &e) {
+                    std::lock_guard<std::mutex> lk(dagMtx);
+                    if (fatalErr.empty()) fatalErr = e.what();
+                }
+
+                /* Release alignment core lease before cascading owner completions so newly ready ancestors see 0 active aligners! */
+                {
+                    std::lock_guard<std::mutex> lk(dagMtx);
+                    workerAlignBusy[s] = false;
+                    if (useFullNode) fullNodeAlignBusy = false;
+                    --inFlightAlignCount;
+                    dagCv.notify_all();
+                }
+
+                if (!completedOwners.empty()) {
+                    try {
+                        for (const auto &doneOw : completedOwners) {
+                            handlePairOwnerCompletion(doneOw);
+                        }
+                    } catch (const std::exception &e) {
+                        std::lock_guard<std::mutex> lk(dagMtx);
+                        if (fatalErr.empty()) fatalErr = e.what();
+                    }
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(dagMtx);
+                    --activePostproc;
+                    dagCv.notify_all();
+                }
+            }
+        });
+    }
+
+    /* Async ancestor reconstruction launcher: immediately publishes readyFasta & cascades parent alignments! */
+    std::vector<std::thread> consWorkerThreads;
+    auto spawnAsyncAncestor = [&](size_t ai, CpuSocketInfo slot, int reservedPhysSock, bool isFullNode) {
+        ++inFlightConsCount;
+        ++activePostproc;
+        if (isFullNode) fullNodeConsBusy = true;
+        if (reservedPhysSock >= 0) physSockConsReserved[static_cast<size_t>(reservedPhysSock)] = true;
+
+        consWorkerThreads.emplace_back([&, ai, slot, reservedPhysSock, isFullNode]() {
+            double elapsed = 0.0;
+            bool ok = false;
+            try {
+                elapsed = buildOneAncestorFn(ai, slot, reservedPhysSock >= 0 && !isFullNode);
+                ok = true;
+            } catch (const std::exception &e) {
+                std::lock_guard<std::mutex> lk(dagMtx);
+                if (fatalErr.empty()) fatalErr = e.what();
+            }
+
+            if (ok) {
+                try {
+                    const auto &sp = plan.subproblemsPostOrder[ai];
+                    auto &st = ancStates[ai];
+                    const uint64_t refBytes = fs::file_size(st.refFaPath);
+                    size_t doneNow = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(dagMtx);
+                        readyFasta[sp.eventName]      = st.refFaPath.string();
+                        genomeFileBytes[sp.eventName] = refBytes;
+                        st.consolidatedDone           = true;
+                        doneNow                       = ++completedAncestors;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(logMutex);
+                        logProgress("Ancestor " + sp.eventName + " (" + std::to_string(doneNow) + "/" +
+                                    std::to_string(nAnc) + ") completed in " + std::to_string(elapsed) + "s");
+                    }
+                    {
+                        std::lock_guard<std::mutex> dlk(discoverMtx);
+                        const int midThreads = std::max(1, std::min(16, slot.numThreads));
+                        discoverAndEnqueueLocked(midThreads);
+                    }
+                } catch (const std::exception &e) {
+                    std::lock_guard<std::mutex> lk(dagMtx);
+                    if (fatalErr.empty()) fatalErr = e.what();
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(dagMtx);
+                if (isFullNode) fullNodeConsBusy = false;
+                if (reservedPhysSock >= 0) physSockConsReserved[static_cast<size_t>(reservedPhysSock)] = false;
+                --inFlightConsCount;
+                --activePostproc;
+                dagCv.notify_all();
+            }
+        });
+    };
+
+    /* Event-driven coordinator loop: dispatches ready ancestors concurrently with lastz or across sibling sockets */
+    {
+        std::unique_lock<std::mutex> lk(dagMtx);
+        while (fatalErr.empty() && completedAncestors < nAnc) {
+            bool launchedAny = false;
+
+            if (!readyAncQueue.empty() && !fullNodeConsBusy && !fullNodeAlignBusy) {
+                const bool alignActive = !alignQueue.empty() || inFlightAlignCount > 0;
+
+                if (alignActive) {
+                    /* Overlap 1 ready ancestor with active lastz alignment when >=4 cores & sufficient RAM */
+                    if (inFlightConsCount == 0 && totalCores >= 4 && consCores >= 2) {
+                        size_t candAi = readyAncQueue.front();
+                        lk.unlock();
+                        uint64_t needRam  = estimateAncestorRamBytes(candAi) + (10ULL << 30);
+                        uint64_t availRam = queryMemAvailableBytes();
+                        lk.lock();
+
+                        if (fatalErr.empty() && !readyAncQueue.empty() && readyAncQueue.front() == candAi &&
+                            inFlightConsCount == 0 && !fullNodeAlignBusy && needRam <= availRam) {
+                            if (nPhysSocks >= 2 && !sockets.empty()) {
+                                const size_t consPs = nPhysSocks - 1;
+                                physSockConsReserved[consPs] = true;
+                                dagCv.wait(lk, [&]() {
+                                    return !fatalErr.empty() || !anyAlignBusyOnPhysSockLocked(consPs);
+                                });
+                                if (!fatalErr.empty()) break;
+                                if (!readyAncQueue.empty()) {
+                                    size_t ai = readyAncQueue.front();
+                                    readyAncQueue.pop_front();
+                                    CpuSocketInfo slot = sockets[consPs];
+                                    slot.numThreads = std::max(1, std::min(slot.numThreads, std::max(1, consCores / 2)));
+                                    spawnAsyncAncestor(ai, slot, static_cast<int>(consPs), false);
+                                    launchedAny = true;
+                                } else {
+                                    physSockConsReserved[consPs] = false;
                                 }
-                                p = nl ? (nl + 1) : end;
+                            } else {
+                                size_t ai = readyAncQueue.front();
+                                readyAncQueue.pop_front();
+                                CpuSocketInfo slot{0, std::max(1, consCores / 2), {}};
+                                spawnAsyncAncestor(ai, slot, -1, false);
+                                launchedAny = true;
                             }
                         }
                     }
                 } else {
-                    std::vector<std::string> allBufs = std::move(st.ingroupPairPafs);
-                    for (auto &b : ogPafBuffers) allBufs.push_back(std::move(b));
-                    chainedFinalPaf = runChainAlignmentsGroup(
-                        allBufs, /*includeInverted=*/true, config, bins, ancDir, "all", totalCores);
-                }
-            }
+                    /* No lastz work queued or running: run 2 concurrent sibling ancestors across sockets or 1 full-node! */
+                    if (inFlightConsCount == 0) {
+                        bool canRunTwo = false;
+                        if (readyAncQueue.size() >= 2 && totalCores >= 8 && consCores >= 8) {
+                            size_t a0 = readyAncQueue[0];
+                            size_t a1 = readyAncQueue[1];
+                            lk.unlock();
+                            uint64_t needRam  = estimateAncestorRamBytes(a0) + estimateAncestorRamBytes(a1) + (16ULL << 30);
+                            uint64_t availRam = queryMemAvailableBytes();
+                            lk.lock();
+                            if (needRam <= availRam && readyAncQueue.size() >= 2 &&
+                                inFlightConsCount == 0 && alignQueue.empty() && inFlightAlignCount == 0) {
+                                canRunTwo = true;
+                            }
+                        }
 
-            std::unordered_map<std::string, std::string> subSeqMap;
-            for (const auto &ig : sp.ingroups) subSeqMap[ig] = readyFasta.at(ig);
-            for (const auto &og : sp.outgroups) subSeqMap[og] = readyFasta.at(og);
+                        if (!fatalErr.empty()) break;
 
-            if (!sp.outgroups.empty() && config.trimOutgroups) {
-                fs::path untrimmedPaf = ancDir / "untrimmed.paf";
-                writeBytesToFile(untrimmedPaf.string(), chainedFinalPaf.data(), chainedFinalPaf.size());
-                chainedFinalPaf.clear();
-
-                fs::path covBed = ancDir / "og_cov.bed";
-                runSubprocess({
-                    bins.paffyBin, "to_bed",
-                    "--binary", "--excludeUnaligned", "--includeInverted",
-                    "-i", untrimmedPaf.string(),
-                    "--logLevel", "CRITICAL"
-                }, "", {}, nullptr, covBed.string(), false, true, pinPtr);
-
-                std::vector<std::string> trimmedOgFiles;
-                for (size_t oi = 0; oi < sp.outgroups.size(); ++oi) {
-                    const std::string &ogName = sp.outgroups[oi];
-                    fs::path tOg = ancDir / ("og_" + std::to_string(oi) + ".trim.fa");
-                    runSubprocess({
-                        bins.faffyBin, "extract",
-                        "-i", covBed.string(),
-                        subSeqMap.at(ogName),
-                        "--skipMissing", "--minSize", "1",
-                        "--flank", std::to_string(config.trimOutgroupFlanking),
-                        "--logLevel", "CRITICAL"
-                    }, "", {}, nullptr, tOg.string(), false, true, pinPtr);
-                    subSeqMap[ogName] = tOg.string();
-                    trimmedOgFiles.push_back(tOg.string());
-                }
-
-                std::vector<std::string> upCmd = {
-                    bins.paffyBin, "upconvert",
-                    "-i", untrimmedPaf.string(),
-                    "--logLevel", "CRITICAL"
-                };
-                upCmd.insert(upCmd.end(), trimmedOgFiles.begin(), trimmedOgFiles.end());
-                chainedFinalPaf = runSubprocess(upCmd, "", {}, nullptr, "", false, true, pinPtr).stdoutBytes;
-                fs::remove(untrimmedPaf);
-                fs::remove(covBed);
-            }
-
-            fs::path primPaf = ancDir / (sp.eventName + "_primary.paf");
-            fs::path secPaf  = ancDir / (sp.eventName + "_secondary.paf");
-            fs::path conPaf  = ancDir / (sp.eventName + "_constraint.paf");
-            const bool useSec = config.outputSecondaryAlignments ||
-                                config.useMultifurcationPairSecondaries(sp.ingroups.size());
-            bool hasConstraints = false;
-            {
-                FILE *fpPrim = std::fopen(primPaf.c_str(), "wb");
-                FILE *fpSec  = useSec ? std::fopen(secPaf.c_str(), "wb") : nullptr;
-                FILE *fpCon  = nullptr;
-
-                const char *p = chainedFinalPaf.data();
-                const char *end = p + chainedFinalPaf.size();
-                while (p < end) {
-                    const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
-                    const char *le = nl ? (nl + 1) : end;
-                    size_t len = static_cast<size_t>(le - p);
-                    std::string_view sv(p, len);
-
-                    bool isSec = (sv.find("tp:A:S") != std::string_view::npos);
-                    bool isCon = (sv.find("\tct:i:1\t") != std::string_view::npos ||
-                                  sv.find("\tct:i:1\n") != std::string_view::npos ||
-                                  sv.find("\tct:i:1\r") != std::string_view::npos);
-                    if (isCon) {
-                        if (!fpCon) fpCon = std::fopen(conPaf.c_str(), "wb");
-                        std::fwrite(p, 1, len, fpCon);
-                        hasConstraints = true;
-                    } else if (isSec) {
-                        if (fpSec) std::fwrite(p, 1, len, fpSec);
-                    } else {
-                        std::fwrite(p, 1, len, fpPrim);
+                        if (canRunTwo) {
+                            size_t a0 = readyAncQueue.front(); readyAncQueue.pop_front();
+                            size_t a1 = readyAncQueue.front(); readyAncQueue.pop_front();
+                            if (nPhysSocks >= 2 && sockets.size() >= 2) {
+                                CpuSocketInfo s0 = sockets[0];
+                                CpuSocketInfo s1 = sockets[nPhysSocks - 1];
+                                s0.numThreads = std::max(1, std::min(s0.numThreads, consCores / 2));
+                                s1.numThreads = std::max(1, std::min(s1.numThreads, consCores - s0.numThreads));
+                                spawnAsyncAncestor(a0, s0, 0, false);
+                                spawnAsyncAncestor(a1, s1, static_cast<int>(nPhysSocks - 1), false);
+                            } else {
+                                CpuSocketInfo s0{0, std::max(1, consCores / 2), {}};
+                                CpuSocketInfo s1{0, std::max(1, consCores - consCores / 2), {}};
+                                spawnAsyncAncestor(a0, s0, -1, false);
+                                spawnAsyncAncestor(a1, s1, -1, false);
+                            }
+                            launchedAny = true;
+                        } else if (!readyAncQueue.empty() && inFlightConsCount == 0 &&
+                                   alignQueue.empty() && inFlightAlignCount == 0) {
+                            size_t a0 = readyAncQueue.front();
+                            readyAncQueue.pop_front();
+                            CpuSocketInfo fullSlot{0, std::max(1, consCores), {}};
+                            spawnAsyncAncestor(a0, fullSlot, -1, true);
+                            launchedAny = true;
+                        }
+                    } else if (inFlightConsCount == 1 && nPhysSocks >= 2 && !sockets.empty() &&
+                               totalCores >= 8 && consCores >= 8) {
+                        /* One physical socket is already reconstructing an ancestor and a second physical socket is free! */
+                        int freePs = -1;
+                        for (size_t ps = 0; ps < nPhysSocks; ++ps) {
+                            if (!physSockConsReserved[ps] && !anyAlignBusyOnPhysSockLocked(ps)) {
+                                freePs = static_cast<int>(ps);
+                                break;
+                            }
+                        }
+                        if (freePs >= 0) {
+                            size_t candAi = readyAncQueue.front();
+                            lk.unlock();
+                            uint64_t needRam  = estimateAncestorRamBytes(candAi) + (16ULL << 30);
+                            uint64_t availRam = queryMemAvailableBytes();
+                            lk.lock();
+                            if (fatalErr.empty() && !readyAncQueue.empty() && readyAncQueue.front() == candAi &&
+                                !fullNodeConsBusy && !physSockConsReserved[static_cast<size_t>(freePs)] &&
+                                !anyAlignBusyOnPhysSockLocked(static_cast<size_t>(freePs)) && needRam <= availRam) {
+                                readyAncQueue.pop_front();
+                                CpuSocketInfo slot = sockets[static_cast<size_t>(freePs)];
+                                slot.numThreads = std::max(1, std::min(slot.numThreads, std::max(1, consCores / 2)));
+                                spawnAsyncAncestor(candAi, slot, freePs, false);
+                                launchedAny = true;
+                            }
+                        }
                     }
-                    p = le;
                 }
-                std::fclose(fpPrim);
-                if (fpSec) std::fclose(fpSec);
-                if (fpCon) std::fclose(fpCon);
-            }
-            chainedFinalPaf.clear();
-            chainedFinalPaf.shrink_to_fit();
-
-            uint64_t maxGBytes = 0;
-            for (const auto &kv : subSeqMap) {
-                std::error_code ec;
-                uint64_t b = fs::file_size(kv.second, ec);
-                if (b > maxGBytes) maxGBytes = b;
-            }
-            fs::path ancCfg = ancDir / (sp.eventName + ".config.xml");
-            std::string cfgXml = config.buildAncestorConfigXml(
-                static_cast<int>(sp.ingroups.size()), sp.ingroupMaxTwoBranchDivergence, maxGBytes);
-            writeBytesToFile(ancCfg.string(), cfgXml.data(), cfgXml.size());
-
-            fs::path ancSeqFile = ancDir / (sp.eventName + ".seqfile");
-            {
-                std::ostringstream sfs;
-                sfs << sp.scaledSpanningNewick << "\n";
-                for (const auto &ig : sp.ingroups) sfs << ig << "\t" << subSeqMap.at(ig) << "\n";
-                for (const auto &og : sp.outgroups) sfs << og << "\t" << subSeqMap.at(og) << "\n";
-                std::string sfText = sfs.str();
-                writeBytesToFile(ancSeqFile.string(), sfText.data(), sfText.size());
             }
 
-            st.c2hPath   = stageRoot / "hal_parts" / (sp.eventName + ".c2h");
-            st.c2hFaPath = stageRoot / "hal_parts" / (sp.eventName + ".c2h.fa");
-            st.refFaPath = stageRoot / "refs" / (sp.eventName + ".ref.fa");
-            st.halNwPath = stageRoot / "hal_parts" / (sp.eventName + ".nw");
-            fs::create_directories(st.c2hPath.parent_path());
-            fs::create_directories(st.refFaPath.parent_path());
-            writeBytesToFile(st.halNwPath.string(),
-                             sp.unscaledHalSubtreeNewick.data(), sp.unscaledHalSubtreeNewick.size());
+            if (launchedAny) continue;
+            if (!fatalErr.empty() || completedAncestors >= nAnc) break;
 
-            std::string ogSpaceSep;
-            for (size_t i = 0; i < sp.outgroups.size(); ++i) {
-                if (i > 0) ogSpaceSep.push_back(' ');
-                ogSpaceSep += sp.outgroups[i];
+            if (inFlightAlignCount == 0 && inFlightConsCount == 0 && activePostproc == 0 &&
+                alignQueue.empty() && readyAncQueue.empty() && completedAncestors < nAnc) {
+                fatalErr = "Internal DAG deadlock: no runnable alignments or ancestors found";
+                break;
             }
 
-            std::vector<std::string> consCmd = {
-                bins.consolidatedBin,
-                "--seqFile", ancSeqFile.string(),
-                "--logLevel", "CRITICAL",
-                "--alignments", primPaf.string(),
-                "--params", ancCfg.string(),
-                "--outputFile", st.c2hPath.string(),
-                "--outputHalFastaFile", st.c2hFaPath.string(),
-                "--outputReferenceFile", st.refFaPath.string(),
-                "--outgroupEvents", ogSpaceSep,
-                "--referenceEvent", sp.eventName,
-                "--threads", std::to_string(slot.numThreads)
-            };
-            if (useSec) {
-                consCmd.push_back("--secondaryAlignments");
-                consCmd.push_back(secPaf.string());
-            }
-            if (hasConstraints) {
-                consCmd.push_back("--constraintAlignments");
-                consCmd.push_back(conPaf.string());
-            }
-
-            runSubprocess(consCmd, ancDir.string(), {}, nullptr, "", false, true, pinPtr);
-            fs::remove_all(ancDir);
-            *outElapsed = nowSec() - tAnc0;
-        };
-
-        double ancElapsed[2] = {0.0, 0.0};
-        if (batchAncCount == 1u) {
-            buildOneAncestorFn(0, readyAncs[0], &ancElapsed[0]);
-        } else {
-            std::string ancErr0, ancErr1;
-            std::thread th0([&]() {
-                try { buildOneAncestorFn(0, readyAncs[0], &ancElapsed[0]); }
-                catch (const std::exception &e) { ancErr0 = e.what(); }
-            });
-            std::thread th1([&]() {
-                try { buildOneAncestorFn(1, readyAncs[1], &ancElapsed[1]); }
-                catch (const std::exception &e) { ancErr1 = e.what(); }
-            });
-            th0.join();
-            th1.join();
-            if (!ancErr0.empty()) throw std::runtime_error(ancErr0);
-            if (!ancErr1.empty()) throw std::runtime_error(ancErr1);
+            dagCv.wait(lk);
         }
-
-        for (size_t s = 0; s < batchAncCount; ++s) {
-            size_t ai = readyAncs[s];
-            const auto &sp = plan.subproblemsPostOrder[ai];
-            auto &st = ancStates[ai];
-            readyFasta[sp.eventName]      = st.refFaPath.string();
-            genomeFileBytes[sp.eventName] = fs::file_size(st.refFaPath);
-            st.consolidatedDone           = true;
-            ++completedAncestors;
-            ++stats.totalAncestorsBuilt;
-            logProgress("Ancestor " + sp.eventName + " (" + std::to_string(completedAncestors) + "/" +
-                        std::to_string(nAnc) + ") completed in " + std::to_string(ancElapsed[s]) + "s");
-        }
+        dagCv.notify_all();
     }
-    stats.alignAndConsSeconds = nowSec() - tDag0;
+
+    for (auto &th : alignWorkers) {
+        if (th.joinable()) th.join();
+    }
+    for (auto &th : consWorkerThreads) {
+        if (th.joinable()) th.join();
+    }
+    /* Release in-memory virtual genome caches, worker0 target index, and companion processes before CHAL export */
+    {
+        std::lock_guard<std::mutex> lk(chunkCacheMutex);
+        chunkCache.clear();
+    }
+    if (worker0CachedIdx) {
+        rc_lastz_target_index_destroy(worker0CachedIdx);
+        worker0CachedIdx = nullptr;
+    }
+    for (auto &c : companions) c.shutdown();
+    if (haveOrigAffinity) {
+        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(origAffinity), &origAffinity);
+    }
+    if (!fatalErr.empty()) {
+        throw std::runtime_error(fatalErr);
+    }
+
+    stats.totalChunkPairsAligned = totalAlignedJobsAtomic.load(std::memory_order_relaxed);
+    stats.totalAncestorsBuilt    = completedAncestors;
+    stats.alignAndConsSeconds    = nowSec() - tDag0;
 
     /* 4. Single-pass in-memory CHAL0001 assembly + metadata + optional validation! */
     const double tHal0 = nowSec();

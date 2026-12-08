@@ -61,5 +61,34 @@ void writeEndAlignmentToDisk(End *end, stSortedSet *endAlignment, FILE *fileHand
  */
 stSortedSet *loadEndAlignmentFromDisk(Flower *flower, FILE *fileHandle, End **end);
 
+/*
+ * Distributed Phase-4 (v4.4) binary RcFlowerTaskHeader Stage-A BAR serialization & worker helpers.
+ * Preserves 100% bit-exactness with makeEndAlignment().
+ */
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct {
+    uint64_t taskId;
+    int64_t  endName;
+    uint32_t numCaps;
+    uint32_t totalSeqBytes;
+} RcFlowerTaskHeader;
+
+void rcBar_serializeEndTask(End *end, int64_t maxSequenceLength, uint64_t taskId,
+                            uint8_t **ioBuf, size_t *ioLen, size_t *ioCap);
+
+size_t rcBar_peekSerializedTaskSize(const uint8_t *taskPtr, size_t availBytes);
+
+void rcBar_computeSerializedEndTask(StateMachine *sM,
+                                    const uint8_t *taskPtr, size_t taskBytes, size_t *outConsumed,
+                                    int64_t spanningTrees, bool useProgressiveMerging, float gapGamma,
+                                    PairwiseAlignmentParameters *p,
+                                    uint8_t **ioOutBuf, size_t *ioOutLen, size_t *ioOutCap);
+
+stSortedSet *rcBar_deserializeEndResult(const uint8_t *resPtr, size_t resAvail,
+                                        uint64_t *outTaskId, size_t *outConsumed);
+
+void rcBar_runDistributedWorkerLoop(CactusParams *params);
 
 #endif /* ENDALIGNER_H_ */

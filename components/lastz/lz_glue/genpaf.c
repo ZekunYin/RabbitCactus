@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 //-------+---------+---------+---------+---------+---------+---------+--------=
 //
 // File: genpaf.c
@@ -42,6 +43,10 @@
 // alignment counter
 
 static _Thread_local u64 genpafAlignmentNumber;
+
+RcBpafBlock *genpaf_active_bpaf_sink = NULL;
+int  (*genpaf_get_threads_fn)(void) = NULL;
+void (*genpaf_parallel_run_fn)(void (*fn)(int tid, int nth, void *arg), void *arg, int nth) = NULL;
 
 // debugging defines
 
@@ -313,6 +318,283 @@ void print_blast_header
 
 //=== print_genpaf_align_list ===
 
+static inline void bpaf_push_cigar_op(uint32_t **buf, size_t *len, size_t *cap, uint32_t opw)
+	{
+	if (*len == *cap)
+		{
+		size_t ncap = (*cap == 0) ? 256u : (*cap * 2u);
+		*buf = (uint32_t *) realloc (*buf, ncap * sizeof(uint32_t));
+		*cap = ncap;
+		}
+	(*buf)[(*len)++] = opw;
+	}
+
+void genpaf_emit_bpaf_single
+   (seq*			seq1,
+	seq*			seq2,
+	alignel*		a,
+	RcBpafRecord*	out_rec,
+	const char**	out_qname,
+	const char**	out_tname,
+	uint32_t**		io_cig_buf,
+	size_t*			io_cig_len,
+	size_t*			io_cig_cap)
+	{
+	seqpartition*	sp1 = &seq1->partition;
+	seqpartition*	sp2 = &seq2->partition;
+	partition*		part;
+	unspos			beg1 = a->beg1, end1 = a->end1;
+	unspos			beg2 = a->beg2, end2 = a->end2;
+	unspos			height = end1 - beg1 + 1;
+	unspos			width  = end2 - beg2 + 1;
+	const char*		name1;
+	const char*		name2;
+	unspos			offset1, offset2, start1, start2, startLoc1, startLoc2;
+	unspos			seq1Len, seq2Len, seq1True, seq2True;
+	uint8_t			strand2_bit;
+
+	if (sp1->p == NULL)
+		{
+		name1     = (seq1->useFullNames) ? seq1->header : seq1->shortHeader;
+		if ((name1 == NULL) || (name1[0] == 0)) name1 = "seq1";
+		offset1   = 0;
+		startLoc1 = seq1->startLoc;
+		seq1Len   = seq1->len;
+		seq1True  = seq1->trueLen;
+		}
+	else
+		{
+		part      = lookup_partition (seq1, beg1 - 1);
+		name1     = &sp1->pool[part->header];
+		offset1   = part->sepBefore + 1;
+		startLoc1 = part->startLoc;
+		seq1Len   = part->sepAfter - offset1;
+		seq1True  = part->trueLen;
+		}
+
+	if (sp2->p == NULL)
+		{
+		name2     = (seq2->useFullNames) ? seq2->header : seq2->shortHeader;
+		if ((name2 == NULL) || (name2[0] == 0)) name2 = "seq2";
+		offset2   = 0;
+		startLoc2 = seq2->startLoc;
+		seq2Len   = seq2->len;
+		seq2True  = seq2->trueLen;
+		}
+	else
+		{
+		part      = lookup_partition (seq2, beg2 - 1);
+		name2     = &sp2->pool[part->header];
+		offset2   = part->sepBefore + 1;
+		startLoc2 = part->startLoc;
+		seq2Len   = part->sepAfter - offset2;
+		seq2True  = part->trueLen;
+		}
+
+	if ((seq1->revCompFlags & rcf_rev) == 0)
+		start1 = (beg1 - 1) - offset1 + startLoc1;
+	else
+		start1 = (beg1 - 1) - offset1 + seq1True + 2 - (startLoc1 + seq1Len);
+
+	if ((seq2->revCompFlags & rcf_rev) == 0)
+		{
+		start2      = (beg2 - 1) - offset2 + startLoc2;
+		strand2_bit = 0u;
+		}
+	else
+		{
+		start2      = (beg2 - 1) - offset2 + seq2True + 2 - (startLoc2 + seq2Len);
+		strand2_bit = 1u;
+		}
+
+	*out_tname = name1;
+	*out_qname = name2;
+
+	out_rec->q_contig_id = 0u;
+	out_rec->q_len       = (uint32_t) seq2True;
+	if (strand2_bit == 1u)
+		{
+		out_rec->q_start = (uint32_t) (seq2True + 1 - start2 - width);
+		out_rec->q_end   = (uint32_t) (seq2True + 1 - start2);
+		}
+	else
+		{
+		out_rec->q_start = (uint32_t) (start2 - 1);
+		out_rec->q_end   = (uint32_t) (start2 + width - 1);
+		}
+
+	out_rec->t_contig_id = 0u;
+	out_rec->t_len       = (uint32_t) seq1True;
+	out_rec->t_start     = (uint32_t) (start1 - 1);
+	out_rec->t_end       = (uint32_t) (start1 + height - 1);
+	out_rec->score       = (int32_t)  a->s;
+	out_rec->mapq        = 255u;
+	out_rec->strand      = strand2_bit;
+	out_rec->flags       = 0u;
+	out_rec->chain_id    = -1;
+	out_rec->chain_score = -1;
+
+	const u8* s1 = seq1->v + (beg1 - 1);
+	const u8* s2 = seq2->v + (beg2 - 1);
+	u32       opIx = 0;
+	unspos    i = 0, j = 0;
+	uint32_t  matches = 0, block_len = 0;
+	size_t    cig_beg = *io_cig_len;
+
+	while ((i < height) || (j < width))
+		{
+		unspos run = edit_script_run_of_subs (a->script, &opIx);
+		if (run > 0)
+			{
+			int    runIsMm = false;
+			unspos runLen  = 0;
+			for (unspos ix = 0; ix < run; ix++)
+				{
+				s8 b1 = nuc_to_bits[s1[i + ix]];
+				s8 b2 = nuc_to_bits[s2[j + ix]];
+				if ((b1 == b2) && (b1 >= 0))
+					{
+					matches++;
+					if (!runIsMm) { runLen++; continue; }
+					if (runLen > 0)
+						bpaf_push_cigar_op (io_cig_buf, io_cig_len, io_cig_cap,
+						                    rc_pack_cigar ((uint32_t) runLen, RC_CIGAR_X));
+					runIsMm = false;
+					runLen  = 1;
+					}
+				else
+					{
+					if (runIsMm) { runLen++; continue; }
+					if (runLen > 0)
+						bpaf_push_cigar_op (io_cig_buf, io_cig_len, io_cig_cap,
+						                    rc_pack_cigar ((uint32_t) runLen, RC_CIGAR_EQ));
+					runIsMm = true;
+					runLen  = 1;
+					}
+				}
+			if (runLen > 0)
+				bpaf_push_cigar_op (io_cig_buf, io_cig_len, io_cig_cap,
+				                    rc_pack_cigar ((uint32_t) runLen, runIsMm ? RC_CIGAR_X : RC_CIGAR_EQ));
+			block_len += (uint32_t) run;
+			i += run;
+			j += run;
+			}
+		if ((i < height) || (j < width))
+			{
+			unspos prevI = i, prevJ = j;
+			edit_script_indel_len (a->script, &opIx, &i, &j);
+			if (i > prevI)
+				{
+				unspos dlen = i - prevI;
+				bpaf_push_cigar_op (io_cig_buf, io_cig_len, io_cig_cap,
+				                    rc_pack_cigar ((uint32_t) dlen, RC_CIGAR_D));
+				block_len += (uint32_t) dlen;
+				}
+			if (j > prevJ)
+				{
+				unspos ilen = j - prevJ;
+				bpaf_push_cigar_op (io_cig_buf, io_cig_len, io_cig_cap,
+				                    rc_pack_cigar ((uint32_t) ilen, RC_CIGAR_I));
+				block_len += (uint32_t) ilen;
+				}
+			}
+		}
+
+	out_rec->matches      = matches;
+	out_rec->block_len    = block_len;
+	out_rec->cigar_offset = (uint64_t) cig_beg;
+	out_rec->cigar_n_ops  = (uint32_t) (*io_cig_len - cig_beg);
+	out_rec->mismatches   = block_len - matches;
+	}
+
+typedef struct
+	{
+	alignel**		arr;
+	size_t			n;
+	seq*			seq1;
+	seq*			seq2;
+	char*			keys;
+	int				computeId;
+	int				computeCov;
+	int				computeCon;
+	int				computeGap;
+	char*			t_buf[64];
+	size_t			t_len[64];
+	RcBpafRecord*	t_recs[64];
+	const char**	t_qnames[64];
+	const char**	t_tnames[64];
+	size_t			t_nrecs[64];
+	uint32_t*		t_cig[64];
+	size_t			t_cig_len[64];
+	} GenpafMtCtx;
+
+static void genpaf_bpaf_mt_worker (int tid, int nth, void* _ctx)
+	{
+	GenpafMtCtx* c = (GenpafMtCtx*) _ctx;
+	size_t b = ((size_t) tid * c->n) / (size_t) nth;
+	size_t e = ((size_t) (tid + 1) * c->n) / (size_t) nth;
+	c->t_nrecs[tid]   = e - b;
+	c->t_cig[tid]     = NULL;
+	c->t_cig_len[tid] = 0;
+	if (b >= e)
+		{
+		c->t_recs[tid]   = NULL;
+		c->t_qnames[tid] = NULL;
+		c->t_tnames[tid] = NULL;
+		return;
+		}
+	size_t cnt = e - b;
+	c->t_recs[tid]   = (RcBpafRecord*) malloc (cnt * sizeof(RcBpafRecord));
+	c->t_qnames[tid] = (const char**)  malloc (cnt * sizeof(const char*));
+	c->t_tnames[tid] = (const char**)  malloc (cnt * sizeof(const char*));
+	size_t cig_cap = cnt * 32u;
+	c->t_cig[tid] = (uint32_t*) malloc (cig_cap * sizeof(uint32_t));
+	size_t cig_len = 0;
+
+	for (size_t k = 0; k < cnt; k++)
+		{
+		genpaf_emit_bpaf_single (c->seq1, c->seq2, c->arr[b + k],
+		                         &c->t_recs[tid][k],
+		                         &c->t_qnames[tid][k], &c->t_tnames[tid][k],
+		                         &c->t_cig[tid], &cig_len, &cig_cap);
+		}
+	c->t_cig_len[tid] = cig_len;
+	}
+
+static void genpaf_ascii_mt_worker (int tid, int nth, void* _ctx)
+	{
+	GenpafMtCtx* c = (GenpafMtCtx*) _ctx;
+	size_t b = ((size_t) tid * c->n) / (size_t) nth;
+	size_t e = ((size_t) (tid + 1) * c->n) / (size_t) nth;
+	c->t_buf[tid] = NULL;
+	c->t_len[tid] = 0;
+	if (b >= e) return;
+
+	FILE* mf = open_memstream (&c->t_buf[tid], &c->t_len[tid]);
+	if (mf == NULL) return;
+
+	unspos idNumer = 0, idDenom = 0, covNumer = 0, covDenom = 0;
+	unspos conNumer = 0, conDenom = 0, gapNumer = 0, gapDenom = 0;
+	for (size_t idx = b; idx < e; idx++)
+		{
+		alignel* a = c->arr[idx];
+		if (c->computeId)  alignment_identity   (c->seq1, c->seq2, a, &idNumer,  &idDenom);
+		if (c->computeCov) alignment_coverage   (c->seq1, c->seq2, a, &covNumer, &covDenom);
+		if (c->computeCon) alignment_continuity (                  a, &conNumer, &conDenom);
+		if (c->computeGap) alignment_gap_rate   (                  a, &gapNumer, &gapDenom);
+		print_genpaf_align (mf,
+		                    c->seq1, a->beg1 - 1, a->end1,
+		                    c->seq2, a->beg2 - 1, a->end2,
+		                    a->script, a->s, a->hspId,
+		                    c->keys,
+		                    idNumer,  idDenom,
+		                    covNumer, covDenom,
+		                    conNumer, conDenom,
+		                    gapNumer, gapDenom);
+		}
+	fclose (mf);
+	}
+
 void print_genpaf_align_list
    (FILE*		f,
 	alignel*	alignList,
@@ -327,7 +609,103 @@ void print_genpaf_align_list
 	unspos		conNumer, conDenom;
 	unspos		gapNumer, gapDenom;
 
-	idNumer = idDenom = covNumer = covDenom = 0;
+	if (alignList == NULL) return;
+
+	int nth = (genpaf_get_threads_fn != NULL) ? genpaf_get_threads_fn () : 1;
+	if (nth > 64) nth = 64;
+
+	/* Fast Path 1: Direct binary RcBpafBlock emission (0 fprintf, 0 ASCII PAF parsing!) */
+	if ((genpaf_active_bpaf_sink != NULL)
+	 && (seq1->revCompFlags == rcf_forward)
+	 && ((seq2->revCompFlags == rcf_forward) || (seq2->revCompFlags == rcf_revcomp))
+	 && (strcmp (keys, genpafPafWfMashKeys) == 0))
+		{
+		RcBpafBlock* bpaf = genpaf_active_bpaf_sink;
+		size_t n = 0;
+		for (a = alignList; a != NULL; a = a->next) n++;
+
+		if ((nth >= 2) && (n >= 64) && (genpaf_parallel_run_fn != NULL))
+			{
+			alignel** arr = (alignel**) malloc (n * sizeof(alignel*));
+			size_t ix = 0;
+			for (a = alignList; a != NULL; a = a->next) arr[ix++] = a;
+
+			GenpafMtCtx mctx;
+			memset (&mctx, 0, sizeof(mctx));
+			mctx.arr  = arr;
+			mctx.n    = n;
+			mctx.seq1 = seq1;
+			mctx.seq2 = seq2;
+			int use_nth = ((size_t) nth > (n / 16u)) ? (int)(n / 16u) : nth;
+			if (use_nth < 2) use_nth = 2;
+			genpaf_parallel_run_fn (genpaf_bpaf_mt_worker, &mctx, use_nth);
+
+			size_t add_cig = 0;
+			for (int t = 0; t < use_nth; t++) add_cig += mctx.t_cig_len[t];
+			if (bpaf->num_records + n > bpaf->cap_records)
+				{
+				size_t ncap = bpaf->cap_records ? bpaf->cap_records : 1024u;
+				while (ncap < bpaf->num_records + n) ncap *= 2u;
+				bpaf->records = (RcBpafRecord*) realloc (bpaf->records, ncap * sizeof(RcBpafRecord));
+				bpaf->cap_records = ncap;
+				}
+			if (bpaf->num_cigar_ops + add_cig > bpaf->cap_cigar_ops)
+				{
+				size_t ncap = bpaf->cap_cigar_ops ? bpaf->cap_cigar_ops : 16384u;
+				while (ncap < bpaf->num_cigar_ops + add_cig) ncap *= 2u;
+				bpaf->cigar_pool = (uint32_t*) realloc (bpaf->cigar_pool, ncap * sizeof(uint32_t));
+				bpaf->cap_cigar_ops = ncap;
+				}
+
+			for (int t = 0; t < use_nth; t++)
+				{
+				uint64_t cig_base = (uint64_t) bpaf->num_cigar_ops;
+				if (mctx.t_cig_len[t] > 0)
+					{
+					memcpy (bpaf->cigar_pool + bpaf->num_cigar_ops,
+					        mctx.t_cig[t], mctx.t_cig_len[t] * sizeof(uint32_t));
+					bpaf->num_cigar_ops += mctx.t_cig_len[t];
+					}
+				for (size_t k = 0; k < mctx.t_nrecs[t]; k++)
+					{
+					RcBpafRecord r = mctx.t_recs[t][k];
+					const char* qn = mctx.t_qnames[t][k];
+					const char* tn = mctx.t_tnames[t][k];
+					r.q_contig_id  = rc_bpaf_intern_name (bpaf, qn, strlen (qn));
+					r.t_contig_id  = rc_bpaf_intern_name (bpaf, tn, strlen (tn));
+					r.cigar_offset += cig_base;
+					bpaf->records[bpaf->num_records++] = r;
+					}
+				free (mctx.t_recs[t]);
+				free ((void*) mctx.t_qnames[t]);
+				free ((void*) mctx.t_tnames[t]);
+				free (mctx.t_cig[t]);
+				}
+			free (arr);
+			return;
+			}
+
+		if (bpaf->num_records + n > bpaf->cap_records)
+			{
+			size_t ncap = bpaf->cap_records ? bpaf->cap_records : 256u;
+			while (ncap < bpaf->num_records + n) ncap *= 2u;
+			bpaf->records = (RcBpafRecord*) realloc (bpaf->records, ncap * sizeof(RcBpafRecord));
+			bpaf->cap_records = ncap;
+			}
+		for (a = alignList; a != NULL; a = a->next)
+			{
+			RcBpafRecord r;
+			const char *qn = NULL, *tn = NULL;
+			genpaf_emit_bpaf_single (seq1, seq2, a, &r, &qn, &tn,
+			                         &bpaf->cigar_pool, &bpaf->num_cigar_ops, &bpaf->cap_cigar_ops);
+			r.q_contig_id = rc_bpaf_intern_name (bpaf, qn, strlen (qn));
+			r.t_contig_id = rc_bpaf_intern_name (bpaf, tn, strlen (tn));
+			bpaf->records[bpaf->num_records++] = r;
+			}
+		return;
+		}
+
+	idNumer = idDenom = covNumer = covDenom = conNumer = conDenom = gapNumer = gapDenom = 0;
 
 	computeId  =  (strchr (keys, genpafIdentity)         != NULL)
 	           || (strchr (keys, genpafIdentityFrac)     != NULL)
@@ -350,6 +728,45 @@ void print_genpaf_align_list
 	           || (strchr (keys, genpafBlastIdentityPct) != NULL);
 
 	computeGap =  (strchr (keys, genpafGapRate)          != NULL);
+
+	/* Fast Path 2: Parallel ASCII PAF/genpaf formatting across all worker threads */
+	if ((nth >= 2) && (genpaf_parallel_run_fn != NULL)
+	 && (strchr (keys, genpafAlignmentNum) == NULL)
+	 && (strchr (keys, genpafAlignmentNumZero) == NULL))
+		{
+		size_t n = 0;
+		for (a = alignList; a != NULL; a = a->next) n++;
+		if (n >= 64u)
+			{
+			alignel** arr = (alignel**) malloc (n * sizeof(alignel*));
+			size_t ix = 0;
+			for (a = alignList; a != NULL; a = a->next) arr[ix++] = a;
+
+			GenpafMtCtx mctx;
+			memset (&mctx, 0, sizeof(mctx));
+			mctx.arr        = arr;
+			mctx.n          = n;
+			mctx.seq1       = seq1;
+			mctx.seq2       = seq2;
+			mctx.keys       = keys;
+			mctx.computeId  = computeId;
+			mctx.computeCov = computeCov;
+			mctx.computeCon = computeCon;
+			mctx.computeGap = computeGap;
+			int use_nth = ((size_t) nth > (n / 16u)) ? (int)(n / 16u) : nth;
+			if (use_nth < 2) use_nth = 2;
+			genpaf_parallel_run_fn (genpaf_ascii_mt_worker, &mctx, use_nth);
+
+			for (int t = 0; t < use_nth; t++)
+				{
+				if ((mctx.t_buf[t] != NULL) && (mctx.t_len[t] > 0))
+					fwrite (mctx.t_buf[t], 1, mctx.t_len[t], f);
+				free (mctx.t_buf[t]);
+				}
+			free (arr);
+			return;
+			}
+		}
 
 	//snoopGenpaf_1;
 

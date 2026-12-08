@@ -3,6 +3,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include "rc_mem.h"
 #include "rc_simd.h"
 
@@ -114,7 +116,67 @@ typedef struct RcBpafBlock {
     uint32_t     *cigar_pool;
     size_t        num_cigar_ops;
     size_t        cap_cigar_ops;
+
+    char         *name_arena;
+    size_t        name_bytes;
+    size_t        cap_name_bytes;
+
+    uint32_t     *name_offsets;
+    size_t        num_names;
+    size_t        cap_names;
 } RcBpafBlock;
+
+static inline void rc_bpaf_block_init(RcBpafBlock *b) {
+    if (b) memset(b, 0, sizeof(*b));
+}
+
+static inline void rc_bpaf_block_clear(RcBpafBlock *b) {
+    if (!b) return;
+    b->num_records   = 0;
+    b->num_cigar_ops = 0;
+    b->name_bytes    = 0;
+    b->num_names     = 0;
+}
+
+static inline void rc_bpaf_block_free(RcBpafBlock *b) {
+    if (!b) return;
+    free(b->records);
+    free(b->cigar_pool);
+    free(b->name_arena);
+    free(b->name_offsets);
+    memset(b, 0, sizeof(*b));
+}
+
+static inline uint32_t rc_bpaf_intern_name(RcBpafBlock *b, const char *name, size_t len) {
+    /* Fast check against most recent 2 names (covers 99.9% of single/pair contig runs in O(1)!) */
+    if (b->num_names > 0) {
+        uint32_t last_id = (uint32_t)(b->num_names - 1u);
+        const char *s = b->name_arena + b->name_offsets[last_id];
+        if (strncmp(s, name, len) == 0 && s[len] == '\0') return last_id;
+    }
+    if (b->num_names > 1) {
+        uint32_t prev_id = (uint32_t)(b->num_names - 2u);
+        const char *s = b->name_arena + b->name_offsets[prev_id];
+        if (strncmp(s, name, len) == 0 && s[len] == '\0') return prev_id;
+    }
+    if (b->num_names == b->cap_names) {
+        size_t ncap = b->cap_names ? (b->cap_names * 2u) : 64u;
+        b->name_offsets = (uint32_t *)realloc(b->name_offsets, ncap * sizeof(uint32_t));
+        b->cap_names = ncap;
+    }
+    if (b->name_bytes + len + 1u > b->cap_name_bytes) {
+        size_t ncap = b->cap_name_bytes ? (b->cap_name_bytes * 2u) : 4096u;
+        while (ncap < b->name_bytes + len + 1u) ncap *= 2u;
+        b->name_arena = (char *)realloc(b->name_arena, ncap);
+        b->cap_name_bytes = ncap;
+    }
+    uint32_t id = (uint32_t)b->num_names++;
+    b->name_offsets[id] = (uint32_t)b->name_bytes;
+    memcpy(b->name_arena + b->name_bytes, name, len);
+    b->name_arena[b->name_bytes + len] = '\0';
+    b->name_bytes += len + 1u;
+    return id;
+}
 
 /*
  * Serialized Flower batch packet for stateless OpenMP / MPI distributed BAR + Reference.

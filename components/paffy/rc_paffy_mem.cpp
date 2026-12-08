@@ -613,3 +613,183 @@ extern "C" int rc_paffy_left_align_dechunk_mem(const char *in_paf_buf,
     *out_len     = totalBytes;
     return 0;
 }
+
+extern "C" int rc_paffy_left_align_dechunk_bpaf(const RcBpafBlock *in_bpaf,
+                                                const RcPaffySeqMap *target_seqs,
+                                                const RcPaffySeqMap *query_seqs,
+                                                int align_mode,
+                                                bool dechunk_query,
+                                                bool dechunk_target,
+                                                int threads,
+                                                char **out_paf_buf,
+                                                size_t *out_len) {
+    if (!out_paf_buf || !out_len) return -1;
+    *out_paf_buf = nullptr;
+    *out_len     = 0;
+
+    if (!in_bpaf || in_bpaf->num_records == 0) {
+        char *empty = static_cast<char *>(std::calloc(1, 1));
+        *out_paf_buf = empty;
+        *out_len     = 0;
+        return 0;
+    }
+
+    const size_t nRecs = in_bpaf->num_records;
+    const int useThreads = (threads > 0) ? threads : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+
+    std::vector<char *> printed(nRecs, nullptr);
+    std::vector<size_t> lengths(nRecs, 0);
+    std::atomic<int> errCode{0};
+
+    const size_t kChunk   = 256;
+    const size_t nChunks  = (nRecs + kChunk - 1) / kChunk;
+    const size_t nWorkers = (useThreads > 1 && nChunks > 1)
+                                ? std::min<size_t>(static_cast<size_t>(useThreads), nChunks)
+                                : 1u;
+    std::atomic<size_t> nextChunk{0};
+
+    auto workerFn = [&]() {
+        for (;;) {
+            size_t cid = nextChunk.fetch_add(1, std::memory_order_relaxed);
+            if (cid >= nChunks) break;
+            if (errCode.load(std::memory_order_relaxed) != 0) break;
+            const size_t beg = cid * kChunk;
+            const size_t end = std::min(nRecs, beg + kChunk);
+            for (size_t i = beg; i < end; ++i) {
+                const RcBpafRecord &rec = in_bpaf->records[i];
+                if (rec.q_contig_id >= in_bpaf->num_names || rec.t_contig_id >= in_bpaf->num_names) {
+                    errCode.store(-3, std::memory_order_relaxed);
+                    break;
+                }
+                const char *qNameRaw = in_bpaf->name_arena + in_bpaf->name_offsets[rec.q_contig_id];
+                const char *tNameRaw = in_bpaf->name_arena + in_bpaf->name_offsets[rec.t_contig_id];
+
+                Paf *paf = static_cast<Paf *>(st_calloc(1, sizeof(Paf)));
+                paf->query_name      = stString_copy(qNameRaw);
+                paf->query_length    = static_cast<int64_t>(rec.q_len);
+                paf->query_start     = static_cast<int64_t>(rec.q_start);
+                paf->query_end       = static_cast<int64_t>(rec.q_end);
+                paf->same_strand     = (rec.strand == 0);
+                paf->target_name     = stString_copy(tNameRaw);
+                paf->target_length   = static_cast<int64_t>(rec.t_len);
+                paf->target_start    = static_cast<int64_t>(rec.t_start);
+                paf->target_end      = static_cast<int64_t>(rec.t_end);
+                paf->num_matches     = static_cast<int64_t>(rec.matches);
+                paf->num_bases       = static_cast<int64_t>(rec.block_len);
+                paf->mapping_quality = static_cast<int64_t>(rec.mapq);
+                paf->score           = static_cast<int64_t>(rec.score);
+                paf->tile_level      = -1;
+                paf->chain_id        = static_cast<int64_t>(rec.chain_id);
+                paf->chain_score     = static_cast<int64_t>(rec.chain_score);
+
+                if (rec.cigar_n_ops > 0) {
+                    Cigar *cig = static_cast<Cigar *>(st_malloc(sizeof(Cigar)));
+                    cig->recs  = static_cast<CigarRecord *>(st_malloc(static_cast<size_t>(rec.cigar_n_ops) * sizeof(CigarRecord)));
+                    cig->length   = static_cast<int64_t>(rec.cigar_n_ops);
+                    cig->start    = 0;
+                    cig->capacity = static_cast<int64_t>(rec.cigar_n_ops);
+                    const uint32_t *ops = in_bpaf->cigar_pool + rec.cigar_offset;
+                    for (uint32_t ci = 0; ci < rec.cigar_n_ops; ++ci) {
+                        uint32_t w = ops[ci];
+                        cig->recs[ci].length = static_cast<int64_t>(w >> 4);
+                        switch (static_cast<RcCigarOp>(w & 0xFu)) {
+                            case RC_CIGAR_EQ: cig->recs[ci].op = sequence_match; break;
+                            case RC_CIGAR_X:  cig->recs[ci].op = sequence_mismatch; break;
+                            case RC_CIGAR_I:  cig->recs[ci].op = query_insert; break;
+                            case RC_CIGAR_D:  cig->recs[ci].op = query_delete; break;
+                            default:          cig->recs[ci].op = match; break;
+                        }
+                    }
+                    paf->cigar = cig;
+                }
+
+                if (align_mode != RC_PAFFY_NO_ALIGN && paf->cigar != nullptr) {
+                    const char *qSeq = lookup_seq_two_maps(paf->query_name, query_seqs, target_seqs);
+                    const char *tSeq = lookup_seq_two_maps(paf->target_name, target_seqs, query_seqs);
+                    if (!qSeq || !tSeq) {
+                        errCode.store(-2, std::memory_order_relaxed);
+                        paf_destruct(paf);
+                        break;
+                    }
+                    if (align_mode == RC_PAFFY_CANONICAL_ALIGN) {
+                        (void)paf_canonical_align(paf, const_cast<char *>(qSeq), const_cast<char *>(tSeq));
+                    } else {
+                        (void)paf_left_align(paf, const_cast<char *>(qSeq), const_cast<char *>(tSeq));
+                    }
+                    paf_check(paf);
+                }
+                if (dechunk_query) {
+                    dechunk_coords_inplace(&paf->query_name, &paf->query_start, &paf->query_end, &paf->query_length);
+                }
+                if (dechunk_target) {
+                    dechunk_coords_inplace(&paf->target_name, &paf->target_start, &paf->target_end, &paf->target_length);
+                }
+                if (dechunk_query || dechunk_target) {
+                    paf_check(paf);
+                }
+                char *s = paf_print(paf);
+                lengths[i] = std::strlen(s);
+                printed[i] = s;
+                paf_destruct(paf);
+            }
+        }
+    };
+
+    if (nWorkers == 1) {
+        workerFn();
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(nWorkers - 1);
+        for (size_t w = 1; w < nWorkers; ++w) pool.emplace_back(workerFn);
+        workerFn();
+        for (auto &th : pool) th.join();
+    }
+
+    int finalErr = errCode.load(std::memory_order_relaxed);
+    if (finalErr != 0) {
+        for (char *s : printed) {
+            if (s) std::free(s);
+        }
+        return finalErr;
+    }
+
+    size_t totalBytes = 0;
+    std::vector<size_t> offsets(nRecs, 0);
+    for (size_t i = 0; i < nRecs; ++i) {
+        offsets[i] = totalBytes;
+        totalBytes += lengths[i] + 1u;
+    }
+
+    char *outBuf = static_cast<char *>(std::malloc(totalBytes + 1u));
+    if (nWorkers == 1 || totalBytes < (4ULL << 20)) {
+        for (size_t i = 0; i < nRecs; ++i) {
+            std::memcpy(outBuf + offsets[i], printed[i], lengths[i]);
+            outBuf[offsets[i] + lengths[i]] = '\n';
+            std::free(printed[i]);
+        }
+    } else {
+        std::atomic<size_t> nextCopy{0};
+        auto copyFn = [&]() {
+            for (;;) {
+                size_t cid = nextCopy.fetch_add(1, std::memory_order_relaxed);
+                if (cid >= nChunks) break;
+                const size_t beg = cid * kChunk;
+                const size_t end = std::min(nRecs, beg + kChunk);
+                for (size_t i = beg; i < end; ++i) {
+                    std::memcpy(outBuf + offsets[i], printed[i], lengths[i]);
+                    outBuf[offsets[i] + lengths[i]] = '\n';
+                    std::free(printed[i]);
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(nWorkers - 1);
+        for (size_t w = 1; w < nWorkers; ++w) pool.emplace_back(copyFn);
+        copyFn();
+        for (auto &th : pool) th.join();
+    }
+    outBuf[totalBytes] = '\0';
+    *out_paf_buf = outBuf;
+    *out_len     = totalBytes;
+    return 0;
+}

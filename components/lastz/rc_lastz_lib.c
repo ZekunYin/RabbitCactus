@@ -336,3 +336,51 @@ int rc_lastz_align_mem(const char *rabbitlastz_bin,
     *out_paf_len = len;
     return 0;
 }
+
+extern void *lz_inproc_target_build(const char *target_fasta,
+                                    size_t target_len,
+                                    const char *const *extra_args,
+                                    int num_extra_args,
+                                    int threads);
+extern int   lz_inproc_align_bpaf(void *handle,
+                                  const char *query_fasta,
+                                  size_t query_len,
+                                  int threads,
+                                  RcBpafBlock *out_bpaf);
+extern void  lz_inproc_target_destroy(void *handle);
+
+struct RcLastzTargetIndex {
+    void *impl;
+};
+
+RcLastzTargetIndex *rc_lastz_target_index_build(const char *target_fasta,
+                                                size_t target_len,
+                                                const char *const *extra_args,
+                                                int num_extra_args,
+                                                int threads) {
+    if (!target_fasta) return NULL;
+    void *impl = lz_inproc_target_build(target_fasta, target_len, extra_args, num_extra_args, threads);
+    if (!impl) return NULL;
+    RcLastzTargetIndex *idx = (RcLastzTargetIndex *)calloc(1, sizeof(RcLastzTargetIndex));
+    if (!idx) {
+        lz_inproc_target_destroy(impl);
+        return NULL;
+    }
+    idx->impl = impl;
+    return idx;
+}
+
+void rc_lastz_target_index_destroy(RcLastzTargetIndex *idx) {
+    if (!idx) return;
+    if (idx->impl) lz_inproc_target_destroy(idx->impl);
+    free(idx);
+}
+
+int rc_lastz_align_bpaf(RcLastzTargetIndex *target_idx,
+                        const char *query_fasta,
+                        size_t query_len,
+                        int threads,
+                        RcBpafBlock *out_bpaf) {
+    if (!target_idx || !target_idx->impl || !out_bpaf) return -1;
+    return lz_inproc_align_bpaf(target_idx->impl, query_fasta, query_len, threads, out_bpaf);
+}

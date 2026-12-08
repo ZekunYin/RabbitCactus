@@ -132,6 +132,7 @@ char* programRevisionDate    = REVISION_DATE;
 #include <limits.h>				// standard C value limit stuff
 #include <math.h>				// standard C math stuff
 #include <time.h>				// standard C time stuff
+#include <stdatomic.h>			// C11 atomics for parallel sqBatch replay
 #include "build_options.h"		// build options
 #include "utilities.h"			// utility stuff
 #include "dna_utilities.h"		// dna/scoring stuff
@@ -587,7 +588,13 @@ exparg expanders[] =
 //
 //----------
 
+#ifdef RABBITLASTZ_LIB_MODE
+int rabbitlastz_cli_main (int argc, char** argv);
+#else
 int main (int argc, char** argv);
+#endif
+
+static void      choose_best_anchors_table (segtable* tbl, u32 numAnchors);
 
 static int       report_progress         (seq* target, seq* query,
                                           int applyChore, int numQueries, int numChores,
@@ -657,9 +664,429 @@ static int       run_parallel_both_strands
 #endif // allowSeveralTargets or trackMemoryUsage or valgrindMemoryCheck
 
 
+//=== parallel <512 Kbp multi-scaffold replay helpers ===
+
+enum
+	{
+	SQ_BATCH_MAX_CONTIG_LEN = 524288u,
+	SQ_BATCH_MAX_RECS       = 32768,
+	SQ_BATCH_MAX_BP         = 33554432
+	};
+
+typedef struct ShortQuerySnap
+	{
+	size_t  vOff;
+	size_t  hdrOff;
+	size_t  shortHdrOff;
+	size_t  trueHdrOff;
+	unspos  len;
+	unspos  trueLen;
+	unspos  startLoc;
+	int     revCompFlags;
+	u32     contig;
+	int32_t slotPlus;
+	int32_t slotMinus;
+	} ShortQuerySnap;
+
+typedef struct SqParOut
+	{
+	char*         ascii_buf;
+	size_t        ascii_len;
+	RcBpafRecord* recs;
+	const char**  qnames;
+	const char**  tnames;
+	size_t        nrecs;
+	size_t        cap_recs;
+	uint32_t*     cig;
+	size_t        cig_len;
+	size_t        cig_cap;
+	} SqParOut;
+
+typedef struct SqParCtx
+	{
+	seq*                  target;
+	u8*                   targetRev;
+	const seq*            queryTemplate;
+	const ShortQuerySnap* batch;
+	u8*                   seqArena;
+	char*                 hdrArena;
+	u32                   nPar;
+	int                   bothStrands;
+	int                   collectFromBoth;
+	int                   useBpaf;
+	char*                 pafKeys;
+	SqParOut*             outs;
+	atomic_uint           nextIdx;
+	} SqParCtx;
+
+static void sq_par_emit_align_list
+   (const SqParCtx*	c,
+	seq*			qLocal,
+	alignel*		al,
+	SqParOut*		out,
+	FILE**			io_mf)
+	{
+	if (al == NULL) return;
+	if (c->useBpaf)
+		{
+		size_t add = 0;
+		for (alignel* a = al; a != NULL; a = a->next) add++;
+		if (out->nrecs + add > out->cap_recs)
+			{
+			size_t ncap = (out->cap_recs == 0) ? (add < 16u ? 16u : add) : (out->cap_recs * 2u);
+			while (ncap < out->nrecs + add) ncap *= 2u;
+			out->recs   = (RcBpafRecord*) realloc_or_die ("SqParOut.recs",   out->recs,   ncap * sizeof(RcBpafRecord));
+			out->qnames = (const char**)  realloc_or_die ("SqParOut.qnames", (void*)out->qnames, ncap * sizeof(const char*));
+			out->tnames = (const char**)  realloc_or_die ("SqParOut.tnames", (void*)out->tnames, ncap * sizeof(const char*));
+			out->cap_recs = ncap;
+			}
+		for (alignel* a = al; a != NULL; a = a->next)
+			{
+			size_t k = out->nrecs++;
+			genpaf_emit_bpaf_single (c->target, qLocal, a,
+			                         &out->recs[k], &out->qnames[k], &out->tnames[k],
+			                         &out->cig, &out->cig_len, &out->cig_cap);
+			}
+		}
+	else
+		{
+		if (*io_mf == NULL)
+			{
+			*io_mf = open_memstream (&out->ascii_buf, &out->ascii_len);
+			if (*io_mf == NULL) suicide ("open_memstream failed in sq_par_emit_align_list");
+			}
+		unspos idNumer = 0, idDenom = 0, conNumer = 0, conDenom = 0;
+		for (alignel* a = al; a != NULL; a = a->next)
+			{
+			alignment_identity   (c->target, qLocal, a, &idNumer,  &idDenom);
+			alignment_continuity (                   a, &conNumer, &conDenom);
+			print_genpaf_align (*io_mf,
+			                    c->target, a->beg1 - 1, a->end1,
+			                    qLocal,    a->beg2 - 1, a->end2,
+			                    a->script, a->s, a->hspId,
+			                    c->pafKeys,
+			                    idNumer, idDenom,
+			                    0, 0,
+			                    conNumer, conDenom,
+			                    0, 0);
+			}
+		}
+	}
+
+static void sq_par_extend_strand
+   (const SqParCtx*	c,
+	seq*			qLocal,
+	segtable*		st,
+	tback*			tb,
+	u8**			io_qrev,
+	size_t*			io_qrev_cap,
+	SqParOut*		out,
+	FILE**			io_mf)
+	{
+	if ((st == NULL) || (st->len == 0)) return;
+	const size_t need = (size_t) qLocal->len + 1u;
+	if (need > *io_qrev_cap)
+		{
+		size_t ncap = (*io_qrev_cap == 0) ? 65536u : (*io_qrev_cap * 2u);
+		while (ncap < need) ncap *= 2u;
+		*io_qrev = (u8*) realloc_or_die ("sq_par_qrev", *io_qrev, ncap);
+		*io_qrev_cap = ncap;
+		}
+	u8* qrev = *io_qrev;
+	const u8* qv = qLocal->v;
+	const unspos qlen = qLocal->len;
+	for (unspos k = 0; k < qlen; k++) qrev[k] = qv[qlen - 1u - k];
+	qrev[qlen] = 0;
+
+	reduce_to_points (c->target, qLocal, currParams->scoring, st);
+	alignel* al = gapped_extend (c->target, c->targetRev, qLocal, qrev,
+	                             currParams->inhibitTrivial, currParams->scoring,
+	                             st, tb, currParams->gappedAllBounds,
+	                             currParams->yDrop, (currParams->yDropUntrimmed == false),
+	                             currParams->gappedThreshold,
+	                             0, false, false);
+	if (al != NULL)
+		{
+		sq_par_emit_align_list (c, qLocal, al, out, io_mf);
+		free_align_list (al);
+		}
+	}
+
+static void sq_parallel_replay_worker (int tid, int nth, void* _ctx)
+	{
+	(void) tid; (void) nth;
+	SqParCtx* c = (SqParCtx*) _ctx;
+	tback*    tb    = fast_lastz_cli_get_tls_tb (currParams->tracebackMem);
+	segtable* ancA  = NULL;
+	segtable* ancB  = NULL;
+	u8*       qrev  = NULL;
+	size_t    qrevCap = 0;
+
+	for (;;)
+		{
+		u32 bi = atomic_fetch_add_explicit (&c->nextIdx, 1u, memory_order_relaxed);
+		if (bi >= c->nPar) break;
+
+		const ShortQuerySnap* rec = &c->batch[bi];
+		if (rec->len == 0) continue;
+
+		u32 nPlus  = (rec->slotPlus  >= 0) ? fast_lastz_cli_get_batch_slot_count (rec->slotPlus)  : 0u;
+		u32 nMinus = (c->bothStrands && rec->slotMinus >= 0) ? fast_lastz_cli_get_batch_slot_count (rec->slotMinus) : 0u;
+		if ((nPlus + nMinus) == 0u) continue;
+
+		if (ancA == NULL) ancA = new_segment_table (256, 0);
+		empty_segment_table (ancA);
+		limit_segment_table (ancA, 0);
+
+		seq qLocal = *(c->queryTemplate);
+		qLocal.len        = rec->len;
+		qLocal.trueLen    = rec->trueLen;
+		qLocal.startLoc   = rec->startLoc;
+		qLocal.contig     = rec->contig;
+		qLocal.header      = (rec->hdrOff      != (size_t)-1) ? (c->hdrArena + rec->hdrOff)      : (char*)"";
+		qLocal.shortHeader = (rec->shortHdrOff != (size_t)-1) ? (c->hdrArena + rec->shortHdrOff) : (char*)"";
+		qLocal.trueHeader  = (rec->trueHdrOff  != (size_t)-1) ? (c->hdrArena + rec->trueHdrOff)  : (char*)"";
+
+		SqParOut* out = &c->outs[bi];
+		FILE*     mf  = NULL;
+
+		if (!c->collectFromBoth)
+			{
+			if (nPlus > 0u)
+				{
+				ancA = fast_lastz_cli_fill_batch_slot_anchors (rec->slotPlus, ancA, rec->revCompFlags, NULL);
+				qLocal.v            = c->seqArena + rec->vOff;
+				qLocal.revCompFlags = rec->revCompFlags;
+				sq_par_extend_strand (c, &qLocal, ancA, tb, &qrev, &qrevCap, out, &mf);
+				}
+			if (c->bothStrands && (nMinus > 0u))
+				{
+				const u8* rc_v = NULL;
+				int minusRcf = rec->revCompFlags ^ rcf_revcomp;
+				empty_segment_table (ancA);
+				limit_segment_table (ancA, 0);
+				ancA = fast_lastz_cli_fill_batch_slot_anchors (rec->slotMinus, ancA, minusRcf, &rc_v);
+				qLocal.v            = (u8*) rc_v;
+				qLocal.revCompFlags = minusRcf;
+				sq_par_extend_strand (c, &qLocal, ancA, tb, &qrev, &qrevCap, out, &mf);
+				}
+			}
+		else
+			{
+			/* collectHspsFromBoth && !collectHspsSeparately (e.g. --queryhspbest=300000):
+			 * combine + and - HSPs, select best numBestHsps, split (- first, + second)! */
+			const u8* rc_v = NULL;
+			int minusRcf = rec->revCompFlags ^ rcf_revcomp;
+			if (nPlus > 0u)
+				ancA = fast_lastz_cli_fill_batch_slot_anchors (rec->slotPlus, ancA, rec->revCompFlags, NULL);
+			if (c->bothStrands)
+				ancA = fast_lastz_cli_fill_batch_slot_anchors (rec->slotMinus, ancA, minusRcf, &rc_v);
+
+			if (currParams->numBestHsps > 0)
+				choose_best_anchors_table (ancA, currParams->numBestHsps);
+
+			if (c->bothStrands)
+				{
+				if (ancB == NULL) ancB = new_segment_table (256, 0);
+				empty_segment_table (ancB);
+				limit_segment_table (ancB, 0);
+				split_segment_table (ancA, minusRcf, &ancB);
+
+				/* - strand FIRST (in ancA), then + strand SECOND (in ancB) */
+				if (ancA->len > 0u)
+					{
+					qLocal.v            = (u8*) rc_v;
+					qLocal.revCompFlags = minusRcf;
+					sq_par_extend_strand (c, &qLocal, ancA, tb, &qrev, &qrevCap, out, &mf);
+					}
+				if (ancB->len > 0u)
+					{
+					qLocal.v            = c->seqArena + rec->vOff;
+					qLocal.revCompFlags = rec->revCompFlags;
+					sq_par_extend_strand (c, &qLocal, ancB, tb, &qrev, &qrevCap, out, &mf);
+					}
+				}
+			else
+				{
+				if (ancA->len > 0u)
+					{
+					qLocal.v            = c->seqArena + rec->vOff;
+					qLocal.revCompFlags = rec->revCompFlags;
+					sq_par_extend_strand (c, &qLocal, ancA, tb, &qrev, &qrevCap, out, &mf);
+					}
+				}
+			}
+
+		if (mf != NULL) fclose (mf);
+		}
+
+	if (ancA != NULL) free_segment_table (ancA);
+	if (ancB != NULL) free_segment_table (ancB);
+	if (qrev != NULL) free_if_valid ("sq_par_qrev", qrev);
+	}
+
+static int sq_can_parallel_replay
+   (seq*			target,
+	u8*				targetRev,
+	seq*			query,
+	int				applyChore,
+	census*			targCensus,
+	FILE*			statsF,
+	int				hspsAreAdaptive,
+	int				collectHspsFromBoth,
+	int				collectHspsSeparately)
+	{
+	if (fast_lastz_cli_get_threads () < 2) return 0;
+	if (applyChore || (targCensus != NULL) || (statsF != NULL)) return 0;
+	if ((currParams->anchorsFile != NULL) || currParams->hspImmediate || !currParams->gappedExtend) return 0;
+	if (currParams->mergeAnchors || currParams->chain || hspsAreAdaptive) return 0;
+	if (collectHspsFromBoth && collectHspsSeparately) return 0;
+	if ((currParams->hspThreshold.t != 'S') || (currParams->gappedThreshold.t != 'S')) return 0;
+	if ((currParams->searchLimit > 0) || (currParams->innerThreshold > 0)) return 0;
+	if ((currParams->maxPairedBases > 0) || (currParams->maxPairedDepth > 0.0)) return 0;
+	if (currParams->mirrorHSP || currParams->mirrorGapped || currParams->deGapifyOutput) return 0;
+	if ((currParams->minMatchCountRatio != 0) || (currParams->minMatchCount > 0)) return 0;
+	if ((currParams->minIdentity > 0) || (currParams->maxIdentity < 1)) return 0;
+	if ((currParams->minCoverage > 0) || (currParams->maxCoverage < 1)) return 0;
+	if ((currParams->minContinuity > 0) || (currParams->maxContinuity < 1)) return 0;
+	if ((currParams->maxMismatchCount >= 0)
+	 || (currParams->maxSeparateGapsCount >= 0)
+	 || (currParams->maxGapColumnsCount >= 0)) return 0;
+	if ((currParams->outputFormat != fmtGenpafPafWfMash)
+	 && (currParams->outputFormat != fmtGenpafPafMinimap2)) return 0;
+	if ((currParams->dotplotFile != NULL) || (currParams->axtFile != NULL) || (currParams->mafFile != NULL)) return 0;
+	if (infer_scores_dbgShowIdentity || gapped_extend_dbgAllowBatches) return 0;
+	if ((currParams->whichStrand < 0) || (targetRev == NULL)) return 0;
+	if ((query->partition.p != NULL) || (query->vq != NULL)) return 0;
+	if ((currParams->verbosity != 0) || (dbgQueryProgress != 0)) return 0;
+	if (dbgDumpQuerySequence || dbgDumpQuerySequence2 || dbgShowAnchors
+	 || (dbgShowHspCountsMin != (u32)-1) || dbgSortAnchorsByDiag || dbgAnchorContent) return 0;
+	(void) target;
+	return 1;
+	}
+
+static void sq_run_parallel_replay
+   (seq*					target,
+	u8*						targetRev,
+	const seq*				query,
+	const ShortQuerySnap*	sqBatch,
+	u8*						sqSeqArena,
+	char*					sqHdrArena,
+	u32						nPar,
+	int						bothStrands,
+	int						collectHspsFromBoth)
+	{
+	if (nPar == 0u) return;
+	RcBpafBlock* bpaf = fast_lastz_cli_get_bpaf_sink ();
+	int useBpaf = (bpaf != NULL)
+	           && (currParams->outputFormat == fmtGenpafPafWfMash)
+	           && (target->revCompFlags == rcf_forward);
+	if (useBpaf)
+		{
+		for (u32 i = 0; i < nPar; i++)
+			{
+			if ((sqBatch[i].revCompFlags != rcf_forward) && (sqBatch[i].revCompFlags != rcf_revcomp))
+				{ useBpaf = 0; break; }
+			}
+		}
+
+	SqParOut* outs = (SqParOut*) zalloc_or_die ("SqParOut", (size_t)nPar * sizeof(SqParOut));
+	SqParCtx  pctx;
+	memset (&pctx, 0, sizeof(pctx));
+	pctx.target          = target;
+	pctx.targetRev       = targetRev;
+	pctx.queryTemplate   = query;
+	pctx.batch           = sqBatch;
+	pctx.seqArena        = sqSeqArena;
+	pctx.hdrArena        = sqHdrArena;
+	pctx.nPar            = nPar;
+	pctx.bothStrands     = bothStrands;
+	pctx.collectFromBoth = collectHspsFromBoth;
+	pctx.useBpaf         = useBpaf;
+	pctx.pafKeys         = (currParams->outputFormat == fmtGenpafPafWfMash)
+	                     ? genpafPafWfMashKeys : genpafPafMinimap2Keys;
+	pctx.outs            = outs;
+	atomic_store_explicit (&pctx.nextIdx, 0u, memory_order_relaxed);
+
+	int nth = fast_lastz_cli_get_threads ();
+	if ((u32) nth > nPar) nth = (int) nPar;
+	if (nth < 1) nth = 1;
+	if (nth >= 2)
+		fast_lastz_cli_parallel_run (sq_parallel_replay_worker, &pctx, nth);
+	else
+		sq_parallel_replay_worker (0, 1, &pctx);
+
+	if (useBpaf)
+		{
+		size_t tot_recs = 0, tot_cig = 0;
+		for (u32 i = 0; i < nPar; i++)
+			{
+			tot_recs += outs[i].nrecs;
+			tot_cig  += outs[i].cig_len;
+			}
+		if (tot_recs > 0)
+			{
+			if (bpaf->num_records + tot_recs > bpaf->cap_records)
+				{
+				size_t ncap = bpaf->cap_records ? bpaf->cap_records : 1024u;
+				while (ncap < bpaf->num_records + tot_recs) ncap *= 2u;
+				bpaf->records = (RcBpafRecord*) realloc (bpaf->records, ncap * sizeof(RcBpafRecord));
+				bpaf->cap_records = ncap;
+				}
+			if (bpaf->num_cigar_ops + tot_cig > bpaf->cap_cigar_ops)
+				{
+				size_t ncap = bpaf->cap_cigar_ops ? bpaf->cap_cigar_ops : 16384u;
+				while (ncap < bpaf->num_cigar_ops + tot_cig) ncap *= 2u;
+				bpaf->cigar_pool = (uint32_t*) realloc (bpaf->cigar_pool, ncap * sizeof(uint32_t));
+				bpaf->cap_cigar_ops = ncap;
+				}
+			for (u32 i = 0; i < nPar; i++)
+				{
+				if (outs[i].nrecs == 0) continue;
+				uint64_t cig_base = (uint64_t) bpaf->num_cigar_ops;
+				if (outs[i].cig_len > 0)
+					{
+					memcpy (bpaf->cigar_pool + bpaf->num_cigar_ops,
+					        outs[i].cig, outs[i].cig_len * sizeof(uint32_t));
+					bpaf->num_cigar_ops += outs[i].cig_len;
+					}
+				for (size_t k = 0; k < outs[i].nrecs; k++)
+					{
+					RcBpafRecord r = outs[i].recs[k];
+					const char* qn = outs[i].qnames[k];
+					const char* tn = outs[i].tnames[k];
+					r.q_contig_id  = rc_bpaf_intern_name (bpaf, qn, strlen (qn));
+					r.t_contig_id  = rc_bpaf_intern_name (bpaf, tn, strlen (tn));
+					r.cigar_offset += cig_base;
+					bpaf->records[bpaf->num_records++] = r;
+					}
+				free (outs[i].recs);
+				free ((void*) outs[i].qnames);
+				free ((void*) outs[i].tnames);
+				free (outs[i].cig);
+				}
+			}
+		}
+	else
+		{
+		for (u32 i = 0; i < nPar; i++)
+			{
+			if ((outs[i].ascii_buf != NULL) && (outs[i].ascii_len > 0))
+				fwrite (outs[i].ascii_buf, 1, outs[i].ascii_len, currParams->outputFile);
+			if (outs[i].ascii_buf != NULL) free (outs[i].ascii_buf);
+			}
+		fflush (currParams->outputFile);
+		}
+	free_if_valid ("SqParOut", outs);
+	}
+
 //=== the actual function main() ===
 
+#ifdef RABBITLASTZ_LIB_MODE
+int rabbitlastz_cli_main
+#else
 int main
+#endif
    (int				argc,
 	char**			argv)
 	{
@@ -1476,22 +1903,6 @@ next_target:
 		}
 	}
 
-	typedef struct
-		{
-		size_t  vOff;
-		size_t  hdrOff;
-		size_t  shortHdrOff;
-		size_t  trueHdrOff;
-		unspos  len;
-		unspos  trueLen;
-		unspos  startLoc;
-		int     revCompFlags;
-		u32     contig;
-		int32_t slotPlus;
-		int32_t slotMinus;
-		} ShortQuerySnap;
-
-	enum { SQ_BATCH_MAX_RECS = 2048, SQ_BATCH_MAX_BP = 1048576 };
 	ShortQuerySnap*         sqBatch     = NULL;
 	FastCliShortQueryInput* sqPreIn     = NULL;
 	u8*                     sqSeqArena  = NULL;
@@ -1581,7 +1992,7 @@ batch_next_query_file:
 
 			if ((!applyChore)
 			 && (targCensus == NULL)
-			 && (query->len < 65536u)
+			 && (query->len < SQ_BATCH_MAX_CONTIG_LEN)
 			 && fast_lastz_cli_can_batch_short_queries (currParams, query)
 			 && another_sequence (query))
 				{
@@ -1643,7 +2054,7 @@ batch_next_query_file:
 					dst->slotMinus    = -1;
 
 					batchBp += query->len;
-					if ((query->len >= 65536u)
+					if ((query->len >= SQ_BATCH_MAX_CONTIG_LEN)
 					 || (sqReplayCnt >= SQ_BATCH_MAX_RECS)
 					 || (batchBp >= SQ_BATCH_MAX_BP)
 					 || (!another_sequence (query)))
@@ -1660,7 +2071,7 @@ batch_next_query_file:
 
 				for (u32 bi = 0; bi < sqReplayCnt; bi++)
 					{
-					if ((sqBatch[bi].len > 0) && (sqBatch[bi].len < 65536u))
+					if ((sqBatch[bi].len > 0) && (sqBatch[bi].len < SQ_BATCH_MAX_CONTIG_LEN))
 						{
 						u32 pi = nPre++;
 						sqPreIn[pi].fwd_v = sqSeqArena + sqBatch[bi].vOff;
@@ -1676,6 +2087,29 @@ batch_next_query_file:
 					fast_lastz_cli_presearch_short_batch (target, currParams, voidHitProcInfo,
 					                                      sqPreIn, nPre, bothStrands);
 					dbg_timing_add (debugClockSegTable);
+
+					if (sq_can_parallel_replay (target, targetRev, query, applyChore, targCensus, statsF,
+					                            hspsAreAdaptive, collectHspsFromBoth, collectHspsSeparately))
+						{
+						u32 nPar = 0;
+						while ((nPar < sqReplayCnt) && ((sqBatch[nPar].len == 0) || (sqBatch[nPar].slotPlus >= 0)))
+							nPar++;
+						if (nPar > 0u)
+							{
+							sq_run_parallel_replay (target, targetRev, query, sqBatch,
+							                        sqSeqArena, sqHdrArena, nPar,
+							                        bothStrands, collectHspsFromBoth);
+							numQueries += (int) nPar;
+							numChores  += (int) nPar;
+							sqReplayIdx = nPar;
+							if (sqReplayIdx >= sqReplayCnt)
+								{
+								sqReplayIdx = 0;
+								sqReplayCnt = 0;
+								continue;
+								}
+							}
+						}
 					}
 				else
 					{
@@ -1848,6 +2282,7 @@ batch_next_query_file:
 			}
 
 		if ((fast_lastz_cli_get_threads() >= 2)
+		 && (!fast_lastz_cli_is_active())
 		 && (curSlotPlus < 0)
 		 && (currParams->whichStrand > 0)
 		 && (!collectHspsFromBoth)
@@ -3730,7 +4165,7 @@ static int run_parallel_both_strands
 		sort_segments (anchors, qSegmentsByPos1);
 		}
 	if ((anchors != NULL) && (anchors->len > 0))
-		reduce_to_points (target, query, currParams->scoring, anchors);
+		fast_lastz_cli_reduce_to_points_mt (target, query, currParams->scoring, anchors);
 
 	memset (&ge_plus, 0, sizeof(ge_plus));
 	query_plus = *query;
@@ -3788,7 +4223,7 @@ static int run_parallel_both_strands
 		}
 	if ((anchors != NULL) && (anchors->len > 0))
 		{
-		reduce_to_points (target, query, currParams->scoring, anchors);
+		fast_lastz_cli_reduce_to_points_mt (target, query, currParams->scoring, anchors);
 		queryRev_minus = (u8*) copy_reverse_of_string ((char*) query->v, query->len);
 		alignList_minus = fast_lastz_cli_gapped_extend_mt
 		                    (target, targetRev, query, queryRev_minus,
@@ -3964,7 +4399,7 @@ void finish_one_strand
 		if (queryRev == NULL)
 			queryRev =  (u8*) copy_reverse_of_string ((char*) query->v,  query->len);
 
-		reduce_to_points (target, query, currParams->scoring, anchors);
+		fast_lastz_cli_reduce_to_points_mt (target, query, currParams->scoring, anchors);
 		if ((anchors != NULL) && (dbgShowAnchors))
 			write_segments (stderr, anchors, target, query, false, dbgShowAnchorsHowOften);
 
@@ -4122,43 +4557,90 @@ void finish_one_strand
 //
 //----------
 
-static void choose_best_anchors
-   (u32			numAnchors)
+static void choose_best_anchors_table
+   (segtable*	tbl,
+	u32			numAnchors)
 	{
 	segment*	seg;
 	score		cutoff;
 	u32			cutoffIx, ix;
 
-	// check for special case where no limit is to be performed
+	if ((numAnchors == 0) || (tbl == NULL)) return;
+	if (tbl->len <= numAnchors) return;
 
-	if (numAnchors == 0) return;
+	// Fast O(N) exact two-level 16-bit radix score selection + pre-compaction when tbl->len >> numAnchors
+#if (scoreType == 'I')
+	if (tbl->len > numAnchors * 2u && !dbgShowAnchors)
+		{
+		const u32 n = tbl->len;
+		segment* segs = tbl->seg;
+		u32* cnt_hi = (u32*) calloc (65536u, sizeof(u32));
+		if (cnt_hi != NULL)
+			{
+			for (ix = 0; ix < n; ix++)
+				{
+				u32 us = ((u32) segs[ix].s) ^ 0x80000000u;
+				cnt_hi[us >> 16]++;
+				}
+			u32 rem = numAnchors;
+			u32 target_hi = 0u;
+			for (int hi = 65535; hi >= 0; hi--)
+				{
+				if (cnt_hi[hi] >= rem) { target_hi = (u32) hi; break; }
+				rem -= cnt_hi[hi];
+				}
+			memset (cnt_hi, 0, 65536u * sizeof(u32)); // reuse as cnt_lo[65536]
+			for (ix = 0; ix < n; ix++)
+				{
+				u32 us = ((u32) segs[ix].s) ^ 0x80000000u;
+				if ((us >> 16) == target_hi) cnt_hi[us & 0xFFFFu]++;
+				}
+			u32 target_lo = 0u;
+			for (int lo = 65535; lo >= 0; lo--)
+				{
+				if (cnt_hi[lo] >= rem) { target_lo = (u32) lo; break; }
+				rem -= cnt_hi[lo];
+				}
+			free (cnt_hi);
 
-	// if we don't have more than N anchors, there's nothing to do
+			score exact_cut = (score) (((target_hi << 16) | target_lo) ^ 0x80000000u);
+			u32 dst = 0u;
+			for (ix = 0; ix < n; ix++)
+				{
+				if (segs[ix].s >= exact_cut)
+					{
+					if (dst != ix) segs[dst] = segs[ix];
+					dst++;
+					}
+				}
+			tbl->len = dst;
+			sort_segments (tbl, qSegmentsByDecreasingScore);
+			return;
+			}
+		}
+#endif
 
-	if (anchors->len <= numAnchors) return;
+	sort_segments (tbl, qSegmentsByDecreasingScore);
 
-	// sort from high score to low score with disregard to strand
-
-	sort_segments (anchors, qSegmentsByDecreasingScore);
-
-	// extend the cutoff point to include all anchors that score as well as
-	// the Nth best
-
-	seg = &anchors->seg[numAnchors-1];     // (Nth best score)
+	seg = &tbl->seg[numAnchors-1];
 	cutoff = seg->s;
 
 	cutoffIx = 0;
-	for (ix=numAnchors ; ix<anchors->len ; ix++)
+	for (ix=numAnchors ; ix<tbl->len ; ix++)
 		{
-		seg = &anchors->seg[ix];
+		seg = &tbl->seg[ix];
 		if (seg->s < cutoff)
 			{ cutoffIx = ix;  break; }
 		}
 
-	// truncate the list
-
 	if (cutoffIx > 0)
-		anchors->len = cutoffIx;
+		tbl->len = cutoffIx;
+	}
+
+static void choose_best_anchors
+   (u32			numAnchors)
+	{
+	choose_best_anchors_table (anchors, numAnchors);
 	}
 
 //----------
@@ -11195,4 +11677,501 @@ static void lastz_show_stats
 	fprintf (f, "-------------------\n");
 #endif // collect_stats
 	}
+
+//----------
+//
+// In-process zero-copy target index & binary RcBpafBlock alignment API
+//
+//----------
+
+typedef struct LzInprocTarget
+	{
+	control                 lz;
+	control                 iz;
+	seq*                    target;
+	u8*                     targetRev;
+	postable*               targPositions;
+	tback*                  traceback;
+	FILE*                   nullOut;
+	int                     emptyTarget;
+	ShortQuerySnap*         sqBatch;
+	FastCliShortQueryInput* sqPreIn;
+	u8*                     sqSeqArena;
+	size_t                  sqSeqCap;
+	char*                   sqHdrArena;
+	size_t                  sqHdrCap;
+	} LzInprocTarget;
+
+void* lz_inproc_target_build
+   (const char*        target_fasta,
+	size_t             target_len,
+	const char* const* extra_args,
+	int                num_extra_args,
+	int                threads)
+	{
+	if (target_fasta == NULL) return NULL;
+	fast_lastz_cli_set_threads (threads > 0 ? threads : 1);
+
+	LzInprocTarget* h = (LzInprocTarget*) calloc (1, sizeof(LzInprocTarget));
+	if (h == NULL) return NULL;
+
+	h->nullOut = fopen ("/dev/null", "wb");
+	if (h->nullOut == NULL)
+		{
+		free (h);
+		return NULL;
+		}
+
+	debug              = 0;
+	showDefaults       = false;
+	showDefaultsStderr = false;
+	showDefaultsExit   = false;
+	showProgress       = false;
+
+	int hasFormat = 0;
+	for (int i = 0; i < num_extra_args; i++)
+		{
+		if ((extra_args[i] != NULL) && (strncmp (extra_args[i], "--format=", 9) == 0))
+			hasFormat = 1;
+		}
+
+	int maxArgc = num_extra_args + 6;
+	char** argv = (char**) calloc ((size_t)(maxArgc + 1), sizeof(char*));
+	int argc = 0;
+	argv[argc++] = "rabbitlastz";
+	argv[argc++] = "/@rc_mem_tgt@.fa[multiple][nameparse=darkspace]";
+	argv[argc++] = "/@rc_mem_qry@.fa[nameparse=darkspace]";
+	for (int i = 0; i < num_extra_args; i++)
+		{
+		if (extra_args[i] != NULL) argv[argc++] = (char*) extra_args[i];
+		}
+	if (!hasFormat)
+		argv[argc++] = "--format=paf:wfmash";
+	argv[argc] = NULL;
+
+	currParams = NULL;
+	parse_options (argc, argv, &h->lz, &h->iz);
+	free (argv);
+
+	if ((h->lz.outputFile != NULL) && (h->lz.outputFile != stdout) && (h->lz.outputFile != stderr))
+		fclose (h->lz.outputFile);
+	h->lz.outputFile = h->nullOut;
+	currParams = &h->lz;
+
+	if (target_len == 0)
+		{
+		h->emptyTarget = 1;
+		return h;
+		}
+
+	fast_lastz_register_mem_fasta (0, target_fasta, target_len);
+	h->target = open_sequence_file (currParams->seq1Filename, seq_type_unknown,
+	                                false, NULL, currParams->targetMem,
+	                                currParams->needTrueLengths,
+	                                currParams->allowAmbiDNA, NULL);
+	fast_lastz_register_mem_fasta (0, NULL, 0);
+	currParams->seq1 = h->target;
+
+	if ((!load_sequence (h->target)) || (h->target->len == 0))
+		{
+		h->emptyTarget = 1;
+		return h;
+		}
+
+	if (currParams->gappedExtend)
+		{
+		h->targetRev     = (u8*) copy_reverse_of_string ((char*) h->target->v, h->target->len);
+		currParams->rev1 = h->targetRev;
+		h->traceback     = new_traceback (currParams->tracebackMem);
+		currParams->traceback = h->traceback;
+		}
+
+	resolve_score_thresh (&currParams->hspThreshold,    h->target->len);
+	resolve_score_thresh (&currParams->gappedThreshold, h->target->len);
+
+	if (fast_lastz_cli_can_accelerate (currParams, h->target, NULL, 0))
+		{
+		fast_lastz_cli_build_target (h->target, currParams);
+		}
+	else
+		{
+		h->targPositions = build_seed_position_table
+		                     (h->target, 0, h->target->len,
+		                      currParams->upperCharToBits, currParams->hitSeed,
+		                      currParams->step);
+		if (currParams->wordCountKeep > 0)
+			currParams->wordCountLimit = find_position_table_limit
+			                               (h->targPositions, currParams->wordCountKeep);
+		if (currParams->wordCountLimit > 0)
+			limit_position_table (h->targPositions, currParams->wordCountLimit,
+			                      currParams->maxWordCountChasm);
+		}
+
+	return h;
+	}
+
+int lz_inproc_align_bpaf
+   (void*        handle,
+	const char*  query_fasta,
+	size_t       query_len,
+	int          threads,
+	RcBpafBlock* out_bpaf)
+	{
+	if ((handle == NULL) || (out_bpaf == NULL)) return -1;
+	LzInprocTarget* h = (LzInprocTarget*) handle;
+	rc_bpaf_block_clear (out_bpaf);
+	if (h->emptyTarget || (query_fasta == NULL) || (query_len == 0))
+		return 0;
+
+	fast_lastz_cli_set_threads (threads > 0 ? threads : 1);
+	currParams = &h->lz;
+	currParams->outputFile = h->nullOut;
+
+	unspos coverageLimit = (currParams->hspThreshold.t == 'S') ? 0 : currParams->hspThreshold.c;
+	if (anchors == NULL)
+		anchors = new_segment_table (numDefaultAnchors, coverageLimit);
+	else
+		{
+		empty_segment_table (anchors);
+		limit_segment_table (anchors, coverageLimit);
+		}
+
+	hitprocessor hitProc = NULL;
+	void* voidHitProcInfo = NULL;
+	set_up_hit_processor (currParams, false, &hitProc, &voidHitProcInfo);
+	hitprocinfo* hitProcInfo = (hitprocinfo*) voidHitProcInfo;
+	if (hitProcInfo != NULL) hitProcInfo->posFilter = false;
+
+	int hspsAreAdaptive = (currParams->hspThreshold.t != 'S');
+	int collectHspsFromBoth = hspsAreAdaptive
+	                       || (currParams->searchLimit > 0)
+	                       || (currParams->numBestHsps > 0);
+	int collectHspsSeparately = false;
+	if (collectHspsFromBoth)
+		{
+		collectHspsSeparately = true;
+		if (hspsAreAdaptive)             collectHspsSeparately = false;
+		if (currParams->numBestHsps > 0) collectHspsSeparately = false;
+		}
+	if (collectHspsFromBoth && (secondaryAnchors == NULL))
+		secondaryAnchors = new_segment_table (numDefaultAnchors, 0);
+	else if (secondaryAnchors != NULL)
+		empty_segment_table (secondaryAnchors);
+
+	fast_lastz_register_mem_fasta (1, query_fasta, query_len);
+	seq* query = open_sequence_file ("/@rc_mem_qry@.fa[nameparse=darkspace]",
+	                                 seq_type_unknown, true, NULL,
+	                                 currParams->queryMem,
+	                                 currParams->needTrueLengths,
+	                                 currParams->allowAmbiDNA,
+	                                 currParams->maskedScoring->qToComplement);
+	fast_lastz_register_mem_fasta (1, NULL, 0);
+	currParams->seq2 = query;
+	if (hitProcInfo != NULL) hitProcInfo->seq2 = query;
+
+	if (!another_sequence (query))
+		{
+		free_sequence (query);
+		currParams->seq2 = NULL;
+		return 0;
+		}
+
+	fast_lastz_cli_set_bpaf_sink (out_bpaf);
+	fast_lastz_cli_set_active_batch_slot (-1);
+
+	u32     sqReplayIdx  = 0;
+	u32     sqReplayCnt  = 0;
+	int32_t curSlotPlus  = -1;
+	int32_t curSlotMinus = -1;
+
+	while (true)
+		{
+		curSlotPlus  = -1;
+		curSlotMinus = -1;
+		fast_lastz_cli_set_active_batch_slot (-1);
+
+		if (sqReplayIdx < sqReplayCnt)
+			{
+			const ShortQuerySnap* rec = &h->sqBatch[sqReplayIdx++];
+			query->len          = rec->len;
+			query->trueLen      = rec->trueLen;
+			query->startLoc     = rec->startLoc;
+			query->revCompFlags = rec->revCompFlags;
+			query->contig       = rec->contig;
+			if (rec->len > 0) memcpy (query->v, h->sqSeqArena + rec->vOff, (size_t)rec->len + 1u);
+			else if (query->v != NULL) query->v[0] = 0;
+			if (query->header != NULL)
+				{
+				if (rec->hdrOff != (size_t)-1) strcpy (query->header, h->sqHdrArena + rec->hdrOff);
+				else query->header[0] = 0;
+				}
+			if (query->shortHeader != NULL)
+				{
+				if (rec->shortHdrOff != (size_t)-1) strcpy (query->shortHeader, h->sqHdrArena + rec->shortHdrOff);
+				else query->shortHeader[0] = 0;
+				}
+			if (query->trueHeader != NULL)
+				{
+				if (rec->trueHdrOff != (size_t)-1) strcpy (query->trueHeader, h->sqHdrArena + rec->trueHdrOff);
+				else query->trueHeader[0] = 0;
+				}
+			curSlotPlus  = rec->slotPlus;
+			curSlotMinus = rec->slotMinus;
+			}
+		else
+			{
+			if (!load_sequence (query)) break;
+
+			if ((query->len < SQ_BATCH_MAX_CONTIG_LEN)
+			 && fast_lastz_cli_can_batch_short_queries (currParams, query)
+			 && another_sequence (query))
+				{
+				u32    batchBp     = 0;
+				u32    nPre        = 0;
+				int    bothStrands = (currParams->whichStrand > 0) ? 1 : 0;
+				size_t sqSeqUsed   = 0;
+				size_t sqHdrUsed   = 0;
+
+				if (h->sqBatch == NULL)
+					{
+					h->sqBatch = (ShortQuerySnap*) malloc_or_die ("inproc.sqBatch", SQ_BATCH_MAX_RECS * sizeof(ShortQuerySnap));
+					h->sqPreIn = (FastCliShortQueryInput*) malloc_or_die ("inproc.sqPreIn", SQ_BATCH_MAX_RECS * sizeof(FastCliShortQueryInput));
+					}
+				sqReplayCnt = 0;
+				sqReplayIdx = 0;
+
+				while (true)
+					{
+					ShortQuerySnap* dst = &h->sqBatch[sqReplayCnt++];
+					size_t needSeq = (size_t)query->len + 1u;
+					if (sqSeqUsed + needSeq > h->sqSeqCap)
+						{
+						size_t ncap = (h->sqSeqCap == 0) ? (2u << 20) : (h->sqSeqCap * 2u);
+						while (ncap < sqSeqUsed + needSeq) ncap *= 2u;
+						h->sqSeqArena = (u8*) realloc_or_die ("inproc.sqSeqArena", h->sqSeqArena, ncap);
+						h->sqSeqCap   = ncap;
+						}
+					dst->vOff = sqSeqUsed;
+					if (query->len > 0) memcpy (h->sqSeqArena + sqSeqUsed, query->v, needSeq);
+					else                h->sqSeqArena[sqSeqUsed] = 0;
+					sqSeqUsed += needSeq;
+
+					size_t hl  = (query->header      != NULL) ? (strlen(query->header)      + 1u) : 0u;
+					size_t shl = (query->shortHeader != NULL) ? (strlen(query->shortHeader) + 1u) : 0u;
+					size_t thl = (query->trueHeader  != NULL) ? (strlen(query->trueHeader)  + 1u) : 0u;
+					if (sqHdrUsed + hl + shl + thl > h->sqHdrCap)
+						{
+						size_t ncap = (h->sqHdrCap == 0) ? (512u << 10) : (h->sqHdrCap * 2u);
+						while (ncap < sqHdrUsed + hl + shl + thl) ncap *= 2u;
+						h->sqHdrArena = (char*) realloc_or_die ("inproc.sqHdrArena", h->sqHdrArena, ncap);
+						h->sqHdrCap   = ncap;
+						}
+					if (hl > 0u)  { dst->hdrOff      = sqHdrUsed; memcpy (h->sqHdrArena + sqHdrUsed, query->header,      hl);  sqHdrUsed += hl;  }
+					else          { dst->hdrOff      = (size_t)-1; }
+					if (shl > 0u) { dst->shortHdrOff = sqHdrUsed; memcpy (h->sqHdrArena + sqHdrUsed, query->shortHeader, shl); sqHdrUsed += shl; }
+					else          { dst->shortHdrOff = (size_t)-1; }
+					if (thl > 0u) { dst->trueHdrOff  = sqHdrUsed; memcpy (h->sqHdrArena + sqHdrUsed, query->trueHeader,  thl); sqHdrUsed += thl; }
+					else          { dst->trueHdrOff  = (size_t)-1; }
+
+					dst->len          = query->len;
+					dst->trueLen      = query->trueLen;
+					dst->startLoc     = query->startLoc;
+					dst->revCompFlags = query->revCompFlags;
+					dst->contig       = query->contig;
+					dst->slotPlus     = -1;
+					dst->slotMinus    = -1;
+
+					batchBp += query->len;
+					if ((query->len >= SQ_BATCH_MAX_CONTIG_LEN)
+					 || (sqReplayCnt >= SQ_BATCH_MAX_RECS)
+					 || (batchBp >= SQ_BATCH_MAX_BP)
+					 || (!another_sequence (query)))
+						break;
+
+					if (!load_sequence (query)) break;
+					}
+
+				for (u32 bi = 0; bi < sqReplayCnt; bi++)
+					{
+					if ((h->sqBatch[bi].len > 0) && (h->sqBatch[bi].len < SQ_BATCH_MAX_CONTIG_LEN))
+						{
+						u32 pi = nPre++;
+						h->sqPreIn[pi].fwd_v = h->sqSeqArena + h->sqBatch[bi].vOff;
+						h->sqPreIn[pi].len   = h->sqBatch[bi].len;
+						h->sqBatch[bi].slotPlus  = bothStrands ? (int32_t)(2u * pi) : (int32_t)pi;
+						h->sqBatch[bi].slotMinus = bothStrands ? (int32_t)(2u * pi + 1u) : -1;
+						}
+					}
+
+				if ((nPre >= 2u) || ((nPre == 1u) && bothStrands))
+					{
+					fast_lastz_cli_presearch_short_batch (h->target, currParams, voidHitProcInfo,
+					                                      h->sqPreIn, nPre, bothStrands);
+					if (sq_can_parallel_replay (h->target, h->targetRev, query, false, NULL, NULL,
+					                            hspsAreAdaptive, collectHspsFromBoth, collectHspsSeparately))
+						{
+						u32 nPar = 0;
+						while ((nPar < sqReplayCnt) && ((h->sqBatch[nPar].len == 0) || (h->sqBatch[nPar].slotPlus >= 0)))
+							nPar++;
+						if (nPar > 0u)
+							{
+							sq_run_parallel_replay (h->target, h->targetRev, query, h->sqBatch,
+							                        h->sqSeqArena, h->sqHdrArena, nPar,
+							                        bothStrands, collectHspsFromBoth);
+							sqReplayIdx = nPar;
+							if (sqReplayIdx >= sqReplayCnt)
+								{
+								sqReplayIdx = 0;
+								sqReplayCnt = 0;
+								continue;
+								}
+							}
+						}
+					}
+				else
+					{
+					for (u32 bi = 0; bi < sqReplayCnt; bi++)
+						{
+						h->sqBatch[bi].slotPlus  = -1;
+						h->sqBatch[bi].slotMinus = -1;
+						}
+					}
+
+				const ShortQuerySnap* rec0 = &h->sqBatch[sqReplayIdx++];
+				query->len          = rec0->len;
+				query->trueLen      = rec0->trueLen;
+				query->startLoc     = rec0->startLoc;
+				query->revCompFlags = rec0->revCompFlags;
+				query->contig       = rec0->contig;
+				if (rec0->len > 0) memcpy (query->v, h->sqSeqArena + rec0->vOff, (size_t)rec0->len + 1u);
+				else if (query->v != NULL) query->v[0] = 0;
+				if (query->header != NULL)
+					{
+					if (rec0->hdrOff != (size_t)-1) strcpy (query->header, h->sqHdrArena + rec0->hdrOff);
+					else query->header[0] = 0;
+					}
+				if (query->shortHeader != NULL)
+					{
+					if (rec0->shortHdrOff != (size_t)-1) strcpy (query->shortHeader, h->sqHdrArena + rec0->shortHdrOff);
+					else query->shortHeader[0] = 0;
+					}
+				if (query->trueHeader != NULL)
+					{
+					if (rec0->trueHdrOff != (size_t)-1) strcpy (query->trueHeader, h->sqHdrArena + rec0->trueHdrOff);
+					else query->trueHeader[0] = 0;
+					}
+				curSlotPlus  = rec0->slotPlus;
+				curSlotMinus = rec0->slotMinus;
+				}
+			}
+
+		if (query->len == 0) continue;
+		if (currParams->minMatchCountRatio != 0)
+			currParams->minMatchCount = (u32) ceil (query->trueLen * currParams->minMatchCountRatio);
+		if (currParams->whichStrand < 0)
+			rev_comp_sequence (query, currParams->scoring->qToComplement);
+
+		init_output_for_query ();
+		int emptyAnchors = true;
+
+		fast_lastz_cli_set_active_batch_slot (curSlotPlus);
+		int abortQuery = !start_one_strand (h->target, h->targPositions, query,
+		                                    emptyAnchors, 0, hitProc, voidHitProcInfo);
+		fast_lastz_cli_set_active_batch_slot (-1);
+		emptyAnchors = false;
+		if (abortQuery) continue;
+
+		if (!collectHspsFromBoth)
+			{
+			if (currParams->numBestHsps > 0)
+				choose_best_anchors (currParams->numBestHsps);
+			finish_one_strand (h->target, h->targetRev, h->targPositions, query, NULL,
+			                   h->traceback, NULL);
+			}
+
+		if (currParams->whichStrand > 0)
+			{
+			rev_comp_sequence (query, currParams->scoring->qToComplement);
+			u32 prevAnchorCount = 0;
+			if (collectHspsSeparately)
+				{
+				prevAnchorCount = anchors->len;
+				swap_anchor_sets ();
+				empty_segment_table (anchors);
+				limit_segment_table (anchors, 0);
+				}
+
+			fast_lastz_cli_set_active_batch_slot (curSlotMinus);
+			abortQuery = !start_one_strand (h->target, h->targPositions, query,
+			                                emptyAnchors || (!collectHspsFromBoth),
+			                                prevAnchorCount, hitProc, voidHitProcInfo);
+			fast_lastz_cli_set_active_batch_slot (-1);
+			if (abortQuery) continue;
+
+			if (currParams->numBestHsps > 0)
+				choose_best_anchors (currParams->numBestHsps);
+			if (collectHspsFromBoth && !collectHspsSeparately)
+				split_anchors (query->revCompFlags);
+
+			finish_one_strand (h->target, h->targetRev, h->targPositions, query, NULL,
+			                   h->traceback, NULL);
+
+			if (collectHspsFromBoth)
+				{
+				swap_anchor_sets ();
+				rev_comp_sequence (query, currParams->scoring->qToComplement);
+				}
+			}
+
+		if (collectHspsFromBoth)
+			{
+			init_output_for_strand ();
+			finish_one_strand (h->target, h->targetRev, h->targPositions, query, NULL,
+			                   h->traceback, NULL);
+			}
+		}
+
+	fast_lastz_cli_set_active_batch_slot (-1);
+	fast_lastz_cli_set_bpaf_sink (NULL);
+	free_sequence (query);
+	currParams->seq2 = NULL;
+	return 0;
+	}
+
+void lz_inproc_target_destroy (void* handle)
+	{
+	if (handle == NULL) return;
+	LzInprocTarget* h = (LzInprocTarget*) handle;
+	fast_lastz_cli_set_active_batch_slot (-1);
+	fast_lastz_cli_set_bpaf_sink (NULL);
+
+	if (h->sqBatch    != NULL) free_if_valid ("inproc.sqBatch",    h->sqBatch);
+	if (h->sqPreIn    != NULL) free_if_valid ("inproc.sqPreIn",    h->sqPreIn);
+	if (h->sqSeqArena != NULL) free_if_valid ("inproc.sqSeqArena", h->sqSeqArena);
+	if (h->sqHdrArena != NULL) free_if_valid ("inproc.sqHdrArena", h->sqHdrArena);
+
+	if (h->target != NULL)        free_sequence (h->target);
+	if (h->targetRev != NULL)     free_if_valid ("inproc.targetRev", h->targetRev);
+	if (h->targPositions != NULL) free_position_table (h->targPositions);
+	if (h->traceback != NULL)     free_traceback (h->traceback);
+	if (h->nullOut != NULL)       fclose (h->nullOut);
+
+	free_if_valid  ("inproc.seq1Filename",  h->lz.seq1Filename);
+	free_if_valid  ("inproc.seq2Filename",  h->lz.seq2Filename);
+	free_if_valid  ("inproc.args",          h->lz.args);
+	free_score_set ("inproc.scoring",       h->lz.scoring);
+	free_score_set ("inproc.maskedScoring", h->lz.maskedScoring);
+	free_seeds     (h->lz.hitSeed);
+	free_seeds     (h->lz.innerSeed);
+	free_if_valid  ("inproc.outputInfo",    h->lz.outputInfo);
+
+	free_if_valid  ("inproc.iz.inferFile",  h->iz.ic.inferFilename);
+	free_seeds     (h->iz.hitSeed);
+	free_score_set ("inproc.iz.scoring",    h->iz.scoring);
+	free_score_set ("inproc.iz.maskedScor", h->iz.maskedScoring);
+
+	if (currParams == &h->lz) currParams = NULL;
+	free (h);
+	}
+
 

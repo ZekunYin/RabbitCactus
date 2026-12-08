@@ -364,6 +364,56 @@ int main(int argc, char **argv) {
         std::ofstream ofs(trim_path, std::ios::binary);
         ofs.write(trimmed_buf, static_cast<std::streamsize>(trimmed_len));
     }
+
+    /* Phase 3 direct in-process RcLastzTargetIndex -> RcBpafBlock -> rc_paffy_left_align_dechunk_bpaf bit-exact check */
+    RcPaffySeqMap *t_map = rc_paffy_seqmap_from_mem(t_fa.data(), t_fa.size());
+    RcPaffySeqMap *q_map = rc_paffy_seqmap_from_mem(q_fa.data(), q_fa.size());
+    assert(t_map != nullptr && q_map != nullptr);
+
+    for (int mode = 0; mode < 2; ++mode) {
+        const char *args_m[5] = {
+            "--step=2",
+            "--ambiguous=iupac,100,100",
+            "--ydrop=3000",
+            "--format=paf:wfmash",
+            "--queryhspbest=300000"
+        };
+        int nargs = (mode == 0) ? 4 : 5;
+
+        char *ref_paf = nullptr;
+        size_t ref_paf_len = 0;
+        assert(rc_lastz_align_mem(lz_bin, shm_dir, t_fa.data(), t_fa.size(), q_fa.data(), q_fa.size(),
+                                  args_m, nargs, 4, &ref_paf, &ref_paf_len) == 0);
+        char *ref_dec = nullptr;
+        size_t ref_dec_len = 0;
+        assert(rc_paffy_left_align_dechunk_mem(ref_paf, ref_paf_len, t_map, q_map,
+                                               RC_PAFFY_LEFT_ALIGN, false, false, 4,
+                                               &ref_dec, &ref_dec_len) == 0);
+
+        RcLastzTargetIndex *tidx = rc_lastz_target_index_build(t_fa.data(), t_fa.size(), args_m, nargs, 4);
+        assert(tidx != nullptr);
+        RcBpafBlock bpaf;
+        rc_bpaf_block_init(&bpaf);
+        assert(rc_lastz_align_bpaf(tidx, q_fa.data(), q_fa.size(), 4, &bpaf) == 0);
+        assert(bpaf.num_records > 0);
+
+        char *bpaf_dec = nullptr;
+        size_t bpaf_dec_len = 0;
+        assert(rc_paffy_left_align_dechunk_bpaf(&bpaf, t_map, q_map,
+                                                RC_PAFFY_LEFT_ALIGN, false, false, 4,
+                                                &bpaf_dec, &bpaf_dec_len) == 0);
+        assert(bpaf_dec_len == ref_dec_len);
+        assert(std::memcmp(bpaf_dec, ref_dec, ref_dec_len) == 0);
+
+        std::free(bpaf_dec);
+        std::free(ref_dec);
+        std::free(ref_paf);
+        rc_bpaf_block_free(&bpaf);
+        rc_lastz_target_index_destroy(tidx);
+    }
+    rc_paffy_seqmap_destroy(t_map);
+    rc_paffy_seqmap_destroy(q_map);
+
     std::free(paf_buf);
     std::free(trimmed_buf);
     return 0;

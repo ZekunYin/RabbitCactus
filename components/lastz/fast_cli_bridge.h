@@ -7,11 +7,19 @@
 #include "segment.h"
 #include "gapped_extend.h"
 #include "lastz.h"
+#include "../../include/rc_core/rc_types.h"
 
 FILE *fast_lastz_open_seq_stream(const char *filename);
+void  fast_lastz_register_mem_fasta(int slot, const char *data, size_t len);
 
 void fast_lastz_cli_set_threads(int n);
 int  fast_lastz_cli_get_threads(void);
+
+void      fast_lastz_cli_set_bpaf_sink(RcBpafBlock *bpaf);
+RcBpafBlock *fast_lastz_cli_get_bpaf_sink(void);
+
+void   fast_lastz_cli_parallel_run(void (*fn)(int tid, int nth, void *arg), void *arg, int nth);
+tback *fast_lastz_cli_get_tls_tb(u32 tb_bytes);
 
 typedef struct {
     const u8 *fwd_v;
@@ -27,7 +35,10 @@ void fast_lastz_cli_presearch_short_batch(
     const FastCliShortQueryInput *queries, uint32_t n_queries,
     int both_strands);
 void fast_lastz_cli_set_active_batch_slot(int32_t slot_idx);
+uint32_t fast_lastz_cli_get_batch_slot_count(int32_t slot_idx);
+segtable *fast_lastz_cli_fill_batch_slot_anchors(int32_t slot_idx, segtable *dst_anchors, int rcf_id, const u8 **out_rc);
 void fast_lastz_cli_search_strand(seq *target, seq *query, control *p, void *hitProcInfo);
+void fast_lastz_cli_reduce_to_points_mt(seq *seq1, seq *seq2, scoreset *scoring, segtable *anchors);
 alignel *fast_lastz_cli_gapped_extend_mt(
     seq *seq1, u8 *rev1, seq *seq2, u8 *rev2,
     int inhibitTrivial, scoreset *scoring, segtable *anchors,

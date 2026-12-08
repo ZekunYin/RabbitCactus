@@ -17,8 +17,47 @@
 #include <omp.h>
 #endif
 
+#include <errno.h>
 #include <sys/resource.h>
 #include <time.h>
+#include <unistd.h>
+
+typedef struct {
+    uint32_t destSlot;
+    uint32_t nSubTasks;
+    uint64_t payloadBytes;
+} RcBarBatchFrameHdr;
+
+static bool rcBar_readFdExact(int fd, void *dst, size_t len) {
+    uint8_t *p = (uint8_t *)dst;
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t r = read(fd, p, rem > (1u << 20) ? (1u << 20) : rem);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        p += (size_t)r;
+        rem -= (size_t)r;
+    }
+    return true;
+}
+
+static bool rcBar_writeFdExact(int fd, const void *src, size_t len) {
+    const uint8_t *p = (const uint8_t *)src;
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t w = write(fd, p, rem > (1u << 20) ? (1u << 20) : rem);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        p += (size_t)w;
+        rem -= (size_t)w;
+    }
+    return true;
+}
 
 /* Minutes below an hour, hours above it: a bar phase runs from seconds on a test to two days
  * on a 22 Gb genome, and "2418m elapsed" helps nobody. */
@@ -87,6 +126,192 @@ stPinch *getNextAlignedPairAlignment(stSortedSetIterator *it, stPinch *pinchToFi
 bool blockFilterFn(stPinchBlock *pinchBlock, void *extraArg) {
     FilterArgs *f = extraArg;
     return !stCaf_containsRequiredSpecies(pinchBlock, f->flower, f->minimumIngroupDegree, f->minimumOutgroupDegree, f->minimumDegree, f->minimumNumberOfSpecies);
+}
+
+#define BAR_STAGE_A_LARGE_FLOWER_BP   32768LL
+#define BAR_STAGE_A_WAVE_MAX_BP       (128LL << 20)
+#define BAR_STAGE_A_WAVE_MAX_FLOWERS  2048LL
+
+typedef struct {
+    int64_t flowerLocalIdx;
+    End *end;
+    stSortedSet *alignment;
+} BarEndTask;
+
+typedef struct {
+    int64_t adjLen;
+    int64_t idx;
+} BarEndSchedKey;
+
+static int cmpBarEndSchedKeyDesc(const void *a, const void *b) {
+    const BarEndSchedKey *ka = (const BarEndSchedKey *)a;
+    const BarEndSchedKey *kb = (const BarEndSchedKey *)b;
+    if (ka->adjLen != kb->adjLen) {
+        return (ka->adjLen < kb->adjLen) ? 1 : -1;
+    }
+    return (ka->idx > kb->idx) ? 1 : ((ka->idx < kb->idx) ? -1 : 0);
+}
+
+typedef struct {
+    CactusParams *params;
+    CactusDisk *cactusDisk;
+    stList *listOfEndAlignmentFiles;
+    Name nameBase;
+    const int64_t *nameOffsets;
+    int64_t flowerNumber;
+    int64_t totalBases;
+    time_t barStartTime;
+    bool reportProgress;
+    bool usePoa;
+    int64_t maximumLength;
+    int64_t poaWindow;
+    int64_t maskFilter;
+    int64_t poaMaxProgRows;
+    double poaMaxLenDiff;
+    PoaParameters *poaParameters;
+    StateMachine *sM;
+    int64_t spanningTrees;
+    bool useProgressiveMerging;
+    float matchGamma;
+    PairwiseAlignmentParameters *pairwiseAlignmentParameters;
+    bool pruneOutStubAlignments;
+    int64_t minIngroupDeg;
+    int64_t minOutgroupDeg;
+    int64_t minBlockDeg;
+    int64_t minNumSpecies;
+    time_t *lastReportTime;
+    int64_t *lastReportBases;
+    int64_t *basesDone;
+    int64_t *flowersDone;
+    int64_t *flowersInFlight;
+} BarRunCtx;
+
+static void bar_finishOneFlower(const BarRunCtx *ctx, int64_t j, Flower *flower,
+                                int64_t flowerBasesForReport, stHash *precomputedEndAlignments) {
+    cactus_retentionGuard();
+
+    cactusDisk_pushNameInterval(ctx->cactusDisk,
+                                ctx->nameBase + ctx->nameOffsets[j],
+                                ctx->nameOffsets[j + 1] - ctx->nameOffsets[j]);
+    st_randomSeed(flower_getName(flower));
+
+    if (ctx->reportProgress) {
+#if defined(_OPENMP)
+#pragma omp atomic update
+#endif
+        (*ctx->flowersInFlight)++;
+    }
+
+    FilterArgs *fa = st_calloc(1, sizeof(FilterArgs));
+    fa->minimumIngroupDegree = ctx->minIngroupDeg;
+    fa->minimumOutgroupDegree = ctx->minOutgroupDeg;
+    fa->minimumDegree = ctx->minBlockDeg;
+    fa->minimumNumberOfSpecies = ctx->minNumSpecies;
+    fa->flower = flower;
+
+    void *alignments;
+    if (ctx->usePoa) {
+        alignments = make_flower_alignment_poa(flower, ctx->maximumLength, ctx->poaWindow, ctx->maskFilter,
+                                               ctx->poaMaxProgRows, ctx->poaMaxLenDiff, ctx->poaParameters);
+        st_logDebug("Created the poa alignments: %" PRIi64 " poa alignment blocks for flower\n", stList_length(alignments));
+    } else if (ctx->listOfEndAlignmentFiles != NULL) {
+        alignments = makeFlowerAlignment3(ctx->sM, flower, ctx->listOfEndAlignmentFiles,
+                                          ctx->spanningTrees, ctx->maximumLength,
+                                          ctx->useProgressiveMerging, ctx->matchGamma,
+                                          ctx->pairwiseAlignmentParameters, ctx->pruneOutStubAlignments);
+        st_logDebug("Created the alignment: %" PRIi64 " pairs for flower\n", stSortedSet_size(alignments));
+    } else {
+        alignments = makeFlowerAlignmentWithPrecomputed(ctx->sM, flower, precomputedEndAlignments,
+                                                        ctx->spanningTrees, ctx->maximumLength,
+                                                        ctx->useProgressiveMerging, ctx->matchGamma,
+                                                        ctx->pairwiseAlignmentParameters, ctx->pruneOutStubAlignments);
+        st_logDebug("Created the alignment: %" PRIi64 " pairs for flower\n", stSortedSet_size(alignments));
+    }
+
+    stPinchIterator *pinchIterator = ctx->usePoa
+        ? stPinchIterator_constructFromAlignedBlocks(alignments)
+        : stPinchIterator_constructFromAlignedPairs(alignments, getNextAlignedPairAlignment);
+
+    stPinchThreadSet *threadSet = stCaf_setup(flower);
+    stCaf_anneal(threadSet, pinchIterator, NULL, flower);
+
+    if (fa->minimumDegree < 2) {
+        stCaf_makeDegreeOneBlocks(threadSet);
+    }
+    if (fa->minimumIngroupDegree > 0 || fa->minimumOutgroupDegree > 0 || fa->minimumDegree > 1) {
+        stCaf_melt(flower, threadSet, blockFilterFn, fa, 0, 0, 0, INT64_MAX);
+    }
+
+    stCaf_finish(flower, threadSet, INT64_MAX, INT64_MAX);
+    stPinchThreadSet_destruct(threadSet);
+    st_logDebug("Ran the cactus core script.\n");
+
+    stPinchIterator_destruct(pinchIterator);
+    if (ctx->usePoa) {
+        stList_destruct(alignments);
+    } else {
+        stSortedSet_destruct(alignments);
+    }
+    free(fa);
+
+    cactusDisk_popNameInterval(ctx->cactusDisk);
+    st_logDebug("Finished filling in the alignments for the flower\n");
+
+    if (ctx->reportProgress) {
+        int64_t bases, done, inFlight;
+#if defined(_OPENMP)
+#pragma omp atomic capture
+#endif
+        { *ctx->basesDone += flowerBasesForReport; bases = *ctx->basesDone; }
+#if defined(_OPENMP)
+#pragma omp atomic capture
+#endif
+        { (*ctx->flowersDone)++; done = *ctx->flowersDone; }
+#if defined(_OPENMP)
+#pragma omp atomic capture
+#endif
+        { (*ctx->flowersInFlight)--; inFlight = *ctx->flowersInFlight; }
+
+        time_t now = time(NULL), lastSeen;
+#if defined(_OPENMP)
+#pragma omp atomic read
+#endif
+        lastSeen = *ctx->lastReportTime;
+        if (now - lastSeen >= BAR_PROGRESS_INTERVAL) {
+#if defined(_OPENMP)
+#pragma omp critical(barProgress)
+#endif
+            {
+                if (now - *ctx->lastReportTime >= BAR_PROGRESS_INTERVAL) {
+                    int64_t windowSeconds = now - *ctx->lastReportTime;
+                    int64_t windowBases = bases - *ctx->lastReportBases;
+#if defined(_OPENMP)
+#pragma omp atomic write
+#endif
+                    *ctx->lastReportTime = now;
+                    *ctx->lastReportBases = bases;
+                    struct rusage ru;
+                    getrusage(RUSAGE_SELF, &ru);
+#ifdef __APPLE__
+                    int64_t peakMemMB = ru.ru_maxrss / (1024 * 1024);
+#else
+                    int64_t peakMemMB = ru.ru_maxrss / 1024;
+#endif
+                    int64_t elapsed = now - ctx->barStartTime;
+                    double baseFraction = ctx->totalBases > 0 ? (double)bases / (double)ctx->totalBases : 0.0;
+                    int64_t eta = (windowSeconds > 0 && windowBases > 0) ?
+                        (int64_t)((double)(ctx->totalBases - bases) * windowSeconds / windowBases) : -1;
+                    char etaBuf[32], elapsedBuf[32];
+                    bar_format_duration(etaBuf, sizeof(etaBuf), eta);
+                    bar_format_duration(elapsedBuf, sizeof(elapsedBuf), elapsed);
+                    st_logInfo("Bar progress: %.1f%% of bases, %" PRIi64 "/%" PRIi64 " flowers, "
+                               "%" PRIi64 " in flight, %s elapsed, eta %s, peak %.1f GiB\n",
+                               100.0 * baseFraction, done, ctx->flowerNumber, inFlight,
+                               elapsedBuf, etaBuf, peakMemMB / 1024.0);
+                }
+            }
+        }
+    }
 }
 
 void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *listOfEndAlignmentFiles) {
@@ -164,6 +389,7 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
      */
     int64_t flowerNumber = stList_length(flowers);
     int64_t *nameOffsets = st_malloc(sizeof(int64_t) * (flowerNumber + 1));
+    int64_t *flowerBaseLengths = st_malloc(sizeof(int64_t) * (flowerNumber > 0 ? flowerNumber : 1));
     int64_t totalBases = 0;
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(dynamic, 1) reduction(+:totalBases)
@@ -171,6 +397,7 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
     for (int64_t j = 0; j < flowerNumber; j++) {
         Flower *flower = stList_get(flowers, j);
         int64_t flowerBaseLength = flower_getTotalBaseLength(flower);
+        flowerBaseLengths[j] = flowerBaseLength;
         nameOffsets[j] = 12 * (flowerBaseLength + flower_getCapNumber(flower)) + 4096;
         totalBases += flowerBaseLength;
     }
@@ -191,163 +418,309 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
     int64_t flowersDone = 0;
     int64_t flowersInFlight = 0;
 
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic, 1)
-#endif
-    for (int64_t j = 0; j<stList_length(flowers); j++) {
-        Flower *flower = stList_get(flowers, j);
+    BarRunCtx runCtx = {
+        .params = params,
+        .cactusDisk = cactusDisk,
+        .listOfEndAlignmentFiles = listOfEndAlignmentFiles,
+        .nameBase = nameBase,
+        .nameOffsets = nameOffsets,
+        .flowerNumber = flowerNumber,
+        .totalBases = totalBases,
+        .barStartTime = barStartTime,
+        .reportProgress = reportProgress,
+        .usePoa = usePoa,
+        .maximumLength = maximumLength,
+        .poaWindow = poaWindow,
+        .maskFilter = maskFilter,
+        .poaMaxProgRows = poaMaxProgRows,
+        .poaMaxLenDiff = poaMaxLenDiff,
+        .poaParameters = poaParameters,
+        .sM = sM,
+        .spanningTrees = spanningTrees,
+        .useProgressiveMerging = useProgressiveMerging,
+        .matchGamma = matchGamma,
+        .pairwiseAlignmentParameters = pairwiseAlignmentParameters,
+        .pruneOutStubAlignments = pruneOutStubAlignments,
+        .minIngroupDeg = cactusParams_get_int(params, 2, "bar", "minimumIngroupDegree"),
+        .minOutgroupDeg = cactusParams_get_int(params, 2, "bar", "minimumOutgroupDegree"),
+        .minBlockDeg = cactusParams_get_int(params, 2, "bar", "minimumBlockDegree"),
+        .minNumSpecies = cactusParams_get_int(params, 2, "bar", "minimumNumberOfSpecies"),
+        .lastReportTime = &lastReportTime,
+        .lastReportBases = &lastReportBases,
+        .basesDone = &basesDone,
+        .flowersDone = &flowersDone,
+        .flowersInFlight = &flowersInFlight
+    };
 
-        // Once per flower, whatever the base aligner.  The poa engines also check once per window,
-        // for the rare flower long enough to cross the limit on its own, but pecan has no loop of
-        // its own to check from: with the guard only in the poa path, retention ran unchecked
-        // through bar and OOM-killed pecan at MammalsAnc1 at 654 GiB and again at 1.3 TiB.
-        cactus_retentionGuard();
-
-        cactusDisk_pushNameInterval(cactusDisk, nameBase + nameOffsets[j], nameOffsets[j+1] - nameOffsets[j]);
-        st_randomSeed(flower_getName(flower)); // Any random choices below are the flower's own, not the thread's
-
-        // Must be read before stCaf_finish, which adds block ends to the flower
-        const int64_t flowerBases = reportProgress ? flower_getTotalBaseLength(flower) : 0;
-
-        if (reportProgress) {
-#pragma omp atomic update
-            flowersInFlight++;
-        }
-
-        // These are all variables used by the filter fns
-        FilterArgs *fa = st_calloc(1, sizeof(FilterArgs));
-        fa->minimumIngroupDegree = cactusParams_get_int(params, 2, "bar", "minimumIngroupDegree");
-        fa->minimumOutgroupDegree = cactusParams_get_int(params, 2, "bar", "minimumOutgroupDegree");
-        fa->minimumDegree = cactusParams_get_int(params, 2, "bar", "minimumBlockDegree");
-        fa->minimumNumberOfSpecies = cactusParams_get_int(params, 2, "bar", "minimumNumberOfSpecies");
-        fa->flower = flower;
-
-        void *alignments;
-        if (usePoa) {
-            /*
-             * This makes a consistent set of alignments using the selected POA engine.
-             *
-             * It does not use any precomputed alignments, if they are provided they will be ignored
-             */
-            alignments = make_flower_alignment_poa(flower, maximumLength, poaWindow, maskFilter,
-                                                   poaMaxProgRows, poaMaxLenDiff, poaParameters);
-            st_logDebug("Created the poa alignments: %" PRIi64 " poa alignment blocks for flower\n", stList_length(alignments));
-        } else {
-            alignments = makeFlowerAlignment3(sM, flower, listOfEndAlignmentFiles, spanningTrees, maximumLength,
-                                              useProgressiveMerging, matchGamma, pairwiseAlignmentParameters,
-                                              pruneOutStubAlignments);
-            st_logDebug("Created the alignment: %" PRIi64 " pairs for flower\n", stSortedSet_size(alignments));
-        }
-
-        stPinchIterator *pinchIterator = NULL;
-        if(usePoa) {
-            pinchIterator = stPinchIterator_constructFromAlignedBlocks(alignments);
-        }
-        else {
-            pinchIterator = stPinchIterator_constructFromAlignedPairs(alignments, getNextAlignedPairAlignment);
-        }
-        /*
-         * Run the cactus caf functions to build cactus.
-         */
-
-        stPinchThreadSet *threadSet = stCaf_setup(flower);
-
-        stCaf_anneal(threadSet, pinchIterator, NULL, flower);
-
-        if (fa->minimumDegree < 2) {
-            stCaf_makeDegreeOneBlocks(threadSet);
-        }
-
-        if (fa->minimumIngroupDegree > 0 || fa->minimumOutgroupDegree > 0 || fa->minimumDegree > 1) {
-            stCaf_melt(flower, threadSet, blockFilterFn, fa, 0, 0, 0, INT64_MAX);
-        }
-
-        stCaf_finish(flower, threadSet, INT64_MAX, INT64_MAX); //Flower now destroyed.
-
-        stPinchThreadSet_destruct(threadSet);
-        st_logDebug("Ran the cactus core script.\n");
-
-        /*
-         * Cleanup
-         */
-        //Clean up the sorted set after cleaning up the iterator
-        stPinchIterator_destruct(pinchIterator);
-        if(usePoa) {
-            stList_destruct(alignments);
-        }
-        else {
-            stSortedSet_destruct(alignments);
-        }
-        free(fa);
-
-        cactusDisk_popNameInterval(cactusDisk);
-
-        st_logDebug("Finished filling in the alignments for the flower\n");
-
-        if (reportProgress) {
-            int64_t bases, done, inFlight;
-#pragma omp atomic capture
-            { basesDone += flowerBases; bases = basesDone; }
-#pragma omp atomic capture
-            { flowersDone++; done = flowersDone; }
-#pragma omp atomic capture
-            { flowersInFlight--; inFlight = flowersInFlight; }
-
-            time_t now = time(NULL), lastSeen;
-#pragma omp atomic read
-            lastSeen = lastReportTime;
-            if (now - lastSeen >= BAR_PROGRESS_INTERVAL) {
-#if defined(_OPENMP)
-#pragma omp critical(barProgress)
-#endif
-                {
-                    // re-check now that we hold the lock, so only one thread reports
-                    if (now - lastReportTime >= BAR_PROGRESS_INTERVAL) {
-                        // capture the window before advancing the marks
-                        int64_t windowSeconds = now - lastReportTime;
-                        int64_t windowBases = bases - lastReportBases;
-#pragma omp atomic write
-                        lastReportTime = now;
-                        lastReportBases = bases;
-                        struct rusage ru;
-                        getrusage(RUSAGE_SELF, &ru);
-#ifdef __APPLE__
-                        int64_t peakMemMB = ru.ru_maxrss / (1024 * 1024); // bytes on macOS
-#else
-                        int64_t peakMemMB = ru.ru_maxrss / 1024;          // kilobytes on Linux
-#endif
-                        int64_t elapsed = now - barStartTime;
-                        double baseFraction = totalBases > 0 ? (double)bases / (double)totalBases : 0.0;
-                        /*
-                         * Estimate from the rate over the last interval, not from the average
-                         * since the phase began.  The list is sorted largest-first, so the
-                         * average is dominated by the huge flowers at the head and stays
-                         * pessimistic for hours -- and while one of those is in flight nothing
-                         * completes at all, which an average reads as "slow" rather than as
-                         * "no information".  A zero-progress interval gives no estimate.
-                         */
-                        int64_t eta = (windowSeconds > 0 && windowBases > 0) ?
-                            (int64_t)((double)(totalBases - bases) * windowSeconds / windowBases) : -1;
-                        // Progress is by bases, not flowers: the list is sorted largest-first,
-                        // so 0.02% of flowers can be 40% of the sequence.  The flower count is
-                        // still worth printing beside it, and the in-flight count more so -- it
-                        // is what separates a saturated phase from its tail.  While it sits at
-                        // the thread count every core is busy; once it drops to a handful the run
-                        // is waiting on a few enormous flowers and nothing else can help, which
-                        // is otherwise only visible by going and looking at top.  eta is omitted
-                        // rather than guessed when nothing finished in the interval.
-                        char etaBuf[32], elapsedBuf[32];
-                        bar_format_duration(etaBuf, sizeof(etaBuf), eta);
-                        bar_format_duration(elapsedBuf, sizeof(elapsedBuf), elapsed);
-                        st_logInfo("Bar progress: %.1f%% of bases, %" PRIi64 "/%" PRIi64 " flowers, "
-                                   "%" PRIi64 " in flight, %s elapsed, eta %s, peak %.1f GiB\n",
-                                   100.0 * baseFraction, done, flowerNumber, inFlight,
-                                   elapsedBuf, etaBuf, peakMemMB / 1024.0);
-                    }
-                }
+    int barTeamSize   = 1;
+    int barCoordInFd  = -1;
+    int barCoordOutFd = -1;
+    {
+        const char *tsEnv  = getenv("RC_BAR_TEAM_SIZE");
+        const char *inEnv  = getenv("RC_BAR_COORD_IN_FD");
+        const char *outEnv = getenv("RC_BAR_COORD_OUT_FD");
+        if (tsEnv && inEnv && outEnv) {
+            int ts = atoi(tsEnv);
+            int ifd = atoi(inEnv);
+            int ofd = atoi(outEnv);
+            if (ts >= 2 && ifd >= 0 && ofd >= 0) {
+                barTeamSize   = ts;
+                barCoordInFd  = ifd;
+                barCoordOutFd = ofd;
             }
         }
     }
+    const int64_t stageAMinFlowerBp = (barTeamSize >= 2) ? 1024LL : BAR_STAGE_A_LARGE_FLOWER_BP;
+
+    uint8_t *flowerDone = st_calloc(flowerNumber > 0 ? flowerNumber : 1, sizeof(uint8_t));
+    if (!usePoa && listOfEndAlignmentFiles == NULL && flowerNumber > 0) {
+        int64_t nLarge = 0;
+        for (int64_t j = 0; j < flowerNumber; j++) {
+            if (flowerBaseLengths[j] >= stageAMinFlowerBp) {
+                nLarge++;
+            }
+        }
+
+        if (nLarge > 0) {
+            BarEndSchedKey *largeOrder = st_malloc(sizeof(BarEndSchedKey) * nLarge);
+            int64_t lw = 0;
+            for (int64_t j = 0; j < flowerNumber; j++) {
+                if (flowerBaseLengths[j] >= stageAMinFlowerBp) {
+                    largeOrder[lw].adjLen = flowerBaseLengths[j];
+                    largeOrder[lw].idx = j;
+                    flowerDone[j] = 1;
+                    lw++;
+                }
+            }
+            qsort(largeOrder, nLarge, sizeof(BarEndSchedKey), cmpBarEndSchedKeyDesc);
+
+            int64_t lCur = 0;
+            while (lCur < nLarge) {
+                int64_t wStart = lCur;
+                int64_t wEnd = wStart;
+                int64_t waveBases = 0;
+                while (wEnd < nLarge && (wEnd - wStart) < BAR_STAGE_A_WAVE_MAX_FLOWERS) {
+                    int64_t fb = largeOrder[wEnd].adjLen;
+                    if (wEnd > wStart && waveBases + fb > BAR_STAGE_A_WAVE_MAX_BP) {
+                        break;
+                    }
+                    waveBases += fb;
+                    wEnd++;
+                    if (waveBases >= BAR_STAGE_A_WAVE_MAX_BP) {
+                        break;
+                    }
+                }
+
+                int64_t wLen = wEnd - wStart;
+                stHash **precomputed = st_calloc(wLen, sizeof(stHash *));
+                int64_t taskCap = 256;
+                int64_t nTasks = 0;
+                BarEndTask *endTasks = st_malloc(sizeof(BarEndTask) * taskCap);
+                BarEndSchedKey *sched = st_malloc(sizeof(BarEndSchedKey) * taskCap);
+
+                for (int64_t p = 0; p < wLen; p++) {
+                    int64_t j = largeOrder[wStart + p].idx;
+                    Flower *flower = stList_get(flowers, j);
+                    stSortedSet *endsToAlign = getEndsToAlignForBar(flower, maximumLength);
+                    Flower_EndIterator *endIt = flower_getEndIterator(flower);
+                    End *end;
+                    while ((end = flower_getNextEnd(endIt)) != NULL) {
+                        if (stSortedSet_search(endsToAlign, end) != NULL) {
+                            if (nTasks == taskCap) {
+                                taskCap *= 2;
+                                endTasks = st_realloc(endTasks, sizeof(BarEndTask) * taskCap);
+                                sched = st_realloc(sched, sizeof(BarEndSchedKey) * taskCap);
+                            }
+                            endTasks[nTasks].flowerLocalIdx = p;
+                            endTasks[nTasks].end = end;
+                            endTasks[nTasks].alignment = NULL;
+                            sched[nTasks].adjLen = getTotalAdjacencyLength(end);
+                            sched[nTasks].idx = nTasks;
+                            nTasks++;
+                        }
+                    }
+                    flower_destructEndIterator(endIt);
+                    stSortedSet_destruct(endsToAlign);
+                }
+
+                if (nTasks > 0) {
+                    extern void cpecan_set_allow_inner_tasks(int allow);
+                    qsort(sched, nTasks, sizeof(BarEndSchedKey), cmpBarEndSchedKeyDesc);
+
+                    if (barTeamSize >= 2 && nTasks >= 2) {
+                        uint8_t **reqBuf = st_calloc(barTeamSize, sizeof(uint8_t *));
+                        size_t   *reqLen = st_calloc(barTeamSize, sizeof(size_t));
+                        size_t   *reqCap = st_calloc(barTeamSize, sizeof(size_t));
+                        uint32_t *reqCnt = st_calloc(barTeamSize, sizeof(uint32_t));
+                        int activeRemoteSlots = 0;
+
+                        for (int64_t k = 0; k < nTasks; k++) {
+                            int slot = (int)(k % (int64_t)barTeamSize);
+                            if (slot == 0) continue;
+                            int64_t tIdx = sched[k].idx;
+                            rcBar_serializeEndTask(endTasks[tIdx].end, maximumLength, (uint64_t)tIdx,
+                                                   &reqBuf[slot], &reqLen[slot], &reqCap[slot]);
+                            reqCnt[slot]++;
+                        }
+                        for (int slot = 1; slot < barTeamSize; slot++) {
+                            if (reqCnt[slot] == 0) continue;
+                            RcBarBatchFrameHdr fhdr;
+                            fhdr.destSlot     = (uint32_t)slot;
+                            fhdr.nSubTasks    = reqCnt[slot];
+                            fhdr.payloadBytes = (uint64_t)reqLen[slot];
+                            if (!rcBar_writeFdExact(barCoordOutFd, &fhdr, sizeof(fhdr)) ||
+                                (reqLen[slot] > 0 && !rcBar_writeFdExact(barCoordOutFd, reqBuf[slot], reqLen[slot]))) {
+                                st_errAbort("Failed writing distributed BAR task frame");
+                            }
+                            activeRemoteSlots++;
+                            free(reqBuf[slot]);
+                        }
+                        if (activeRemoteSlots > 0) {
+                            RcBarBatchFrameHdr waveDoneHdr = { 0xFFFFFFFFu, (uint32_t)activeRemoteSlots, 0ULL };
+                            if (!rcBar_writeFdExact(barCoordOutFd, &waveDoneHdr, sizeof(waveDoneHdr))) {
+                                st_errAbort("Failed writing distributed BAR wave-end marker");
+                            }
+                        }
+                        free(reqBuf);
+                        free(reqLen);
+                        free(reqCap);
+                        free(reqCnt);
+
+                        /* Compute owner slot (k % barTeamSize == 0) locally in parallel while remote ranks work! */
+                        int64_t nLocal = (nTasks + barTeamSize - 1) / barTeamSize;
+#if defined(_OPENMP)
+                        cpecan_set_allow_inner_tasks(nLocal < 4 * (int64_t)omp_get_max_threads() ? 1 : 0);
+                        #pragma omp parallel
+                        {
+                            #pragma omp single
+                            {
+                                for (int64_t k = 0; k < nTasks; k += barTeamSize) {
+                                    int64_t tIdx = sched[k].idx;
+                                    #pragma omp task firstprivate(tIdx)
+                                    {
+                                        endTasks[tIdx].alignment = makeEndAlignment(
+                                            sM, endTasks[tIdx].end, spanningTrees, maximumLength,
+                                            useProgressiveMerging, matchGamma, pairwiseAlignmentParameters);
+                                    }
+                                }
+                            }
+                        }
+                        cpecan_set_allow_inner_tasks(1);
+#else
+                        for (int64_t k = 0; k < nTasks; k += barTeamSize) {
+                            int64_t tIdx = sched[k].idx;
+                            endTasks[tIdx].alignment = makeEndAlignment(
+                                sM, endTasks[tIdx].end, spanningTrees, maximumLength,
+                                useProgressiveMerging, matchGamma, pairwiseAlignmentParameters);
+                        }
+#endif
+                        /* Harvest precomputed (End, AlignedPair) sets from remote MPI helper ranks */
+                        uint8_t *respBuf = NULL;
+                        size_t   respCap = 0;
+                        for (int r = 0; r < activeRemoteSlots; r++) {
+                            RcBarBatchFrameHdr rhdr;
+                            if (!rcBar_readFdExact(barCoordInFd, &rhdr, sizeof(rhdr))) {
+                                st_errAbort("Failed reading distributed BAR result header");
+                            }
+                            size_t pBytes = (size_t)rhdr.payloadBytes;
+                            if (pBytes > respCap) {
+                                respBuf = st_realloc(respBuf, pBytes);
+                                respCap = pBytes;
+                            }
+                            if (pBytes > 0 && !rcBar_readFdExact(barCoordInFd, respBuf, pBytes)) {
+                                st_errAbort("Failed reading distributed BAR result payload");
+                            }
+                            size_t off = 0;
+                            for (uint32_t u = 0; u < rhdr.nSubTasks; u++) {
+                                uint64_t tid = 0;
+                                size_t consumed = 0;
+                                stSortedSet *aln = rcBar_deserializeEndResult(respBuf + off, pBytes - off, &tid, &consumed);
+                                assert(tid < (uint64_t)nTasks);
+                                endTasks[tid].alignment = aln;
+                                off += consumed;
+                            }
+                        }
+                        free(respBuf);
+                    } else {
+#if defined(_OPENMP)
+                        cpecan_set_allow_inner_tasks(nTasks < 4 * (int64_t)omp_get_max_threads() ? 1 : 0);
+                        #pragma omp parallel
+                        {
+                            #pragma omp single
+                            {
+                                for (int64_t k = 0; k < nTasks; k++) {
+                                    int64_t tIdx = sched[k].idx;
+                                    #pragma omp task firstprivate(tIdx)
+                                    {
+                                        endTasks[tIdx].alignment = makeEndAlignment(
+                                            sM, endTasks[tIdx].end, spanningTrees, maximumLength,
+                                            useProgressiveMerging, matchGamma, pairwiseAlignmentParameters);
+                                    }
+                                }
+                            }
+                        }
+                        cpecan_set_allow_inner_tasks(1);
+#else
+                        for (int64_t k = 0; k < nTasks; k++) {
+                            int64_t tIdx = sched[k].idx;
+                            endTasks[tIdx].alignment = makeEndAlignment(
+                                sM, endTasks[tIdx].end, spanningTrees, maximumLength,
+                                useProgressiveMerging, matchGamma, pairwiseAlignmentParameters);
+                        }
+#endif
+                    }
+                    for (int64_t t = 0; t < nTasks; t++) {
+                        int64_t loc = endTasks[t].flowerLocalIdx;
+                        if (precomputed[loc] == NULL) {
+                            precomputed[loc] = stHash_construct2(NULL, (void(*)(void *)) stSortedSet_destruct);
+                        }
+                        stHash_insert(precomputed[loc], endTasks[t].end, endTasks[t].alignment);
+                    }
+                }
+
+                free(endTasks);
+                free(sched);
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+                for (int64_t p = 0; p < wLen; p++) {
+                    int64_t j = largeOrder[wStart + p].idx;
+                    Flower *flower = stList_get(flowers, j);
+                    bar_finishOneFlower(&runCtx, j, flower,
+                                        reportProgress ? flowerBaseLengths[j] : 0,
+                                        precomputed[p]);
+                }
+
+                free(precomputed);
+                lCur = wEnd;
+            }
+            free(largeOrder);
+        }
+    }
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 64)
+#endif
+    for (int64_t j = 0; j < flowerNumber; j++) {
+        if (flowerDone[j]) {
+            continue;
+        }
+        Flower *flower = stList_get(flowers, j);
+        bar_finishOneFlower(&runCtx, j, flower,
+                            reportProgress ? flowerBaseLengths[j] : 0,
+                            NULL);
+    }
+
+    if (barCoordOutFd >= 0) {
+        RcBarBatchFrameHdr eofHdr = { 0u, 0u, 0ULL };
+        (void)rcBar_writeFdExact(barCoordOutFd, &eofHdr, sizeof(eofHdr));
+        close(barCoordOutFd);
+        if (barCoordInFd >= 0) close(barCoordInFd);
+    }
+
+    free(flowerDone);
+    free(flowerBaseLengths);
     free(nameOffsets);
 
     //////////////////////////////////////////////
@@ -358,4 +731,98 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
     stateMachine_destruct(sM);
 
     poaParameters_destruct(poaParameters);
+}
+
+void rcBar_runDistributedWorkerLoop(CactusParams *params) {
+    int64_t spanningTrees = cactusParams_get_int(params, 3, "bar", "pecan", "spanningTrees");
+    bool useProgressiveMerging = cactusParams_get_int(params, 3, "bar", "pecan", "useProgressiveMerging");
+    float matchGamma = cactusParams_get_float(params, 3, "bar", "pecan", "matchGamma");
+    PairwiseAlignmentParameters *p = pairwiseAlignmentParameters_constructFromCactusParams(params);
+    StateMachine *sM = stateMachine5_construct(fiveState);
+    extern void cpecan_set_allow_inner_tasks(int allow);
+
+    uint8_t *inBuf = NULL;
+    size_t   inCap = 0;
+
+    for (;;) {
+        RcBarBatchFrameHdr fhdr;
+        if (!rcBar_readFdExact(STDIN_FILENO, &fhdr, sizeof(fhdr))) break;
+        if (fhdr.nSubTasks == 0 && fhdr.payloadBytes == 0) break;
+
+        size_t inBytes = (size_t)fhdr.payloadBytes;
+        if (inBytes > inCap) {
+            inBuf = st_realloc(inBuf, inBytes);
+            inCap = inBytes;
+        }
+        if (inBytes > 0 && !rcBar_readFdExact(STDIN_FILENO, inBuf, inBytes)) {
+            st_errAbort("rcBar_runDistributedWorkerLoop truncated stdin payload");
+        }
+
+        uint32_t nSub = fhdr.nSubTasks;
+        size_t *offs = st_malloc(sizeof(size_t) * (nSub + 1u));
+        size_t cur = 0;
+        for (uint32_t u = 0; u < nSub; u++) {
+            offs[u] = cur;
+            cur += rcBar_peekSerializedTaskSize(inBuf + cur, inBytes - cur);
+        }
+        offs[nSub] = cur;
+
+        uint8_t **outArr = st_calloc(nSub, sizeof(uint8_t *));
+        size_t   *outLen = st_calloc(nSub, sizeof(size_t));
+        size_t   *outCap = st_calloc(nSub, sizeof(size_t));
+
+#if defined(_OPENMP)
+        cpecan_set_allow_inner_tasks((int64_t)nSub < 4 * (int64_t)omp_get_max_threads() ? 1 : 0);
+        #pragma omp parallel
+        {
+            #pragma omp single
+            {
+                for (uint32_t u = 0; u < nSub; u++) {
+                    #pragma omp task firstprivate(u)
+                    {
+                        size_t consumed = 0;
+                        rcBar_computeSerializedEndTask(
+                            sM, inBuf + offs[u], offs[u + 1u] - offs[u], &consumed,
+                            spanningTrees, useProgressiveMerging, matchGamma, p,
+                            &outArr[u], &outLen[u], &outCap[u]);
+                    }
+                }
+            }
+        }
+        cpecan_set_allow_inner_tasks(1);
+#else
+        for (uint32_t u = 0; u < nSub; u++) {
+            size_t consumed = 0;
+            rcBar_computeSerializedEndTask(
+                sM, inBuf + offs[u], offs[u + 1u] - offs[u], &consumed,
+                spanningTrees, useProgressiveMerging, matchGamma, p,
+                &outArr[u], &outLen[u], &outCap[u]);
+        }
+#endif
+
+        size_t totalResp = 0;
+        for (uint32_t u = 0; u < nSub; u++) totalResp += outLen[u];
+
+        RcBarBatchFrameHdr rhdr;
+        rhdr.destSlot     = fhdr.destSlot;
+        rhdr.nSubTasks    = nSub;
+        rhdr.payloadBytes = (uint64_t)totalResp;
+        if (!rcBar_writeFdExact(STDOUT_FILENO, &rhdr, sizeof(rhdr))) {
+            st_errAbort("rcBar_runDistributedWorkerLoop failed writing stdout header");
+        }
+        for (uint32_t u = 0; u < nSub; u++) {
+            if (outLen[u] > 0 && !rcBar_writeFdExact(STDOUT_FILENO, outArr[u], outLen[u])) {
+                st_errAbort("rcBar_runDistributedWorkerLoop failed writing stdout payload");
+            }
+            free(outArr[u]);
+        }
+        free(outArr);
+        free(outLen);
+        free(outCap);
+        free(offs);
+    }
+
+    free(inBuf);
+    pairwiseAlignmentBandingParameters_destruct(p);
+    stateMachine_destruct(sM);
 }

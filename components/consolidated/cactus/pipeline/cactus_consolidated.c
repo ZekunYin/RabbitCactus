@@ -527,6 +527,33 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    // Optional environment override (RABBIT_CONS_THREADS or CACTUS_CONS_THREADS)
+    const char *envThreads = getenv("RABBIT_CONS_THREADS");
+    if (envThreads == NULL || envThreads[0] == '\0') {
+        envThreads = getenv("CACTUS_CONS_THREADS");
+    }
+    if (envThreads != NULL && envThreads[0] != '\0') {
+        int nt = atoi(envThreads);
+        if (nt > 0) {
+            omp_set_num_threads(nt);
+        }
+    }
+
+    // Phase 4 (v4.4): Distributed Stage-A BAR helper worker mode (reads RcFlowerTaskHeader batches on stdin, writes results on stdout)
+    const char *barWorkerMode = getenv("RC_BAR_WORKER_MODE");
+    if (barWorkerMode != NULL && strcmp(barWorkerMode, "1") == 0) {
+        if (paramsFile == NULL) {
+            st_errAbort("RC_BAR_WORKER_MODE=1 requires --params (-p)");
+        }
+        mi_option_set(mi_option_purge_delay, 2000);
+        mi_option_set(mi_option_arena_eager_commit, 0);
+        CactusParams *wParams = cactusParams_load(paramsFile);
+        extern void rcBar_runDistributedWorkerLoop(CactusParams *params);
+        rcBar_runDistributedWorkerLoop(wParams);
+        cactusParams_destruct(wParams);
+        return 0;
+    }
+
     ///////////////////////////////////////////////////////////////////////////
     // (0) Check the inputs.
     ///////////////////////////////////////////////////////////////////////////
@@ -551,18 +578,6 @@ int main(int argc, char *argv[]) {
     }
     if (seqFile != NULL && (sequenceFilesAndEvents != NULL || speciesTree != NULL)) {
         st_errAbort("--seqFile (-e) cannot be used with --sequences (-s) or --speciesTree (-f)\n");
-    }
-
-    // Optional environment override (RABBIT_CONS_THREADS or CACTUS_CONS_THREADS)
-    const char *envThreads = getenv("RABBIT_CONS_THREADS");
-    if (envThreads == NULL || envThreads[0] == '\0') {
-        envThreads = getenv("CACTUS_CONS_THREADS");
-    }
-    if (envThreads != NULL && envThreads[0] != '\0') {
-        int nt = atoi(envThreads);
-        if (nt > 0) {
-            omp_set_num_threads(nt);
-        }
     }
 
     // Configure mimalloc bounded page purge delay (avoid 0ms page-fault thrashing AND avoid infinite 299 GiB retention)

@@ -238,3 +238,229 @@ stSortedSet *loadEndAlignmentFromDisk(Flower *flower, FILE *fileHandle, End **en
     return endAlignment;
 }
 
+typedef struct {
+    int64_t  subsequenceIdentifier;
+    int64_t  start;
+    int64_t  rightEndId;
+    uint32_t seqLen;
+    uint8_t  strand;
+    uint8_t  pad[3];
+} RcCapWireDesc;
+
+typedef struct {
+    uint64_t taskId;
+    int64_t  endName;
+    uint32_t numPairs;
+    uint32_t reserved;
+} RcEndResultWireHdr;
+
+typedef struct {
+    int64_t sI1;
+    int64_t p1;
+    int64_t score1;
+    int64_t sI2;
+    int64_t p2;
+    int64_t score2;
+    uint8_t st1;
+    uint8_t st2;
+    uint8_t pad[6];
+} RcAlignedPairWire;
+
+static void rcBar_bufAppend(uint8_t **buf, size_t *len, size_t *cap, const void *src, size_t n) {
+    if (n == 0) return;
+    if (*len + n > *cap) {
+        size_t ncap = (*cap == 0) ? 65536u : (*cap * 2u);
+        while (ncap < *len + n) ncap *= 2u;
+        *buf = (uint8_t *)st_realloc(*buf, ncap);
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+}
+
+void rcBar_serializeEndTask(End *end, int64_t maxSequenceLength, uint64_t taskId,
+                            uint8_t **ioBuf, size_t *ioLen, size_t *ioCap) {
+    stList *sequences = stList_construct3(0, (void (*)(void *))adjacencySequence_destruct);
+    stList *rightIds  = stList_construct3(0, free);
+
+    End_InstanceIterator *it = end_getInstanceIterator(end);
+    Cap *cap;
+    uint32_t totalSeqBytes = 0;
+    while ((cap = end_getNext(it)) != NULL) {
+        if (cap_getSide(cap)) {
+            cap = cap_getReverse(cap);
+        }
+        AdjacencySequence *adj = adjacencySequence_construct(cap, maxSequenceLength);
+        stList_append(sequences, adj);
+        End *otherEnd = end_getPositiveOrientation(cap_getEnd(cap_getAdjacency(cap)));
+        int64_t *rid = (int64_t *)st_malloc(sizeof(int64_t));
+        *rid = end_getName(otherEnd);
+        stList_append(rightIds, rid);
+        totalSeqBytes += (uint32_t)strlen(adj->string);
+    }
+    end_destructInstanceIterator(it);
+
+    uint32_t numCaps = (uint32_t)stList_length(sequences);
+    RcFlowerTaskHeader hdr;
+    hdr.taskId        = taskId;
+    hdr.endName       = end_getName(end);
+    hdr.numCaps       = numCaps;
+    hdr.totalSeqBytes = totalSeqBytes;
+    rcBar_bufAppend(ioBuf, ioLen, ioCap, &hdr, sizeof(hdr));
+
+    for (uint32_t i = 0; i < numCaps; i++) {
+        AdjacencySequence *adj = stList_get(sequences, i);
+        int64_t *rid = stList_get(rightIds, i);
+        RcCapWireDesc cd;
+        memset(&cd, 0, sizeof(cd));
+        cd.subsequenceIdentifier = adj->subsequenceIdentifier;
+        cd.start                 = adj->start;
+        cd.rightEndId            = *rid;
+        cd.seqLen                = (uint32_t)strlen(adj->string);
+        cd.strand                = adj->strand ? 1u : 0u;
+        rcBar_bufAppend(ioBuf, ioLen, ioCap, &cd, sizeof(cd));
+        rcBar_bufAppend(ioBuf, ioLen, ioCap, adj->string, cd.seqLen);
+    }
+
+    stList_destruct(rightIds);
+    stList_destruct(sequences);
+}
+
+size_t rcBar_peekSerializedTaskSize(const uint8_t *taskPtr, size_t availBytes) {
+    assert(availBytes >= sizeof(RcFlowerTaskHeader));
+    RcFlowerTaskHeader hdr;
+    memcpy(&hdr, taskPtr, sizeof(hdr));
+    return sizeof(RcFlowerTaskHeader) +
+           (size_t)hdr.numCaps * sizeof(RcCapWireDesc) +
+           (size_t)hdr.totalSeqBytes;
+}
+
+void rcBar_computeSerializedEndTask(StateMachine *sM,
+                                    const uint8_t *taskPtr, size_t taskBytes, size_t *outConsumed,
+                                    int64_t spanningTrees, bool useProgressiveMerging, float gapGamma,
+                                    PairwiseAlignmentParameters *p,
+                                    uint8_t **ioOutBuf, size_t *ioOutLen, size_t *ioOutCap) {
+    assert(taskBytes >= sizeof(RcFlowerTaskHeader));
+    RcFlowerTaskHeader hdr;
+    memcpy(&hdr, taskPtr, sizeof(hdr));
+    size_t pos = sizeof(hdr);
+
+    uint32_t nCaps = hdr.numCaps;
+    RcCapWireDesc *caps = (RcCapWireDesc *)st_malloc(sizeof(RcCapWireDesc) * (nCaps > 0 ? nCaps : 1));
+    stList *seqFrags = stList_construct3(0, (void (*)(void *))seqFrag_destruct);
+
+    for (uint32_t i = 0; i < nCaps; i++) {
+        assert(pos + sizeof(RcCapWireDesc) <= taskBytes);
+        memcpy(&caps[i], taskPtr + pos, sizeof(RcCapWireDesc));
+        pos += sizeof(RcCapWireDesc);
+        assert(pos + caps[i].seqLen <= taskBytes);
+        char *sCopy = (char *)st_malloc((size_t)caps[i].seqLen + 1u);
+        if (caps[i].seqLen > 0) memcpy(sCopy, taskPtr + pos, caps[i].seqLen);
+        sCopy[caps[i].seqLen] = '\0';
+        pos += caps[i].seqLen;
+        stList_append(seqFrags, seqFrag_construct(sCopy, 0, caps[i].rightEndId));
+        free(sCopy);
+    }
+    if (outConsumed) *outConsumed = pos;
+
+    MultipleAlignment *mA = makeAlignment(sM, seqFrags, spanningTrees, 100000000,
+                                          useProgressiveMerging, gapGamma, p);
+
+    int64_t nSeqs = stList_length(seqFrags);
+    int64_t *pwNonCommon = (int64_t *)st_calloc(nSeqs > 0 ? nSeqs : 1, sizeof(int64_t));
+    int64_t *pwCommon    = (int64_t *)st_calloc(nSeqs > 0 ? nSeqs : 1, sizeof(int64_t));
+    for (int64_t i = 0; i < stList_length(mA->chosenPairwiseAlignments); i++) {
+        stIntTuple *pa = stList_get(mA->chosenPairwiseAlignments, i);
+        int64_t s1 = stIntTuple_get(pa, 1);
+        int64_t s2 = stIntTuple_get(pa, 2);
+        SeqFrag *f1 = stList_get(seqFrags, s1);
+        SeqFrag *f2 = stList_get(seqFrags, s2);
+        int64_t *arr = (f1->rightEndId == f2->rightEndId) ? pwCommon : pwNonCommon;
+        arr[s1]++;
+        arr[s2]++;
+    }
+
+    double *adjNonCommon = (double *)st_malloc(sizeof(double) * (nSeqs > 0 ? nSeqs : 1));
+    double *adjCommon    = (double *)st_malloc(sizeof(double) * (nSeqs > 0 ? nSeqs : 1));
+    for (int64_t i = 0; i < nSeqs; i++) {
+        SeqFrag *fi = stList_get(seqFrags, i);
+        int64_t commonCnt = 0;
+        for (int64_t j = 0; j < nSeqs; j++) {
+            SeqFrag *fj = stList_get(seqFrags, j);
+            if (fj->rightEndId == fi->rightEndId) commonCnt++;
+        }
+        int64_t nonCommonCnt = nSeqs - commonCnt;
+        adjNonCommon[i] = (pwNonCommon[i] > 0) ? (((double)nonCommonCnt) / pwNonCommon[i]) : (double)INT64_MIN;
+        adjCommon[i]    = (pwCommon[i] > 0) ? (((double)(commonCnt - 1)) / pwCommon[i]) : (double)INT64_MIN;
+    }
+
+    uint32_t nPairs = (uint32_t)stList_length(mA->alignedPairs);
+    RcEndResultWireHdr rhdr;
+    rhdr.taskId   = hdr.taskId;
+    rhdr.endName  = hdr.endName;
+    rhdr.numPairs = nPairs;
+    rhdr.reserved = 0;
+    rcBar_bufAppend(ioOutBuf, ioOutLen, ioOutCap, &rhdr, sizeof(rhdr));
+
+    while (stList_length(mA->alignedPairs) > 0) {
+        stIntTuple *ap = stList_pop(mA->alignedPairs);
+        int64_t idx1 = stIntTuple_get(ap, 1);
+        int64_t off1 = stIntTuple_get(ap, 2);
+        int64_t idx2 = stIntTuple_get(ap, 3);
+        int64_t off2 = stIntTuple_get(ap, 4);
+        int64_t sc   = stIntTuple_get(ap, 0);
+        if (sc <= 0) sc = 1;
+        SeqFrag *f1 = stList_get(seqFrags, idx1);
+        SeqFrag *f2 = stList_get(seqFrags, idx2);
+        double *sa = (f1->rightEndId == f2->rightEndId) ? adjCommon : adjNonCommon;
+
+        RcAlignedPairWire pw;
+        memset(&pw, 0, sizeof(pw));
+        pw.sI1    = caps[idx1].subsequenceIdentifier;
+        pw.p1     = caps[idx1].start + (caps[idx1].strand ? off1 : -off1);
+        pw.st1    = caps[idx1].strand;
+        pw.score1 = (int64_t)(sc * sa[idx1]);
+        pw.sI2    = caps[idx2].subsequenceIdentifier;
+        pw.p2     = caps[idx2].start + (caps[idx2].strand ? off2 : -off2);
+        pw.st2    = caps[idx2].strand;
+        pw.score2 = (int64_t)(sc * sa[idx2]);
+        rcBar_bufAppend(ioOutBuf, ioOutLen, ioOutCap, &pw, sizeof(pw));
+        stIntTuple_destruct(ap);
+    }
+
+    stList_destruct(seqFrags);
+    free(caps);
+    free(pwNonCommon);
+    free(pwCommon);
+    free(adjNonCommon);
+    free(adjCommon);
+    multipleAlignment_destruct(mA);
+}
+
+stSortedSet *rcBar_deserializeEndResult(const uint8_t *resPtr, size_t resAvail,
+                                        uint64_t *outTaskId, size_t *outConsumed) {
+    assert(resAvail >= sizeof(RcEndResultWireHdr));
+    RcEndResultWireHdr rhdr;
+    memcpy(&rhdr, resPtr, sizeof(rhdr));
+    if (outTaskId) *outTaskId = rhdr.taskId;
+    size_t pos = sizeof(rhdr);
+    assert(pos + (size_t)rhdr.numPairs * sizeof(RcAlignedPairWire) <= resAvail);
+
+    stSortedSet *sortedAlignment = stSortedSet_construct3(
+        (int (*)(const void *, const void *))alignedPair_cmpFn,
+        (void (*)(void *))alignedPair_destruct);
+    for (uint32_t i = 0; i < rhdr.numPairs; i++) {
+        RcAlignedPairWire pw;
+        memcpy(&pw, resPtr + pos, sizeof(pw));
+        pos += sizeof(pw);
+        AlignedPair *ap = alignedPair_construct(
+            pw.sI1, pw.p1, pw.st1 != 0,
+            pw.sI2, pw.p2, pw.st2 != 0,
+            pw.score1, pw.score2);
+        stSortedSet_insert(sortedAlignment, ap);
+        stSortedSet_insert(sortedAlignment, ap->reverse);
+    }
+    if (outConsumed) *outConsumed = pos;
+    return sortedAlignment;
+}
+

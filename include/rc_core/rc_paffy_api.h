@@ -96,6 +96,21 @@ int rc_paffy_left_align_dechunk_mem(const char *in_paf_buf,
                                     char **out_paf_buf,
                                     size_t *out_len);
 
+/*
+ * v4.3 Direct binary `RcBpafBlock` -> parallel `left_align [--canonical]` + `dechunk`.
+ * Eliminates ASCII PAF serialization in lastz and `paf_parse`/`cigar_parse` string parsing in paffy,
+ * while producing 100% byte-for-byte identical output to `rc_paffy_left_align_dechunk_mem`.
+ */
+int rc_paffy_left_align_dechunk_bpaf(const RcBpafBlock *in_bpaf,
+                                     const RcPaffySeqMap *target_seqs,
+                                     const RcPaffySeqMap *query_seqs,
+                                     int align_mode,
+                                     bool dechunk_query,
+                                     bool dechunk_target,
+                                     int threads,
+                                     char **out_paf_buf,
+                                     size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

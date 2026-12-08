@@ -12,6 +12,9 @@
 #include <math.h>
 #include "stGraph.h"
 #include <inttypes.h>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 ///////////////////////////////
 ///////////////////////////////
@@ -1169,6 +1172,75 @@ static int64_t addMultipleAlignedPairs(StateMachine *sM, int64_t sequence1, int6
     return distance;
 }
 
+typedef struct {
+    int64_t seq1;
+    int64_t seq2;
+    int64_t distance;
+    stList *alignedPairs;
+} PairwiseAlignTaskItem;
+
+static void computePairwiseAlignTaskItem(StateMachine *sM, stList *seqFrags,
+        PairwiseAlignmentParameters *p, PairwiseAlignTaskItem *item) {
+    SeqFrag *seqFrag1 = stList_get(seqFrags, item->seq1);
+    SeqFrag *seqFrag2 = stList_get(seqFrags, item->seq2);
+    stList *alignedPairs = getAlignedPairs(sM, seqFrag1->seq, seqFrag2->seq, p,
+            seqFrag1->leftEndId != seqFrag2->leftEndId, seqFrag1->rightEndId != seqFrag2->rightEndId);
+    alignedPairs = reweightAlignedPairs2(alignedPairs, seqFrag1->length, seqFrag2->length, p->gapGamma);
+    item->distance = getAlignmentScore(alignedPairs, seqFrag1->length, seqFrag2->length);
+    item->alignedPairs = alignedPairs;
+}
+
+static int g_cpecan_allow_inner_tasks = 1;
+
+void cpecan_set_allow_inner_tasks(int allow) {
+    g_cpecan_allow_inner_tasks = allow ? 1 : 0;
+}
+
+static void runPairwiseAlignTaskBatch(StateMachine *sM, stList *seqFrags,
+        PairwiseAlignmentParameters *p, PairwiseAlignTaskItem *items, int64_t nItems,
+        stList *chosenPairwiseAlignments, stList *multipleAlignedPairs) {
+    if (nItems <= 0) {
+        return;
+    }
+#if defined(_OPENMP)
+    int64_t minTaskLen = g_cpecan_allow_inner_tasks ? 2048 : 16384;
+    bool anyBig = false;
+    if (nItems >= 2 && omp_in_parallel()) {
+        for (int64_t i = 0; i < nItems; i++) {
+            SeqFrag *sf1 = stList_get(seqFrags, items[i].seq1);
+            SeqFrag *sf2 = stList_get(seqFrags, items[i].seq2);
+            if ((sf1->length + sf2->length) >= minTaskLen) {
+                anyBig = true;
+                break;
+            }
+        }
+    }
+    if (anyBig) {
+        for (int64_t i = 0; i < nItems; i++) {
+            SeqFrag *sf1 = stList_get(seqFrags, items[i].seq1);
+            SeqFrag *sf2 = stList_get(seqFrags, items[i].seq2);
+            bool bigEnough = (sf1->length + sf2->length) >= minTaskLen;
+            #pragma omp task firstprivate(i, sM, seqFrags, p, items) if(bigEnough)
+            {
+                computePairwiseAlignTaskItem(sM, seqFrags, p, &items[i]);
+            }
+        }
+        #pragma omp taskwait
+    } else
+#endif
+    {
+        for (int64_t i = 0; i < nItems; i++) {
+            computePairwiseAlignTaskItem(sM, seqFrags, p, &items[i]);
+        }
+    }
+    for (int64_t i = 0; i < nItems; i++) {
+        stList_append(chosenPairwiseAlignments,
+                stIntTuple_construct3(items[i].distance, items[i].seq1, items[i].seq2));
+        convertAlignedPairsToMultipleAlignedPairs(items[i].alignedPairs, multipleAlignedPairs,
+                items[i].seq1, items[i].seq2);
+    }
+}
+
 stList *makeAllPairwiseAlignments(StateMachine *sM, stList *seqFrags, PairwiseAlignmentParameters *pairwiseAlignmentBandingParameters, stList **seqPairSimilarityScores) {
     /*
      * Generate the set of pairwise alignments between the sequences.
@@ -1176,10 +1248,26 @@ stList *makeAllPairwiseAlignments(StateMachine *sM, stList *seqFrags, PairwiseAl
     *seqPairSimilarityScores = stList_construct3(0, (void(*)(void *)) stIntTuple_destruct);
     stList *multipleAlignedPairs = stList_construct3(0, (void(*)(void *)) stIntTuple_destruct);
     int64_t seqNo = stList_length(seqFrags);
+    int64_t totalPairs = (seqNo * (seqNo - 1)) / 2;
+    if (totalPairs <= 0) {
+        return multipleAlignedPairs;
+    }
+    PairwiseAlignTaskItem stackItems[64];
+    PairwiseAlignTaskItem *items = totalPairs <= 64 ? stackItems : st_malloc(sizeof(PairwiseAlignTaskItem) * totalPairs);
+    int64_t nItems = 0;
     for (int64_t seq1 = 0; seq1 < seqNo; seq1++) {
         for (int64_t seq2 = seq1 + 1; seq2 < seqNo; seq2++) {
-            stList_append(*seqPairSimilarityScores, stIntTuple_construct3(addMultipleAlignedPairs(sM, seq1, seq2, seqFrags, multipleAlignedPairs, pairwiseAlignmentBandingParameters), seq1, seq2));
+            items[nItems].seq1 = seq1;
+            items[nItems].seq2 = seq2;
+            items[nItems].distance = 0;
+            items[nItems].alignedPairs = NULL;
+            nItems++;
         }
+    }
+    runPairwiseAlignTaskBatch(sM, seqFrags, pairwiseAlignmentBandingParameters,
+            items, nItems, *seqPairSimilarityScores, multipleAlignedPairs);
+    if (items != stackItems) {
+        free(items);
     }
     return multipleAlignedPairs;
 }
@@ -1411,15 +1499,25 @@ MultipleAlignment *makeAlignment(StateMachine *sM, stList *seqFrags, int64_t spa
     stSortedSetIterator *pairIt = stSortedSet_getIterator(chosenPairwiseAlignmentsSet);
     stIntTuple *pairToAlign;
     mA->chosenPairwiseAlignments = stList_construct3(0, (void (*)(void *))stIntTuple_destruct);
-    while ((pairToAlign = stSortedSet_getNext(pairIt)) != NULL) {
-        int64_t seqX = stIntTuple_get(pairToAlign, 0);
-        int64_t seqY = stIntTuple_get(pairToAlign, 1);
-        //We get pairwise alignments, for this first alignment we filter the pairs greedily to make them consistent
-        stList_append(mA->chosenPairwiseAlignments, stIntTuple_construct3(addMultipleAlignedPairs(sM, seqX, seqY, seqFrags,
-                mA->alignedPairs, pairwiseAlignmentBandingParameters),
-                seqX, seqY));
+    {
+        int64_t initCount = stSortedSet_size(chosenPairwiseAlignmentsSet);
+        PairwiseAlignTaskItem stackInit[64];
+        PairwiseAlignTaskItem *initItems = initCount <= 64 ? stackInit : st_malloc(sizeof(PairwiseAlignTaskItem) * initCount);
+        int64_t nInit = 0;
+        while ((pairToAlign = stSortedSet_getNext(pairIt)) != NULL) {
+            initItems[nInit].seq1 = stIntTuple_get(pairToAlign, 0);
+            initItems[nInit].seq2 = stIntTuple_get(pairToAlign, 1);
+            initItems[nInit].distance = 0;
+            initItems[nInit].alignedPairs = NULL;
+            nInit++;
+        }
+        stSortedSet_destructIterator(pairIt);
+        runPairwiseAlignTaskBatch(sM, seqFrags, pairwiseAlignmentBandingParameters,
+                initItems, nInit, mA->chosenPairwiseAlignments, mA->alignedPairs);
+        if (initItems != stackInit) {
+            free(initItems);
+        }
     }
-    stSortedSet_destructIterator(pairIt);
 
     int64_t iteration = 0;
     //The first alignment of multiple aligned pairs is already consistent
@@ -1435,14 +1533,28 @@ MultipleAlignment *makeAlignment(StateMachine *sM, stList *seqFrags, int64_t spa
             }
             int64_t *distanceCounts = progressiveMsa_getDistanceMatrix(m, seqFrags, maxPairsToConsider);
             progressiveMsa_destruct(m);
-            for (int64_t seq = 0; seq < stList_length(seqFrags); seq++) {
-                int64_t otherSeq = getNextBestPair(seq, distanceCounts, seqNo, chosenPairwiseAlignmentsSet);
-                if (otherSeq != INT64_MAX) {
-                    assert(seq != otherSeq);
-                    stIntTuple *pairToAlign = makePairToAlign(seq, otherSeq);
-                    assert(stSortedSet_search(chosenPairwiseAlignmentsSet, pairToAlign) == NULL);
-                    stList_append(mA->chosenPairwiseAlignments, stIntTuple_construct3(addMultipleAlignedPairs(sM, seq, otherSeq, seqFrags, mA->alignedPairs, pairwiseAlignmentBandingParameters), seq, otherSeq));
-                    stSortedSet_insert(chosenPairwiseAlignmentsSet, pairToAlign);
+            {
+                PairwiseAlignTaskItem stackIter[64];
+                PairwiseAlignTaskItem *iterItems = seqNo <= 64 ? stackIter : st_malloc(sizeof(PairwiseAlignTaskItem) * (seqNo > 0 ? seqNo : 1));
+                int64_t nIter = 0;
+                for (int64_t seq = 0; seq < stList_length(seqFrags); seq++) {
+                    int64_t otherSeq = getNextBestPair(seq, distanceCounts, seqNo, chosenPairwiseAlignmentsSet);
+                    if (otherSeq != INT64_MAX) {
+                        assert(seq != otherSeq);
+                        stIntTuple *pairToAlign = makePairToAlign(seq, otherSeq);
+                        assert(stSortedSet_search(chosenPairwiseAlignmentsSet, pairToAlign) == NULL);
+                        stSortedSet_insert(chosenPairwiseAlignmentsSet, pairToAlign);
+                        iterItems[nIter].seq1 = seq;
+                        iterItems[nIter].seq2 = otherSeq;
+                        iterItems[nIter].distance = 0;
+                        iterItems[nIter].alignedPairs = NULL;
+                        nIter++;
+                    }
+                }
+                runPairwiseAlignTaskBatch(sM, seqFrags, pairwiseAlignmentBandingParameters,
+                        iterItems, nIter, mA->chosenPairwiseAlignments, mA->alignedPairs);
+                if (iterItems != stackIter) {
+                    free(iterItems);
                 }
             }
             free(distanceCounts);
@@ -1455,14 +1567,28 @@ MultipleAlignment *makeAlignment(StateMachine *sM, stList *seqFrags, int64_t spa
             }
             int64_t *distanceCounts = getDistanceMatrix(mA->columns, seqFrags, maxPairsToConsider);
             stSet_destruct(mA->columns);
-            for (int64_t seq = 0; seq < stList_length(seqFrags); seq++) {
-                int64_t otherSeq = getNextBestPair(seq, distanceCounts, seqNo, chosenPairwiseAlignmentsSet);
-                if (otherSeq != INT64_MAX) {
-                    assert(seq != otherSeq);
-                    stIntTuple *pairToAlign = makePairToAlign(seq, otherSeq);
-                    assert(stSortedSet_search(chosenPairwiseAlignmentsSet, pairToAlign) == NULL);
-                    stList_append(mA->chosenPairwiseAlignments, stIntTuple_construct3(addMultipleAlignedPairs(sM, seq, otherSeq, seqFrags, mA->alignedPairs, pairwiseAlignmentBandingParameters), seq, otherSeq));
-                    stSortedSet_insert(chosenPairwiseAlignmentsSet, pairToAlign);
+            {
+                PairwiseAlignTaskItem stackIter[64];
+                PairwiseAlignTaskItem *iterItems = seqNo <= 64 ? stackIter : st_malloc(sizeof(PairwiseAlignTaskItem) * (seqNo > 0 ? seqNo : 1));
+                int64_t nIter = 0;
+                for (int64_t seq = 0; seq < stList_length(seqFrags); seq++) {
+                    int64_t otherSeq = getNextBestPair(seq, distanceCounts, seqNo, chosenPairwiseAlignmentsSet);
+                    if (otherSeq != INT64_MAX) {
+                        assert(seq != otherSeq);
+                        stIntTuple *pairToAlign = makePairToAlign(seq, otherSeq);
+                        assert(stSortedSet_search(chosenPairwiseAlignmentsSet, pairToAlign) == NULL);
+                        stSortedSet_insert(chosenPairwiseAlignmentsSet, pairToAlign);
+                        iterItems[nIter].seq1 = seq;
+                        iterItems[nIter].seq2 = otherSeq;
+                        iterItems[nIter].distance = 0;
+                        iterItems[nIter].alignedPairs = NULL;
+                        nIter++;
+                    }
+                }
+                runPairwiseAlignTaskBatch(sM, seqFrags, pairwiseAlignmentBandingParameters,
+                        iterItems, nIter, mA->chosenPairwiseAlignments, mA->alignedPairs);
+                if (iterItems != stackIter) {
+                    free(iterItems);
                 }
             }
             free(distanceCounts);
