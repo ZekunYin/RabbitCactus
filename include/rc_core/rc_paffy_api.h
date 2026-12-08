@@ -111,6 +111,47 @@ int rc_paffy_left_align_dechunk_bpaf(const RcBpafBlock *in_bpaf,
                                      char **out_paf_buf,
                                      size_t *out_len);
 
+/*
+ * v5 Parallel In-Memory `paffy invert`:
+ * 100% byte-for-byte identical to CLI `paffy invert`.
+ */
+int rc_paffy_invert_mem(const char *in_paf_buf,
+                        size_t in_len,
+                        int threads,
+                        char **out_paf_buf,
+                        size_t *out_len);
+
+/*
+ * v5 Fused Parallel In-Memory `trimIngroups` (`paffy to_bed --excludeAligned --binary --minSize ... -q ...`
+ * + `faffy extract --flank ...`):
+ * 100% byte-for-byte identical to CLI `paffy to_bed` piped into `faffy extract`.
+ */
+int rc_paffy_trim_ingroups_extract_mem(const char *in_paf_buf,
+                                       size_t in_len,
+                                       const char *query_fasta_path,
+                                       int64_t bed_min_size,
+                                       int64_t flank,
+                                       int threads,
+                                       char **out_fasta_buf,
+                                       size_t *out_len);
+
+/*
+ * v5 Fused Parallel In-Memory `trimOutgroups` (`paffy to_bed --binary --excludeUnaligned --includeInverted`
+ * + N x `faffy extract --skipMissing --minSize 1 --flank ...` + `paffy upconvert`):
+ * Writes each trimmed outgroup FASTA directly to `trimmed_og_out_paths[0..num_outgroups-1]` and
+ * returns the upconverted PAF buffer in `*out_paf_buf` (`*out_len` bytes).
+ * 100% byte-for-byte identical to the CLI 3-stage pipeline with zero intermediate PAF/BED files.
+ */
+int rc_paffy_trim_outgroups_upconvert_mem(const char *in_paf_buf,
+                                          size_t in_len,
+                                          const char *const *og_fasta_paths,
+                                          const char *const *trimmed_og_out_paths,
+                                          size_t num_outgroups,
+                                          int64_t flank,
+                                          int threads,
+                                          char **out_paf_buf,
+                                          size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

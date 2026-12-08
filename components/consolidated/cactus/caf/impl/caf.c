@@ -100,9 +100,6 @@ static double selectKthSmallest(double *a, int64_t n, int64_t k) {
 // support percentage in the pinch graph.
 static void printThreadSetStatistics(stPinchThreadSet *threadSet, Flower *flower, FILE *f)
 {
-    // One pass over the blocks. The degree median comes from a histogram and the support median from
-    // an O(n) selection; sorting two arrays with an entry per block, as this used to, was most of the
-    // cost of the diagnostic once the graph reached hundreds of millions of blocks.
     uint64_t numBlocks = 0;
     double totalDegree = 0.0, totalSupport = 0.0;
     uint64_t totalAlignedBases = 0;
@@ -110,57 +107,60 @@ static void printThreadSetStatistics(stPinchThreadSet *threadSet, Flower *flower
     double minSupport = 0.0, maxSupport = 0.0;
     uint64_t *degreeHistogram = NULL;
     uint64_t degreeHistogramSize = 0;
-    double *supports = NULL;
-    uint64_t supportsCapacity = 0;
 
-    // The blocks are reached through their end records, which are contiguous, rather than by walking
-    // every segment of every thread; the attach makes the records if the graph changed since they were
-    // last made and is otherwise free, and the cactus graph build that follows reuses them.
     stPinchThreadSet_attachEnds(threadSet);
+
+    uint64_t capBlocks = 1024;
+    stPinchBlock **blocks = st_malloc(capBlocks * sizeof(stPinchBlock *));
     stPinchThreadSetAttachedBlockIt it = stPinchThreadSet_getAttachedBlockIt(threadSet);
     stPinchBlock *block;
     while ((block = stPinchThreadSetAttachedBlockIt_getNext(&it)) != NULL) {
-        uint64_t degree = stPinchBlock_getDegree(block);
-        totalDegree += degree;
-        if (degree >= degreeHistogramSize) {
-            uint64_t newSize = degreeHistogramSize == 0 ? 256 : degreeHistogramSize;
-            while (newSize <= degree) {
-                newSize *= 2;
-            }
-            degreeHistogram = st_realloc(degreeHistogram, newSize * sizeof(uint64_t));
-            memset(degreeHistogram + degreeHistogramSize, 0, (newSize - degreeHistogramSize) * sizeof(uint64_t));
-            degreeHistogramSize = newSize;
+        if (numBlocks == capBlocks) {
+            capBlocks *= 2;
+            blocks = st_realloc(blocks, capBlocks * sizeof(stPinchBlock *));
         }
-        degreeHistogram[degree]++;
-        if (degree < minDegree) {
-            minDegree = degree;
-        }
-        if (degree > maxDegree) {
-            maxDegree = degree;
-        }
-        uint64_t supportingHomologies = stPinchBlock_getNumSupportingHomologies(block);
-        uint64_t possibleSupportingHomologies = numPossibleSupportingHomologies(block, flower);
-        double support = 0.0;
-        if (possibleSupportingHomologies != 0) {
-            support = ((double) supportingHomologies) / possibleSupportingHomologies;
-        }
-        if (numBlocks == supportsCapacity) {
-            supportsCapacity = supportsCapacity == 0 ? 1024 : supportsCapacity * 2;
-            supports = st_realloc(supports, supportsCapacity * sizeof(double));
-        }
-        supports[numBlocks] = support;
-        totalSupport += support;
-        if (numBlocks == 0 || support < minSupport) {
-            minSupport = support;
-        }
-        if (numBlocks == 0 || support > maxSupport) {
-            maxSupport = support;
-        }
-
-        totalAlignedBases += stPinchBlock_getLength(block) * degree;
-
-        numBlocks++;
+        blocks[numBlocks++] = block;
     }
+
+    double   *supports = numBlocks > 0 ? st_malloc(numBlocks * sizeof(double))   : NULL;
+    uint64_t *degrees  = numBlocks > 0 ? st_malloc(numBlocks * sizeof(uint64_t)) : NULL;
+
+    if (numBlocks > 0) {
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(dynamic, 2048) reduction(+:totalAlignedBases)
+#endif
+        for (int64_t bi = 0; bi < (int64_t)numBlocks; bi++) {
+            stPinchBlock *blk = blocks[bi];
+            uint64_t degree = stPinchBlock_getDegree(blk);
+            degrees[bi] = degree;
+            uint64_t supportingHomologies = stPinchBlock_getNumSupportingHomologies(blk);
+            uint64_t possibleSupportingHomologies = numPossibleSupportingHomologies(blk, flower);
+            double support = 0.0;
+            if (possibleSupportingHomologies != 0) {
+                support = ((double) supportingHomologies) / possibleSupportingHomologies;
+            }
+            supports[bi] = support;
+            totalAlignedBases += stPinchBlock_getLength(blk) * degree;
+        }
+
+        for (uint64_t bi = 0; bi < numBlocks; bi++) {
+            uint64_t degree = degrees[bi];
+            double support  = supports[bi];
+            totalDegree  += degree;
+            totalSupport += support;
+            if (degree > maxDegree) maxDegree = degree;
+            if (degree < minDegree) minDegree = degree;
+            if (bi == 0 || support < minSupport) minSupport = support;
+            if (bi == 0 || support > maxSupport) maxSupport = support;
+        }
+        degreeHistogramSize = maxDegree + 1;
+        degreeHistogram = st_calloc(degreeHistogramSize, sizeof(uint64_t));
+        for (uint64_t bi = 0; bi < numBlocks; bi++) {
+            degreeHistogram[degrees[bi]]++;
+        }
+    }
+    free(blocks);
+    free(degrees);
 
     fprintf(f, "There were %" PRIu64 " blocks in the sequence graph, representing %" PRIi64
     " total aligned bases\n", numBlocks, totalAlignedBases);
@@ -503,11 +503,13 @@ static void caf_impl(Flower *flower, CactusParams *params,
                 // alignment. These "megablocks" can snarl up the
                 // graph so that a lot of extra gets thrown away in
                 // the first melting step.
-                stPinchThreadSetBlockIt blockIt = stPinchThreadSet_getBlockIt(threadSet);
+                // printThreadSetStatistics just called stPinchThreadSet_attachEnds(threadSet), so endChunks
+                // enumerates all live blocks contiguously in exact block-iterator order!
+                stPinchThreadSetAttachedBlockIt blockIt = stPinchThreadSet_getAttachedBlockIt(threadSet);
                 stPinchBlock *block;
                 int64_t num_megablocks_destroyed = 0;
                 int64_t num_homologies_destroyed = 0;
-                while ((block = stPinchThreadSetBlockIt_getNext(&blockIt)) != NULL) {
+                while ((block = stPinchThreadSetAttachedBlockIt_getNext(&blockIt)) != NULL) {
                     if (minimumBlockDegreeToCheckSupport > 0 && stPinchBlock_getDegree(block) > minimumBlockDegreeToCheckSupport) {
                         uint64_t supportingHomologies = stPinchBlock_getNumSupportingHomologies(block);
                         uint64_t possibleSupportingHomologies = numPossibleSupportingHomologies(block, flower);

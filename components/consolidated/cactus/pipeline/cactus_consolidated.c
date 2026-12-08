@@ -34,6 +34,8 @@
 #include <omp.h>
 #endif
 
+extern void rc_cons_elastic_bar_handshake(void);
+
 /*
  * TODOs:
  *
@@ -718,6 +720,7 @@ int main(int argc, char *argv[]) {
         return 0;
     }
     mi_collect(true);
+    rc_cons_elastic_bar_handshake();
 
     //////////////////////////////////////////////
     //Call cactus bar

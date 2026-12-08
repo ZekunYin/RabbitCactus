@@ -348,10 +348,20 @@ extern int   lz_inproc_align_bpaf(void *handle,
                                   int threads,
                                   RcBpafBlock *out_bpaf);
 extern void  lz_inproc_target_destroy(void *handle);
+extern void  fast_lastz_cli_bind_ext_shm(void *arena_ptr, size_t arena_cap, int mode);
+extern void  fast_lastz_cli_set_pool_affinity(const int *cpus, int num_cpus);
 
 struct RcLastzTargetIndex {
     void *impl;
 };
+
+void rc_lastz_bind_shared_target_arena(void *arena_ptr, size_t arena_cap, int mode) {
+    fast_lastz_cli_bind_ext_shm(arena_ptr, arena_cap, mode);
+}
+
+void rc_lastz_set_pool_affinity(const int *cpus, int num_cpus) {
+    fast_lastz_cli_set_pool_affinity(cpus, num_cpus);
+}
 
 RcLastzTargetIndex *rc_lastz_target_index_build(const char *target_fasta,
                                                 size_t target_len,

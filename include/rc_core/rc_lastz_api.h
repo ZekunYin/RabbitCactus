@@ -80,6 +80,20 @@ int rc_lastz_align_bpaf(RcLastzTargetIndex *idx,
                         int threads,
                         RcBpafBlock *out_bpaf);
 
+/*
+ * v5 NUMA-Socket Shared Target Arena & Dynamic Sub-Socket Thread-Pool Pinning:
+ * Allows 2 sub-socket SMT workers on the same physical NUMA socket to share ONE
+ * anonymous MAP_SHARED target index in L3 (`mode=1` builds & publishes, `mode=2` attaches
+ * zero-copy in <0.1 ms, `mode=0` disables) with zero `/dev/shm` files, and dynamically
+ * pins all `mt_pool` worker pthreads to half-socket (`18C/36T`) or full-socket (`36C/72T`).
+ */
+#define RC_LASTZ_EXT_SHM_OFF     0
+#define RC_LASTZ_EXT_SHM_PUBLISH 1
+#define RC_LASTZ_EXT_SHM_ATTACH  2
+
+void rc_lastz_bind_shared_target_arena(void *arena_ptr, size_t arena_cap, int mode);
+void rc_lastz_set_pool_affinity(const int *cpus, int num_cpus);
+
 #ifdef __cplusplus
 }
 #endif

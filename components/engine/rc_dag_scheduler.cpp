@@ -125,7 +125,8 @@ static SubprocResult runSubprocess(const std::vector<std::string> &args,
                                    const std::string &stdoutFilePath = "",
                                    bool appendStdout = false,
                                    bool checkZero = true,
-                                   const std::vector<int> *pinCpus = nullptr) {
+                                   const std::vector<int> *pinCpus = nullptr,
+                                   const std::vector<int> *inheritFds = nullptr) {
     int inPipe[2]  = {-1, -1};
     int outPipe[2] = {-1, -1};
     int errPipe[2] = {-1, -1};
@@ -172,6 +173,11 @@ static SubprocResult runSubprocess(const std::vector<std::string> &args,
         ::close(errPipe[0]);
         ::dup2(errPipe[1], STDERR_FILENO);
         ::close(errPipe[1]);
+        if (inheritFds) {
+            for (int fd : *inheritFds) {
+                if (fd >= 0) (void)::fcntl(fd, F_SETFD, 0);
+            }
+        }
 
         std::vector<char *> cargs;
         cargs.reserve(args.size() + 1);
@@ -184,6 +190,11 @@ static SubprocResult runSubprocess(const std::vector<std::string> &args,
     if (stdinData) ::close(inPipe[0]);
     if (stdoutFilePath.empty()) ::close(outPipe[1]);
     ::close(errPipe[1]);
+    if (inheritFds) {
+        for (int fd : *inheritFds) {
+            if (fd >= 0) ::close(fd);
+        }
+    }
 
     std::thread writerThread;
     if (stdinData) {
@@ -275,10 +286,21 @@ static void extractLastzSeedMeta(const std::vector<std::string> &lzArgs, int &ou
 }
 
 struct CpuSocketInfo {
-    int              nodeId = 0;
-    int              numThreads = 1;
-    std::vector<int> cpus;
+    int              nodeId        = 0;
+    int              numThreads    = 1; /* Physical cores assigned on this socket (used by BAR/paffy/consolidated) */
+    int              numSmtThreads = 1; /* Logical SMT threads on those physical cores (used by LASTZ!) */
+    std::vector<int> cpus;              /* 1 primary logical CPU per physical core */
+    std::vector<int> smtCpus;           /* All logical SMT CPUs of those physical cores, grouped by core */
+    std::vector<int> halfSmtCpus[2];    /* Disjoint half-socket physical core + SMT sibling sets */
+    int              halfSmtThreads[2] = {0, 0};
 };
+
+static int readCpuTopologyCoreId(int cpu) {
+    std::ifstream ifs("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
+    int cid = cpu;
+    if (ifs >> cid) return cid;
+    return cpu;
+}
 
 static std::vector<CpuSocketInfo> discoverNumaSockets(int totalCores) {
     cpu_set_t allowed;
@@ -290,7 +312,12 @@ static std::vector<CpuSocketInfo> discoverNumaSockets(int totalCores) {
         }
     }
 
-    std::vector<std::pair<int, std::vector<int>>> nodeBuckets;
+    struct NodeCoreGroup {
+        int nodeId = 0;
+        std::vector<std::pair<int, std::vector<int>>> cores; /* (core_id, sorted logical CPUs) */
+    };
+
+    std::vector<NodeCoreGroup> nodeBuckets;
     for (int c : activeCpus) {
         int foundNode = 0;
         for (int n = 0; n < 16; ++n) {
@@ -300,57 +327,117 @@ static std::vector<CpuSocketInfo> discoverNumaSockets(int totalCores) {
                 break;
             }
         }
-        bool placed = false;
+        int cid = readCpuTopologyCoreId(c);
+        NodeCoreGroup *ng = nullptr;
         for (auto &nb : nodeBuckets) {
-            if (nb.first == foundNode) {
-                nb.second.push_back(c);
-                placed = true;
+            if (nb.nodeId == foundNode) {
+                ng = &nb;
                 break;
             }
         }
-        if (!placed) {
-            nodeBuckets.push_back({foundNode, {c}});
+        if (!ng) {
+            nodeBuckets.push_back(NodeCoreGroup{foundNode, {}});
+            ng = &nodeBuckets.back();
+        }
+        bool placedCore = false;
+        for (auto &cg : ng->cores) {
+            if (cg.first == cid) {
+                cg.second.push_back(c);
+                placedCore = true;
+                break;
+            }
+        }
+        if (!placedCore) {
+            ng->cores.push_back({cid, {c}});
         }
     }
     std::sort(nodeBuckets.begin(), nodeBuckets.end(), [](const auto &a, const auto &b) {
-        return a.first < b.first;
+        return a.nodeId < b.nodeId;
     });
+    size_t totPhysAvail = 0;
+    for (auto &nb : nodeBuckets) {
+        std::sort(nb.cores.begin(), nb.cores.end(), [](const auto &a, const auto &b) {
+            return a.first < b.first;
+        });
+        for (auto &cg : nb.cores) {
+            std::sort(cg.second.begin(), cg.second.end());
+        }
+        totPhysAvail += nb.cores.size();
+    }
+
+    const char *smtEnv = std::getenv("RC_ENABLE_SMT");
+    const bool allowSmt = (!smtEnv || smtEnv[0] != '0');
+    const bool forceSmt = (smtEnv && smtEnv[0] == '1');
+
+    auto buildSockFromCores = [&](int nodeId,
+                                  const std::vector<std::pair<int, std::vector<int>>> &coreVec,
+                                  int wantPhys) -> CpuSocketInfo {
+        CpuSocketInfo info{};
+        info.nodeId = nodeId;
+        const int takeCores = std::max(1, std::min<int>(wantPhys, static_cast<int>(coreVec.size())));
+        const bool useSmt = forceSmt || (allowSmt && (takeCores >= 16 || totalCores > static_cast<int>(totPhysAvail)));
+
+        for (int i = 0; i < takeCores && i < static_cast<int>(coreVec.size()); ++i) {
+            const auto &sibs = coreVec[static_cast<size_t>(i)].second;
+            if (!sibs.empty()) info.cpus.push_back(sibs[0]);
+            if (useSmt) {
+                for (int lc : sibs) {
+                    if (static_cast<int>(info.smtCpus.size()) < 128) info.smtCpus.push_back(lc);
+                }
+            } else if (!sibs.empty()) {
+                if (static_cast<int>(info.smtCpus.size()) < 128) info.smtCpus.push_back(sibs[0]);
+            }
+        }
+        info.numThreads    = std::max(1, std::min(128, static_cast<int>(info.cpus.empty() ? takeCores : info.cpus.size())));
+        info.numSmtThreads = std::max(info.numThreads, std::min(128, static_cast<int>(info.smtCpus.size())));
+
+        int wpsOverride = 0;
+        if (const char *wpsEnv = std::getenv("RC_WORKERS_PER_SOCKET")) {
+            wpsOverride = std::atoi(wpsEnv);
+        }
+        if (wpsOverride != 1 && (takeCores >= 18 || (wpsOverride >= 2 && takeCores >= 4))) {
+            const int h0Cores = takeCores / 2;
+            for (int i = 0; i < takeCores && i < static_cast<int>(coreVec.size()); ++i) {
+                int halfIdx = (i < h0Cores) ? 0 : 1;
+                const auto &sibs = coreVec[static_cast<size_t>(i)].second;
+                if (useSmt) {
+                    for (int lc : sibs) {
+                        if (static_cast<int>(info.halfSmtCpus[halfIdx].size()) < 128) {
+                            info.halfSmtCpus[halfIdx].push_back(lc);
+                        }
+                    }
+                } else if (!sibs.empty()) {
+                    info.halfSmtCpus[halfIdx].push_back(sibs[0]);
+                }
+            }
+            info.halfSmtThreads[0] = static_cast<int>(info.halfSmtCpus[0].size());
+            info.halfSmtThreads[1] = static_cast<int>(info.halfSmtCpus[1].size());
+        }
+        return info;
+    };
 
     std::vector<CpuSocketInfo> sockets;
     if (nodeBuckets.size() >= 2 && totalCores >= static_cast<int>(nodeBuckets.size()) * 2) {
-        int nSock = static_cast<int>(nodeBuckets.size());
-        int baseT = totalCores / nSock;
-        int remT  = totalCores % nSock;
+        const int nSock    = static_cast<int>(nodeBuckets.size());
+        const int physPool = std::min(totalCores, static_cast<int>(totPhysAvail));
+        const int baseP    = physPool / nSock;
+        const int remP     = physPool % nSock;
         for (int s = 0; s < nSock; ++s) {
-            int wantT = baseT + (s < remT ? 1 : 0);
-            std::vector<int> subCpus = nodeBuckets[static_cast<size_t>(s)].second;
-            if (static_cast<int>(subCpus.size()) > wantT) {
-                subCpus.resize(static_cast<size_t>(wantT));
-            }
-            sockets.push_back(CpuSocketInfo{
-                nodeBuckets[static_cast<size_t>(s)].first,
-                std::max(1, std::min(64, wantT)),
-                std::move(subCpus)
-            });
+            int wantP = baseP + (s < remP ? 1 : 0);
+            sockets.push_back(buildSockFromCores(
+                nodeBuckets[static_cast<size_t>(s)].nodeId,
+                nodeBuckets[static_cast<size_t>(s)].cores,
+                wantP));
         }
-    } else if (totalCores > 64) {
-        int t0 = totalCores / 2;
-        int t1 = totalCores - t0;
-        std::vector<int> c0, c1;
-        if (static_cast<int>(activeCpus.size()) >= totalCores) {
-            c0.assign(activeCpus.begin(), activeCpus.begin() + t0);
-            c1.assign(activeCpus.begin() + t0, activeCpus.begin() + totalCores);
-        }
-        sockets.push_back(CpuSocketInfo{0, std::min(64, t0), std::move(c0)});
-        sockets.push_back(CpuSocketInfo{0, std::min(64, t1), std::move(c1)});
+    } else if (!nodeBuckets.empty()) {
+        const int wantP = std::min(totalCores, static_cast<int>(nodeBuckets[0].cores.size()));
+        sockets.push_back(buildSockFromCores(nodeBuckets[0].nodeId, nodeBuckets[0].cores, wantP));
     } else {
-        std::vector<int> c0 = activeCpus;
-        if (static_cast<int>(c0.size()) > totalCores) c0.resize(static_cast<size_t>(totalCores));
-        sockets.push_back(CpuSocketInfo{
-            nodeBuckets.empty() ? 0 : nodeBuckets[0].first,
-            std::max(1, std::min(64, totalCores)),
-            std::move(c0)
-        });
+        CpuSocketInfo fallback{};
+        fallback.nodeId        = 0;
+        fallback.numThreads    = std::max(1, std::min(128, totalCores));
+        fallback.numSmtThreads = fallback.numThreads;
+        sockets.push_back(std::move(fallback));
     }
     return sockets;
 }
@@ -597,12 +684,14 @@ enum CompanionCmd : uint32_t {
 };
 
 struct CompanionReqHdr {
-    uint32_t cmd         = 0;
-    int32_t  threads     = 1;
-    uint64_t payloadLen  = 0;
-    uint32_t viaShm      = 0;
-    uint32_t numArgs     = 0;
-    uint64_t keyLen      = 0;
+    uint32_t cmd          = 0;
+    int32_t  threads      = 1;
+    int32_t  extShmMode   = 0; /* 0 = off, 1 = publish into socket shared arena, 2 = attach readonly */
+    int32_t  affinityMode = 0; /* 0 = full socket smtCpus, 1 = half socket halfSmtCpus */
+    uint64_t payloadLen   = 0;
+    uint32_t viaShm       = 0;
+    uint32_t numArgs      = 0;
+    uint64_t keyLen       = 0;
 };
 
 struct CompanionBpafRespHdr {
@@ -663,12 +752,29 @@ static RcBpafBlock viewBpafFromWire(const CompanionBpafRespHdr &hdr, uint8_t *sr
     return v;
 }
 
-static void runNumaCompanionLoop(int sockFd, uint8_t *shmBuf, size_t shmCap) {
+static void runNumaCompanionLoop(int sockFd,
+                                 uint8_t *shmBuf,
+                                 size_t shmCap,
+                                 void *idxShmPtr,
+                                 size_t idxShmCap,
+                                 const std::vector<int> &fullCpus,
+                                 const std::vector<int> &halfCpus) {
     std::string         cachedKey;
     RcLastzTargetIndex *cachedIdx = nullptr;
+    int                 cachedShmMode = -1;
+    int                 curAffMode    = -1;
     RcBpafBlock         bpaf;
     rc_bpaf_block_init(&bpaf);
     std::string         dynBuf;
+
+    auto applyAffinityMode = [&](int mode) {
+        if (mode == curAffMode) return;
+        const std::vector<int> &cp = (mode == 1 && !halfCpus.empty()) ? halfCpus : fullCpus;
+        if (!cp.empty()) {
+            rc_lastz_set_pool_affinity(cp.data(), static_cast<int>(cp.size()));
+        }
+        curAffMode = mode;
+    };
 
     for (;;) {
         CompanionReqHdr req{};
@@ -681,12 +787,14 @@ static void runNumaCompanionLoop(int sockFd, uint8_t *shmBuf, size_t shmCap) {
                 cachedIdx = nullptr;
             }
             cachedKey.clear();
+            cachedShmMode = -1;
             int32_t ack = 0;
             if (!writePipeExact(sockFd, &ack, sizeof(ack))) break;
             continue;
         }
 
         if (req.cmd == kCompCmdSetTarget) {
+            applyAffinityMode(req.affinityMode);
             std::string key(static_cast<size_t>(req.keyLen), '\0');
             if (req.keyLen > 0 && !readPipeExact(sockFd, &key[0], key.size())) break;
 
@@ -709,11 +817,12 @@ static void runNumaCompanionLoop(int sockFd, uint8_t *shmBuf, size_t shmCap) {
             }
 
             int32_t ack = 0;
-            if (key != cachedKey || cachedIdx == nullptr) {
+            if (key != cachedKey || cachedIdx == nullptr || req.extShmMode != cachedShmMode) {
                 if (cachedIdx) {
                     rc_lastz_target_index_destroy(cachedIdx);
                     cachedIdx = nullptr;
                 }
+                rc_lastz_bind_shared_target_arena(idxShmPtr, idxShmCap, req.extShmMode);
                 std::vector<const char *> cargs;
                 cargs.reserve(args.size());
                 for (const auto &s : args) cargs.push_back(s.c_str());
@@ -721,14 +830,17 @@ static void runNumaCompanionLoop(int sockFd, uint8_t *shmBuf, size_t shmCap) {
                     tPtr, tLen, cargs.data(), static_cast<int>(cargs.size()), req.threads);
                 if (!cachedIdx) {
                     cachedKey.clear();
+                    cachedShmMode = -1;
                     ack = -1;
                 } else {
-                    cachedKey = std::move(key);
+                    cachedKey     = std::move(key);
+                    cachedShmMode = req.extShmMode;
                 }
             }
             dynBuf.clear();
             if (!writePipeExact(sockFd, &ack, sizeof(ack))) break;
         } else if (req.cmd == kCompCmdAlignQuery) {
+            applyAffinityMode(req.affinityMode);
             const char *qPtr = nullptr;
             const size_t qLen = static_cast<size_t>(req.payloadLen);
             if (req.viaShm) {
@@ -889,8 +1001,14 @@ static std::string runChainAlignmentsGroup(const std::vector<std::string> &pafBu
     for (const auto &b : pafBuffers) merged += b;
 
     if (includeInvertedAlignments && !merged.empty()) {
-        SubprocResult inv = runSubprocess({bins.paffyBin, "invert"}, "", {}, &merged);
-        merged += inv.stdoutBytes;
+        char *invBuf = nullptr;
+        size_t invLen = 0;
+        if (rc_paffy_invert_mem(merged.data(), merged.size(), threads, &invBuf, &invLen) != 0) {
+            std::free(invBuf);
+            throw std::runtime_error("rc_paffy_invert_mem failed in runChainAlignmentsGroup");
+        }
+        if (invBuf && invLen > 0) merged.append(invBuf, invLen);
+        std::free(invBuf);
     }
 
     if (static_cast<int64_t>(merged.size()) <= config.chainSplitMinSize) {
@@ -1112,107 +1230,111 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     CPU_ZERO(&origAffinity);
     const bool haveOrigAffinity = (::sched_getaffinity(0, sizeof(origAffinity), &origAffinity) == 0);
 
-    /* Determine NUMA socket worker topology before OpenMP initialization so any Socket >= 1
-     * companion process can fork cleanly with <10 MiB RSS and 100% NUMA-local memory allocation! */
-    int maxPerSock = 1;
-    if (!sockets.empty() && sockets[0].numThreads >= 48) {
-        maxPerSock = 2;
-    }
-    if (const char *wpsEnv = std::getenv("RC_WORKERS_PER_SOCKET")) {
-        int wps = std::atoi(wpsEnv);
-        if (wps >= 1 && wps <= 16) maxPerSock = wps;
-    }
-    {
-        uint64_t availRam = queryMemAvailableBytes();
-        size_t maxByRam = (availRam > (18ULL << 30))
-            ? std::max<size_t>(sockets.size(), static_cast<size_t>((availRam - (16ULL << 30)) / (2560ULL << 20)))
-            : std::max<size_t>(1u, sockets.size());
-        int ramPerSock = std::max(1, static_cast<int>(maxByRam / std::max<size_t>(1u, sockets.size())));
-        maxPerSock = std::min(maxPerSock, ramPerSock);
-    }
-
-    std::vector<CpuSocketInfo> execSockets;
-    std::vector<size_t>        workerPhysSock;
-    for (size_t ps = 0; ps < sockets.size(); ++ps) {
-        const auto &phys = sockets[ps];
-        int subN = std::min(maxPerSock, std::max(1, phys.numThreads));
-        int baseT = phys.numThreads / subN;
-        int remT  = phys.numThreads % subN;
-        size_t cpuCur = 0;
-        for (int w = 0; w < subN; ++w) {
-            int wT = baseT + (w < remT ? 1 : 0);
-            std::vector<int> subCpus;
-            if (!phys.cpus.empty() && cpuCur < phys.cpus.size()) {
-                size_t take = std::min<size_t>(static_cast<size_t>(wT), phys.cpus.size() - cpuCur);
-                subCpus.assign(phys.cpus.begin() + static_cast<std::ptrdiff_t>(cpuCur),
-                               phys.cpus.begin() + static_cast<std::ptrdiff_t>(cpuCur + take));
-                cpuCur += take;
-            }
-            execSockets.push_back(CpuSocketInfo{
-                phys.nodeId,
-                std::max(1, std::min(64, wT)),
-                std::move(subCpus)
-            });
-            workerPhysSock.push_back(ps);
-        }
-    }
-    if (execSockets.empty()) {
-        execSockets.push_back(CpuSocketInfo{0, std::max(1, std::min(64, totalCores)), {}});
-        workerPhysSock.push_back(0);
-    }
-    const size_t nWorkers   = execSockets.size();
+    /* Spawn lightweight NUMA-pinned companion alignment workers BEFORE OpenMP initialization so each
+     * companion forks cleanly with <10 MiB RSS, 100% NUMA-local memory allocation, and shared L3
+     * MAP_SHARED target index arena across 2 disjoint half-socket SMT sub-workers per physical socket! */
     const size_t nPhysSocks = std::max<size_t>(1u, sockets.size());
+    const size_t nWorkers   = nPhysSocks;
+    const uint64_t initAvailRam = queryMemAvailableBytes();
 
-    std::vector<NumaCompanionHandle> companions(nWorkers);
-    struct CompanionPoolGuard {
-        std::vector<NumaCompanionHandle> &vec;
-        ~CompanionPoolGuard() {
-            for (auto &c : vec) c.shutdown();
-        }
-    } compGuard{companions};
+    struct SocketCompanionPair {
+        bool                dualSub   = false;
+        void               *idxShmPtr = nullptr;
+        size_t              idxShmCap = 0;
+        NumaCompanionHandle sub[2];
+        std::string         subCachedKey[2];
 
-    for (size_t s = 1; s < nWorkers; ++s) {
-        const size_t kShmCap = 256ULL << 20; /* 256 MiB anonymous shared-memory zero-copy window */
-        void *shmPtr = ::mmap(nullptr, kShmCap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-        if (shmPtr == MAP_FAILED) {
-            throw std::runtime_error("mmap(MAP_SHARED|MAP_ANONYMOUS) failed for NUMA companion worker");
-        }
-        int sv[2] = {-1, -1};
-        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
-            ::munmap(shmPtr, kShmCap);
-            throw std::runtime_error("socketpair() failed for NUMA companion worker");
-        }
-        (void)::fcntl(sv[0], F_SETFD, FD_CLOEXEC);
-        (void)::fcntl(sv[1], F_SETFD, FD_CLOEXEC);
-
-        pid_t cpid = ::fork();
-        if (cpid < 0) {
-            ::close(sv[0]);
-            ::close(sv[1]);
-            ::munmap(shmPtr, kShmCap);
-            throw std::runtime_error("fork() failed spawning NUMA companion worker");
-        }
-        if (cpid == 0) {
-            ::close(sv[0]);
-            for (size_t p = 1; p < s; ++p) {
-                if (companions[p].sockFd >= 0) ::close(companions[p].sockFd);
+        void shutdown() {
+            sub[0].shutdown();
+            sub[1].shutdown();
+            if (idxShmPtr && idxShmPtr != MAP_FAILED && idxShmCap > 0) {
+                ::munmap(idxShmPtr, idxShmCap);
+                idxShmPtr = nullptr;
+                idxShmCap = 0;
             }
-            if (!execSockets[s].cpus.empty()) {
-                cpu_set_t cs;
-                CPU_ZERO(&cs);
-                for (int c : execSockets[s].cpus) {
-                    if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
+        }
+    };
+
+    std::vector<SocketCompanionPair> sockComps(nPhysSocks);
+    struct SockCompPoolGuard {
+        std::vector<SocketCompanionPair> &vec;
+        ~SockCompPoolGuard() {
+            for (auto &sc : vec) sc.shutdown();
+        }
+    } compGuard{sockComps};
+
+    for (size_t ps = 0; ps < nPhysSocks; ++ps) {
+        const CpuSocketInfo &phys = sockets[ps];
+        const bool canDual = (phys.halfSmtThreads[0] >= 2 && phys.halfSmtThreads[1] >= 2 &&
+                              initAvailRam >= (20ULL << 30));
+        sockComps[ps].dualSub = canDual;
+        if (canDual) {
+            const size_t kIdxCap = 896ULL << 20; /* 896 MiB NUMA-local shared target CSR + t_cls4 window */
+            void *idxPtr = ::mmap(nullptr, kIdxCap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+            if (idxPtr == MAP_FAILED) {
+                throw std::runtime_error("mmap(MAP_SHARED|MAP_ANONYMOUS) failed for socket target index arena");
+            }
+            sockComps[ps].idxShmPtr = idxPtr;
+            sockComps[ps].idxShmCap = kIdxCap;
+        }
+
+        const int nSub = canDual ? 2 : 1;
+        for (int subIdx = 0; subIdx < nSub; ++subIdx) {
+            const size_t kShmCap = 256ULL << 20; /* 256 MiB anonymous zero-copy query/BPAF window */
+            void *shmPtr = ::mmap(nullptr, kShmCap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+            if (shmPtr == MAP_FAILED) {
+                throw std::runtime_error("mmap(MAP_SHARED|MAP_ANONYMOUS) failed for NUMA companion worker");
+            }
+            int sv[2] = {-1, -1};
+            if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+                ::munmap(shmPtr, kShmCap);
+                throw std::runtime_error("socketpair() failed for NUMA companion worker");
+            }
+            (void)::fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+            (void)::fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+
+            pid_t cpid = ::fork();
+            if (cpid < 0) {
+                ::close(sv[0]);
+                ::close(sv[1]);
+                ::munmap(shmPtr, kShmCap);
+                throw std::runtime_error("fork() failed spawning NUMA companion worker");
+            }
+            if (cpid == 0) {
+                ::close(sv[0]);
+                for (size_t p = 0; p <= ps; ++p) {
+                    for (int k = 0; k < 2; ++k) {
+                        if (sockComps[p].sub[k].sockFd >= 0) ::close(sockComps[p].sub[k].sockFd);
+                    }
                 }
-                (void)::sched_setaffinity(0, sizeof(cs), &cs);
+                const std::vector<int> &initPin = (canDual && !phys.halfSmtCpus[subIdx].empty())
+                                                      ? phys.halfSmtCpus[subIdx]
+                                                      : (!phys.smtCpus.empty() ? phys.smtCpus : phys.cpus);
+                if (!initPin.empty()) {
+                    cpu_set_t cs;
+                    CPU_ZERO(&cs);
+                    for (int c : initPin) {
+                        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
+                    }
+                    (void)::sched_setaffinity(0, sizeof(cs), &cs);
+                }
+                const std::vector<int> &fullVec = !phys.smtCpus.empty() ? phys.smtCpus : phys.cpus;
+                runNumaCompanionLoop(sv[1], static_cast<uint8_t *>(shmPtr), kShmCap,
+                                     sockComps[ps].idxShmPtr, sockComps[ps].idxShmCap,
+                                     fullVec, phys.halfSmtCpus[subIdx]);
+                ::_exit(0);
             }
-            runNumaCompanionLoop(sv[1], static_cast<uint8_t *>(shmPtr), kShmCap);
-            ::_exit(0);
+            ::close(sv[1]);
+            sockComps[ps].sub[subIdx].pid    = cpid;
+            sockComps[ps].sub[subIdx].sockFd = sv[0];
+            sockComps[ps].sub[subIdx].shmBuf = static_cast<uint8_t *>(shmPtr);
+            sockComps[ps].sub[subIdx].shmCap = kShmCap;
         }
-        ::close(sv[1]);
-        companions[s].pid    = cpid;
-        companions[s].sockFd = sv[0];
-        companions[s].shmBuf = static_cast<uint8_t *>(shmPtr);
-        companions[s].shmCap = kShmCap;
+    }
+
+    std::vector<int> allNodePhysCpus;
+    for (const auto &sk : sockets) {
+        allNodePhysCpus.insert(allNodePhysCpus.end(), sk.cpus.begin(), sk.cpus.end());
     }
 
     auto logProgress = [&](const std::string &msg) {
@@ -1228,7 +1350,9 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     logProgress("Starting progressive workflow: " + std::to_string(plan.inputSeqMap.size()) +
                 " leaves, " + std::to_string(plan.subproblemsPostOrder.size()) +
                 " ancestors, sockets=" + std::to_string(sockets.size()) +
-                " (" + std::to_string(sockets[0].numThreads) + "T/socket, stage=" + stageRoot.string() + ")");
+                " (" + std::to_string(sockets[0].numThreads) + "C/" +
+                std::to_string(sockets[0].numSmtThreads) + "T per socket, dualSub=" +
+                std::to_string(sockComps[0].dualSub ? 2 : 1) + ", stage=" + stageRoot.string() + ")");
 
     /* 2. Sanitize & preprocess all required leaf genomes via native C++ + librc_red */
     const double tPp0 = nowSec();
@@ -1381,18 +1505,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     std::deque<size_t>            readyAncQueue;
     std::vector<bool>             workerAlignBusy(nWorkers, false);
     std::vector<bool>             physSockConsReserved(nPhysSocks, false);
+    std::vector<bool>             physSockConsAssigned(nPhysSocks, false);
     std::vector<std::string>      workerWarmTargetKey(nWorkers);
-    RcLastzTargetIndex           *worker0CachedIdx = nullptr;
-    std::string                   worker0CachedKey;
-    struct Worker0IdxGuard {
-        RcLastzTargetIndex *&idx;
-        ~Worker0IdxGuard() {
-            if (idx) {
-                rc_lastz_target_index_destroy(idx);
-                idx = nullptr;
-            }
-        }
-    } w0Guard{worker0CachedIdx};
     bool                          fullNodeAlignBusy  = false;
     bool                          fullNodeConsBusy   = false;
     size_t                        inFlightAlignCount = 0;
@@ -1404,10 +1518,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     std::string                   fatalErr;
 
     auto anyAlignBusyOnPhysSockLocked = [&](size_t ps) -> bool {
-        for (size_t w = 0; w < nWorkers; ++w) {
-            if (workerPhysSock[w] == ps && workerAlignBusy[w]) return true;
-        }
-        return false;
+        return ps < nWorkers && workerAlignBusy[ps];
     };
 
     auto sortAlignQueueLocked = [&]() {
@@ -1759,34 +1870,25 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             }
             if (ow->ogStage + 1 < sp.outgroups.size()) {
                 const std::string &igName = sp.ingroups[ow->slotIdx];
-                fs::path trimDir = stageRoot / ("trim_ig_" + sp.eventName + "_" + igName + "_" + std::to_string(ow->ogStage + 1));
-                fs::create_directories(trimDir);
-                fs::path pafTmp = trimDir / "aln.paf";
-                writeBytesToFile(pafTmp.string(), combined.data(), combined.size());
-                SubprocResult bedRes = runSubprocess({
-                    bins.paffyBin, "to_bed",
-                    "--excludeAligned", "--binary",
-                    "--minSize", std::to_string(config.trimMinSize),
-                    "-i", pafTmp.string(),
-                    "--queryFastaFile", ow->queryFasta,
-                    "--logLevel", "CRITICAL"
-                });
-                fs::path bedTmp = trimDir / "unaligned.bed";
-                writeBytesToFile(bedTmp.string(), bedRes.stdoutBytes.data(), bedRes.stdoutBytes.size());
-                fs::path subFa = trimDir / "subseq.fa";
-                runSubprocess({
-                    bins.faffyBin, "extract",
-                    "-i", bedTmp.string(),
-                    ow->queryFasta,
-                    "--flank", std::to_string(config.trimFlanking),
-                    "--logLevel", "CRITICAL"
-                }, "", {}, nullptr, subFa.string());
-                fs::remove(pafTmp);
-                fs::remove(bedTmp);
-
-                if (fs::file_size(subFa) == 0) {
+                char *subBuf = nullptr;
+                size_t subLen = 0;
+                int trc = rc_paffy_trim_ingroups_extract_mem(
+                    combined.data(), combined.size(), ow->queryFasta.c_str(),
+                    config.trimMinSize, config.trimFlanking, std::min(16, totalCores),
+                    &subBuf, &subLen);
+                if (trc != 0) {
+                    std::free(subBuf);
+                    throw std::runtime_error("rc_paffy_trim_ingroups_extract_mem failed (rc=" + std::to_string(trc) + ")");
+                }
+                if (subLen == 0) {
+                    std::free(subBuf);
                     trimExhausted = true;
                 } else {
+                    fs::path trimDir = stageRoot / ("trim_ig_" + sp.eventName + "_" + igName + "_" + std::to_string(ow->ogStage + 1));
+                    fs::create_directories(trimDir);
+                    fs::path subFa = trimDir / "subseq.fa";
+                    writeBytesToFile(subFa.string(), subBuf, subLen);
+                    std::free(subBuf);
                     nextTrimSubFa = subFa.string();
                 }
             }
@@ -1817,188 +1919,230 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         discoverAndEnqueueLocked(midHelperThreads);
     };
 
-    auto runOneGroupOnSocket = [&](size_t workerIdx,
+    auto sendSetTargetToCompanion = [&](NumaCompanionHandle &comp,
+                                        const TargetBatchGroup &grp,
+                                        const std::string &targetChunkFa,
+                                        int threads,
+                                        int extShmMode,
+                                        int affinityMode) {
+        CompanionReqHdr req{};
+        req.cmd          = kCompCmdSetTarget;
+        req.threads      = threads;
+        req.extShmMode   = extShmMode;
+        req.affinityMode = affinityMode;
+        req.payloadLen   = targetChunkFa.size();
+        req.viaShm       = (targetChunkFa.size() <= comp.shmCap) ? 1u : 0u;
+        req.numArgs      = static_cast<uint32_t>(grp.lzArgs.size() + 1u);
+        req.keyLen       = grp.targetCacheKey.size();
+
+        if (req.viaShm && !targetChunkFa.empty()) {
+            std::memcpy(comp.shmBuf, targetChunkFa.data(), targetChunkFa.size());
+        }
+        if (!writePipeExact(comp.sockFd, &req, sizeof(req)) ||
+            (req.keyLen > 0 && !writePipeExact(comp.sockFd, grp.targetCacheKey.data(), grp.targetCacheKey.size()))) {
+            throw std::runtime_error("Failed sending SetTarget to NUMA companion worker");
+        }
+        const std::string fmtArg = "--format=paf:wfmash";
+        uint32_t flen = static_cast<uint32_t>(fmtArg.size());
+        if (!writePipeExact(comp.sockFd, &flen, sizeof(flen)) ||
+            !writePipeExact(comp.sockFd, fmtArg.data(), flen)) {
+            throw std::runtime_error("Failed sending format arg to NUMA companion worker");
+        }
+        for (const auto &a : grp.lzArgs) {
+            uint32_t alen = static_cast<uint32_t>(a.size());
+            if (!writePipeExact(comp.sockFd, &alen, sizeof(alen)) ||
+                (alen > 0 && !writePipeExact(comp.sockFd, a.data(), alen))) {
+                throw std::runtime_error("Failed sending lastz arg to NUMA companion worker");
+            }
+        }
+        if (!req.viaShm && !targetChunkFa.empty() &&
+            !writePipeExact(comp.sockFd, targetChunkFa.data(), targetChunkFa.size())) {
+            throw std::runtime_error("Failed streaming oversized target FASTA to NUMA companion worker");
+        }
+        int32_t ack = -1;
+        if (!readPipeExact(comp.sockFd, &ack, sizeof(ack)) || ack != 0) {
+            throw std::runtime_error("NUMA companion rc_lastz_target_index_build failed on " + grp.targetCacheKey);
+        }
+    };
+
+    auto runOneGroupOnSocket = [&](size_t ps,
                                    const TargetBatchGroup &grp,
                                    const CpuSocketInfo &sock,
-                                   RcBpafBlock &tlsBpaf,
-                                   std::vector<uint8_t> &tlsWireFallback,
                                    std::vector<std::shared_ptr<PairBatchOwner>> &completedOwners) {
-        /* Pin this coordinator thread to `sock.cpus` (or full-node `origAffinity`) so all child
-         * librc_lastz pthreads & rc_paffy_left_align_dechunk_bpaf std::threads stay strictly NUMA-local! */
-        if (!sock.cpus.empty()) {
-            cpu_set_t cs;
-            CPU_ZERO(&cs);
-            for (int c : sock.cpus) {
-                if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
-            }
-            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cs), &cs);
-        } else if (haveOrigAffinity) {
-            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(origAffinity), &origAffinity);
-        }
-
         const RcPaffySeqMap *targetMap = (alignMode != RC_PAFFY_NO_ALIGN)
                                              ? grp.genomeA->getOrBuildSeqMap(grp.chunkAIdx)
                                              : nullptr;
         const std::string &targetChunkFa = grp.genomeA->chunkFastas[grp.chunkAIdx];
-        const int paffyThreads = std::max(1, std::min(18, sock.numThreads));
+        SocketCompanionPair &sc = sockComps[ps];
+        const size_t nJobs = grp.jobs.size();
+        const bool useDual = sc.dualSub && (nJobs >= 2u) && (sock.halfSmtThreads[0] >= 2) && (sock.halfSmtThreads[1] >= 2);
 
-        if (workerIdx == 0) {
-            /* Direct 100% in-process execution on Socket 0 (with persistent target index reuse!) */
-            if (grp.targetCacheKey != worker0CachedKey || worker0CachedIdx == nullptr) {
-                if (worker0CachedIdx) {
-                    rc_lastz_target_index_destroy(worker0CachedIdx);
-                    worker0CachedIdx = nullptr;
+        /* 1. Build target CSR + 4-bit t_cls4 ONCE on Socket `ps` across all full-socket SMT threads */
+        if (sc.subCachedKey[0] != grp.targetCacheKey) {
+            sendSetTargetToCompanion(
+                sc.sub[0], grp, targetChunkFa, sock.numSmtThreads,
+                sc.dualSub ? RC_LASTZ_EXT_SHM_PUBLISH : RC_LASTZ_EXT_SHM_OFF,
+                /*affinityMode=*/0);
+            sc.subCachedKey[0] = grp.targetCacheKey;
+            sc.subCachedKey[1].clear();
+        }
+        if (useDual && sc.subCachedKey[1] != grp.targetCacheKey) {
+            sendSetTargetToCompanion(
+                sc.sub[1], grp, targetChunkFa, sock.halfSmtThreads[1],
+                RC_LASTZ_EXT_SHM_ATTACH,
+                /*affinityMode=*/1);
+            sc.subCachedKey[1] = grp.targetCacheKey;
+        }
+
+        /* 2. Dynamically dispatch queries across 1 (72T-SMT) or 2 (2x36T-SMT sharing L3 target!) sub-workers,
+         *    with intra-batch BAR preemption so `BAR` waits at most ~4-8s when CAF completes! */
+        std::mutex jobMtx;
+        size_t nextJobIdx = 0;
+        bool   preempted  = false;
+        bool   subBusy[2] = {false, false};
+        std::vector<std::shared_ptr<PairBatchOwner>> subCompleted[2];
+        std::string subErr[2];
+
+        auto subWorkerFn = [&](int subIdx) {
+            const std::vector<int> &pinVec = (useDual && !sock.halfSmtCpus[subIdx].empty())
+                                                 ? sock.halfSmtCpus[subIdx]
+                                                 : (!sock.smtCpus.empty() ? sock.smtCpus : sock.cpus);
+            if (!pinVec.empty()) {
+                cpu_set_t cs;
+                CPU_ZERO(&cs);
+                for (int c : pinVec) {
+                    if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
                 }
-                std::vector<const char *> cargs;
-                cargs.reserve(grp.lzArgs.size() + 1);
-                cargs.push_back("--format=paf:wfmash");
-                for (const auto &s : grp.lzArgs) cargs.push_back(s.c_str());
-                worker0CachedIdx = rc_lastz_target_index_build(
-                    targetChunkFa.data(), targetChunkFa.size(),
-                    cargs.data(), static_cast<int>(cargs.size()), sock.numThreads);
-                if (!worker0CachedIdx) {
-                    worker0CachedKey.clear();
-                    throw std::runtime_error("rc_lastz_target_index_build failed on target " + grp.targetCacheKey);
-                }
-                worker0CachedKey = grp.targetCacheKey;
+                (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cs), &cs);
+            } else if (haveOrigAffinity) {
+                (void)::pthread_setaffinity_np(::pthread_self(), sizeof(origAffinity), &origAffinity);
             }
 
-            for (const ChunkJob &cj : grp.jobs) {
-                const std::string &queryChunkFa = cj.genomeB->chunkFastas[cj.chunkBIdx];
-                rc_bpaf_block_clear(&tlsBpaf);
-                int lrc = rc_lastz_align_bpaf(
-                    worker0CachedIdx, queryChunkFa.data(), queryChunkFa.size(), sock.numThreads, &tlsBpaf);
-                if (lrc != 0) {
-                    throw std::runtime_error("rc_lastz_align_bpaf failed (rc=" + std::to_string(lrc) + ")");
-                }
+            NumaCompanionHandle &comp = sc.sub[subIdx];
+            std::vector<uint8_t> localWireFallback;
 
-                if (tlsBpaf.num_records > 0) {
-                    const bool sameChunk = (cj.genomeB.get() == grp.genomeA.get() && cj.chunkBIdx == grp.chunkAIdx);
-                    const RcPaffySeqMap *queryMap = (alignMode == RC_PAFFY_NO_ALIGN)
-                                                        ? nullptr
-                                                        : (sameChunk ? targetMap : cj.genomeB->getOrBuildSeqMap(cj.chunkBIdx));
-                    char *outBuf = nullptr;
-                    size_t outLen = 0;
-                    int prc = rc_paffy_left_align_dechunk_bpaf(
-                        &tlsBpaf, targetMap, queryMap, alignMode,
-                        /*dechunk_query=*/true, /*dechunk_target=*/true,
-                        paffyThreads, &outBuf, &outLen);
-                    if (prc != 0) {
-                        std::free(outBuf);
-                        throw std::runtime_error("rc_paffy_left_align_dechunk_bpaf failed (rc=" + std::to_string(prc) + ")");
-                    }
-                    std::string finalPaf;
-                    if (outBuf && outLen > 0) finalPaf.assign(outBuf, outLen);
-                    std::free(outBuf);
-                    cj.owner->dechunkedPieces[cj.pieceSlot] = std::move(finalPaf);
-                } else {
-                    cj.owner->dechunkedPieces[cj.pieceSlot].clear();
-                }
-
-                if (cj.owner->remainingJobs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    completedOwners.push_back(cj.owner);
-                }
-            }
-        } else {
-            /* Persistent NUMA-pinned companion process on Socket >= 1 over zero-copy anonymous shared memory! */
-            NumaCompanionHandle &comp = companions[workerIdx];
-            {
-                CompanionReqHdr req{};
-                req.cmd        = kCompCmdSetTarget;
-                req.threads    = sock.numThreads;
-                req.payloadLen = targetChunkFa.size();
-                req.viaShm     = (targetChunkFa.size() <= comp.shmCap) ? 1u : 0u;
-                req.numArgs    = static_cast<uint32_t>(grp.lzArgs.size() + 1u);
-                req.keyLen     = grp.targetCacheKey.size();
-
-                if (req.viaShm && !targetChunkFa.empty()) {
-                    std::memcpy(comp.shmBuf, targetChunkFa.data(), targetChunkFa.size());
-                }
-                if (!writePipeExact(comp.sockFd, &req, sizeof(req)) ||
-                    (req.keyLen > 0 && !writePipeExact(comp.sockFd, grp.targetCacheKey.data(), grp.targetCacheKey.size()))) {
-                    throw std::runtime_error("Failed sending SetTarget to NUMA companion worker");
-                }
-                const std::string fmtArg = "--format=paf:wfmash";
-                uint32_t flen = static_cast<uint32_t>(fmtArg.size());
-                if (!writePipeExact(comp.sockFd, &flen, sizeof(flen)) ||
-                    !writePipeExact(comp.sockFd, fmtArg.data(), flen)) {
-                    throw std::runtime_error("Failed sending format arg to NUMA companion worker");
-                }
-                for (const auto &a : grp.lzArgs) {
-                    uint32_t alen = static_cast<uint32_t>(a.size());
-                    if (!writePipeExact(comp.sockFd, &alen, sizeof(alen)) ||
-                        (alen > 0 && !writePipeExact(comp.sockFd, a.data(), alen))) {
-                        throw std::runtime_error("Failed sending lastz arg to NUMA companion worker");
-                    }
-                }
-                if (!req.viaShm && !targetChunkFa.empty() &&
-                    !writePipeExact(comp.sockFd, targetChunkFa.data(), targetChunkFa.size())) {
-                    throw std::runtime_error("Failed streaming oversized target FASTA to NUMA companion worker");
-                }
-                int32_t ack = -1;
-                if (!readPipeExact(comp.sockFd, &ack, sizeof(ack)) || ack != 0) {
-                    throw std::runtime_error("NUMA companion rc_lastz_target_index_build failed on " + grp.targetCacheKey);
-                }
-            }
-
-            for (const ChunkJob &cj : grp.jobs) {
-                const std::string &queryChunkFa = cj.genomeB->chunkFastas[cj.chunkBIdx];
-                CompanionReqHdr req{};
-                req.cmd        = kCompCmdAlignQuery;
-                req.threads    = sock.numThreads;
-                req.payloadLen = queryChunkFa.size();
-                req.viaShm     = (queryChunkFa.size() <= comp.shmCap) ? 1u : 0u;
-                if (req.viaShm && !queryChunkFa.empty()) {
-                    std::memcpy(comp.shmBuf, queryChunkFa.data(), queryChunkFa.size());
-                }
-                if (!writePipeExact(comp.sockFd, &req, sizeof(req)) ||
-                    (!req.viaShm && !queryChunkFa.empty() &&
-                     !writePipeExact(comp.sockFd, queryChunkFa.data(), queryChunkFa.size()))) {
-                    throw std::runtime_error("Failed sending AlignQuery to NUMA companion worker");
-                }
-
-                CompanionBpafRespHdr resp{};
-                if (!readPipeExact(comp.sockFd, &resp, sizeof(resp)) || resp.status != 0) {
-                    throw std::runtime_error("NUMA companion rc_lastz_align_bpaf failed (rc=" +
-                                             std::to_string(resp.status) + ")");
-                }
-
-                if (resp.numRecords > 0) {
-                    uint8_t *wirePtr = comp.shmBuf;
-                    if (!resp.viaShm) {
-                        tlsWireFallback.resize(static_cast<size_t>(resp.totalWireSize));
-                        if (!readPipeExact(comp.sockFd, tlsWireFallback.data(), tlsWireFallback.size())) {
-                            throw std::runtime_error("Truncated oversized BPAF wire payload from NUMA companion");
+            for (;;) {
+                size_t ji = nJobs;
+                bool runFullSock = !useDual;
+                {
+                    std::lock_guard<std::mutex> jlk(jobMtx);
+                    subBusy[subIdx] = false;
+                    if (preempted || nextJobIdx >= nJobs) return;
+                    /* Check intra-batch BAR preemption after at least 1 query has started */
+                    if (nextJobIdx > 0) {
+                        std::lock_guard<std::mutex> dlk(dagMtx);
+                        if (!fatalErr.empty() || fullNodeConsBusy || physSockConsReserved[ps]) {
+                            preempted = true;
+                            return;
                         }
-                        wirePtr = tlsWireFallback.data();
                     }
-                    RcBpafBlock view = viewBpafFromWire(resp, wirePtr);
-                    const bool sameChunk = (cj.genomeB.get() == grp.genomeA.get() && cj.chunkBIdx == grp.chunkAIdx);
-                    const RcPaffySeqMap *queryMap = (alignMode == RC_PAFFY_NO_ALIGN)
-                                                        ? nullptr
-                                                        : (sameChunk ? targetMap : cj.genomeB->getOrBuildSeqMap(cj.chunkBIdx));
-                    char *outBuf = nullptr;
-                    size_t outLen = 0;
-                    int prc = rc_paffy_left_align_dechunk_bpaf(
-                        &view, targetMap, queryMap, alignMode,
-                        /*dechunk_query=*/true, /*dechunk_target=*/true,
-                        paffyThreads, &outBuf, &outLen);
-                    if (prc != 0) {
-                        std::free(outBuf);
-                        throw std::runtime_error("rc_paffy_left_align_dechunk_bpaf failed (rc=" + std::to_string(prc) + ")");
+                    ji = nextJobIdx++;
+                    subBusy[subIdx] = true;
+                    if (useDual && nextJobIdx >= nJobs && !subBusy[1 - subIdx]) {
+                        runFullSock = true; /* Final solo query widens to full 72T-SMT socket! */
                     }
-                    std::string finalPaf;
-                    if (outBuf && outLen > 0) finalPaf.assign(outBuf, outLen);
-                    std::free(outBuf);
-                    cj.owner->dechunkedPieces[cj.pieceSlot] = std::move(finalPaf);
-                } else {
-                    cj.owner->dechunkedPieces[cj.pieceSlot].clear();
                 }
 
-                if (cj.owner->remainingJobs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    completedOwners.push_back(cj.owner);
+                try {
+                    const ChunkJob &cj = grp.jobs[ji];
+                    const std::string &queryChunkFa = cj.genomeB->chunkFastas[cj.chunkBIdx];
+                    CompanionReqHdr req{};
+                    req.cmd          = kCompCmdAlignQuery;
+                    req.threads      = runFullSock ? sock.numSmtThreads : sock.halfSmtThreads[subIdx];
+                    req.affinityMode = runFullSock ? 0 : 1;
+                    req.payloadLen   = queryChunkFa.size();
+                    req.viaShm       = (queryChunkFa.size() <= comp.shmCap) ? 1u : 0u;
+                    if (req.viaShm && !queryChunkFa.empty()) {
+                        std::memcpy(comp.shmBuf, queryChunkFa.data(), queryChunkFa.size());
+                    }
+                    if (!writePipeExact(comp.sockFd, &req, sizeof(req)) ||
+                        (!req.viaShm && !queryChunkFa.empty() &&
+                         !writePipeExact(comp.sockFd, queryChunkFa.data(), queryChunkFa.size()))) {
+                        throw std::runtime_error("Failed sending AlignQuery to NUMA companion worker");
+                    }
+
+                    CompanionBpafRespHdr resp{};
+                    if (!readPipeExact(comp.sockFd, &resp, sizeof(resp)) || resp.status != 0) {
+                        throw std::runtime_error("NUMA companion rc_lastz_align_bpaf failed (rc=" +
+                                                 std::to_string(resp.status) + ")");
+                    }
+
+                    if (resp.numRecords > 0) {
+                        uint8_t *wirePtr = comp.shmBuf;
+                        if (!resp.viaShm) {
+                            localWireFallback.resize(static_cast<size_t>(resp.totalWireSize));
+                            if (!readPipeExact(comp.sockFd, localWireFallback.data(), localWireFallback.size())) {
+                                throw std::runtime_error("Truncated oversized BPAF wire payload from NUMA companion");
+                            }
+                            wirePtr = localWireFallback.data();
+                        }
+                        RcBpafBlock view = viewBpafFromWire(resp, wirePtr);
+                        const bool sameChunk = (cj.genomeB.get() == grp.genomeA.get() && cj.chunkBIdx == grp.chunkAIdx);
+                        const RcPaffySeqMap *queryMap = (alignMode == RC_PAFFY_NO_ALIGN)
+                                                            ? nullptr
+                                                            : (sameChunk ? targetMap : cj.genomeB->getOrBuildSeqMap(cj.chunkBIdx));
+                        const int paffyThreads = std::max(1, std::min(18, runFullSock ? sock.numThreads : std::max(1, sock.numThreads / 2)));
+                        char *outBuf = nullptr;
+                        size_t outLen = 0;
+                        int prc = rc_paffy_left_align_dechunk_bpaf(
+                            &view, targetMap, queryMap, alignMode,
+                            /*dechunk_query=*/true, /*dechunk_target=*/true,
+                            paffyThreads, &outBuf, &outLen);
+                        if (prc != 0) {
+                            std::free(outBuf);
+                            throw std::runtime_error("rc_paffy_left_align_dechunk_bpaf failed (rc=" + std::to_string(prc) + ")");
+                        }
+                        std::string finalPaf;
+                        if (outBuf && outLen > 0) finalPaf.assign(outBuf, outLen);
+                        std::free(outBuf);
+                        cj.owner->dechunkedPieces[cj.pieceSlot] = std::move(finalPaf);
+                    } else {
+                        cj.owner->dechunkedPieces[cj.pieceSlot].clear();
+                    }
+
+                    if (cj.owner->remainingJobs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        subCompleted[subIdx].push_back(cj.owner);
+                    }
+                } catch (const std::exception &e) {
+                    std::lock_guard<std::mutex> jlk(jobMtx);
+                    subBusy[subIdx] = false;
+                    preempted       = true;
+                    if (subErr[subIdx].empty()) subErr[subIdx] = e.what();
+                    return;
                 }
             }
+        };
+
+        if (useDual) {
+            std::thread sub1Thread(subWorkerFn, 1);
+            subWorkerFn(0);
+            sub1Thread.join();
+        } else {
+            subWorkerFn(0);
+        }
+
+        if (!subErr[0].empty()) throw std::runtime_error(subErr[0]);
+        if (!subErr[1].empty()) throw std::runtime_error(subErr[1]);
+
+        for (int k = 0; k < 2; ++k) {
+            for (auto &ow : subCompleted[k]) completedOwners.push_back(std::move(ow));
+        }
+
+        /* Re-queue any unstarted queries back onto `alignQueue` if BAR preempted this socket mid-batch! */
+        if (nextJobIdx < nJobs) {
+            TargetBatchGroup remGrp{
+                grp.targetCacheKey, grp.genomeA, grp.chunkAIdx, grp.lzArgs,
+                grp.minTreeHeight, grp.minAncIdx, 0ULL, {}
+            };
+            remGrp.jobs.reserve(nJobs - nextJobIdx);
+            for (size_t k = nextJobIdx; k < nJobs; ++k) {
+                remGrp.totalEstHits += grp.jobs[k].estHits;
+                remGrp.jobs.push_back(grp.jobs[k]);
+            }
+            std::lock_guard<std::mutex> dlk(dagMtx);
+            alignQueue.push_back(std::move(remGrp));
+            sortAlignQueueLocked();
+            dagCv.notify_all();
         }
     };
 
@@ -2017,11 +2161,25 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         return seqSum * 13ULL + (2ULL << 30);
     };
 
-    auto buildOneAncestorFn = [&](size_t ai, const CpuSocketInfo &slot, bool pinnedSocket) -> double {
+    struct RcConsBarGrantWire {
+        int32_t granted_threads = 0;
+        int32_t num_cpus        = 0;
+        int32_t cpus[256]       = {0};
+    };
+
+    auto buildOneAncestorFn = [&](size_t ai,
+                                  const CpuSocketInfo &slot,
+                                  int targetPhysSock,
+                                  bool pinnedSocket,
+                                  bool deferredBarLease,
+                                  bool &outAcquiredSock,
+                                  bool &outAcquiredFullNode) -> double {
         const auto &sp = plan.subproblemsPostOrder[ai];
         auto &st = ancStates[ai];
         const std::vector<int> *pinPtr = slot.cpus.empty() ? nullptr : &slot.cpus;
-        const int chainThreads = std::max(1, slot.numThreads);
+        const int chainThreads = deferredBarLease
+                                     ? std::max(1, std::min(16, slot.numThreads))
+                                     : std::max(1, slot.numThreads);
         const double tAnc0 = nowSec();
         const size_t ordNum = launchedAncSeq.fetch_add(1) + 1;
 
@@ -2032,10 +2190,11 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         ", ingroups=" + std::to_string(sp.ingroups.size()) +
                         ", outgroups=" + std::to_string(sp.outgroups.size()) +
                         ", consCores=" + std::to_string(slot.numThreads) +
+                        (deferredBarLease ? ", elasticCAF->BAR" : "") +
                         (pinnedSocket ? (", socket=" + std::to_string(slot.nodeId)) : "") + ")...");
         }
 
-        /* Finalize per-ingroup outgroup PAFs (invert if trimIngroups=1) */
+        /* Finalize per-ingroup outgroup PAFs (parallel in-memory invert if trimIngroups=1) */
         std::vector<std::string> ogPafBuffers;
         for (auto &oc : st.ogChains) {
             size_t sz = 0;
@@ -2052,7 +2211,15 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             }
             oc.stageDechunkedPafs.clear();
             if (config.trimIngroups && !mergedOg.empty()) {
-                mergedOg = runSubprocess({bins.paffyBin, "invert"}, "", {}, &mergedOg, "", false, true, pinPtr).stdoutBytes;
+                std::lock_guard<std::mutex> ompLk(chainOmpMutex);
+                char *invBuf = nullptr;
+                size_t invLen = 0;
+                if (rc_paffy_invert_mem(mergedOg.data(), mergedOg.size(), chainThreads, &invBuf, &invLen) != 0) {
+                    std::free(invBuf);
+                    throw std::runtime_error("rc_paffy_invert_mem failed on outgroup PAF");
+                }
+                mergedOg.assign(invBuf ? invBuf : "", invLen);
+                std::free(invBuf);
             }
             ogPafBuffers.push_back(std::move(mergedOg));
         }
@@ -2150,43 +2317,33 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         }
 
         if (!sp.outgroups.empty() && config.trimOutgroups) {
-            fs::path untrimmedPaf = ancDir / "untrimmed.paf";
-            writeBytesToFile(untrimmedPaf.string(), chainedFinalPaf.data(), chainedFinalPaf.size());
-            chainedFinalPaf.clear();
-
-            fs::path covBed = ancDir / "og_cov.bed";
-            runSubprocess({
-                bins.paffyBin, "to_bed",
-                "--binary", "--excludeUnaligned", "--includeInverted",
-                "-i", untrimmedPaf.string(),
-                "--logLevel", "CRITICAL"
-            }, "", {}, nullptr, covBed.string(), false, true, pinPtr);
-
-            std::vector<std::string> trimmedOgFiles;
+            std::vector<std::string> ogInPaths(sp.outgroups.size());
+            std::vector<std::string> ogOutPaths(sp.outgroups.size());
+            std::vector<const char *> ogInPtrs(sp.outgroups.size());
+            std::vector<const char *> ogOutPtrs(sp.outgroups.size());
             for (size_t oi = 0; oi < sp.outgroups.size(); ++oi) {
                 const std::string &ogName = sp.outgroups[oi];
-                fs::path tOg = ancDir / ("og_" + std::to_string(oi) + ".trim.fa");
-                runSubprocess({
-                    bins.faffyBin, "extract",
-                    "-i", covBed.string(),
-                    subSeqMap.at(ogName),
-                    "--skipMissing", "--minSize", "1",
-                    "--flank", std::to_string(config.trimOutgroupFlanking),
-                    "--logLevel", "CRITICAL"
-                }, "", {}, nullptr, tOg.string(), false, true, pinPtr);
-                subSeqMap[ogName] = tOg.string();
-                trimmedOgFiles.push_back(tOg.string());
+                ogInPaths[oi]  = subSeqMap.at(ogName);
+                ogOutPaths[oi] = (ancDir / ("og_" + std::to_string(oi) + ".trim.fa")).string();
+                ogInPtrs[oi]   = ogInPaths[oi].c_str();
+                ogOutPtrs[oi]  = ogOutPaths[oi].c_str();
+                subSeqMap[ogName] = ogOutPaths[oi];
             }
-
-            std::vector<std::string> upCmd = {
-                bins.paffyBin, "upconvert",
-                "-i", untrimmedPaf.string(),
-                "--logLevel", "CRITICAL"
-            };
-            upCmd.insert(upCmd.end(), trimmedOgFiles.begin(), trimmedOgFiles.end());
-            chainedFinalPaf = runSubprocess(upCmd, "", {}, nullptr, "", false, true, pinPtr).stdoutBytes;
-            fs::remove(untrimmedPaf);
-            fs::remove(covBed);
+            char *upBuf = nullptr;
+            size_t upLen = 0;
+            {
+                std::lock_guard<std::mutex> ompLk(chainOmpMutex);
+                int urc = rc_paffy_trim_outgroups_upconvert_mem(
+                    chainedFinalPaf.data(), chainedFinalPaf.size(),
+                    ogInPtrs.data(), ogOutPtrs.data(), sp.outgroups.size(),
+                    config.trimOutgroupFlanking, chainThreads, &upBuf, &upLen);
+                if (urc != 0) {
+                    std::free(upBuf);
+                    throw std::runtime_error("rc_paffy_trim_outgroups_upconvert_mem failed (rc=" + std::to_string(urc) + ")");
+                }
+            }
+            chainedFinalPaf.assign(upBuf ? upBuf : "", upLen);
+            std::free(upBuf);
         }
 
         fs::path primPaf = ancDir / (sp.eventName + "_primary.paf");
@@ -2266,6 +2423,9 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             ogSpaceSep += sp.outgroups[i];
         }
 
+        const int initConsThreads = deferredBarLease
+                                        ? std::max(1, std::min(8, slot.numThreads))
+                                        : std::max(1, slot.numThreads);
         std::vector<std::string> consCmd = {
             bins.consolidatedBin,
             "--seqFile", ancSeqFile.string(),
@@ -2277,7 +2437,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             "--outputReferenceFile", st.refFaPath.string(),
             "--outgroupEvents", ogSpaceSep,
             "--referenceEvent", sp.eventName,
-            "--threads", std::to_string(slot.numThreads)
+            "--threads", std::to_string(initConsThreads)
         };
         if (useSec) {
             consCmd.push_back("--secondaryAlignments");
@@ -2288,7 +2448,81 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             consCmd.push_back(conPaf.string());
         }
 
-        runSubprocess(consCmd, ancDir.string(), {}, nullptr, "", false, true, pinPtr);
+        if (deferredBarLease) {
+            int notifyPipe[2] = {-1, -1};
+            int ackPipe[2]    = {-1, -1};
+            if (::pipe2(notifyPipe, O_CLOEXEC) != 0) throw std::runtime_error("pipe2(notifyPipe) failed");
+            if (::pipe2(ackPipe, O_CLOEXEC) != 0) {
+                ::close(notifyPipe[0]); ::close(notifyPipe[1]);
+                throw std::runtime_error("pipe2(ackPipe) failed");
+            }
+
+            std::vector<std::pair<std::string, std::string>> consEnv = {
+                {"RC_CONS_BAR_NOTIFY_FD", std::to_string(notifyPipe[1])},
+                {"RC_CONS_BAR_ACK_FD",    std::to_string(ackPipe[0])}
+            };
+            std::vector<int> passFds = {notifyPipe[1], ackPipe[0]};
+
+            std::thread barLeaseWaiter([&, rfd = notifyPipe[0], wfd = ackPipe[1]]() {
+                uint8_t tag = 0;
+                if (readPipeExact(rfd, &tag, 1) && tag == static_cast<uint8_t>('B')) {
+                    RcConsBarGrantWire grant{};
+                    int grantedT = std::max(1, slot.numThreads);
+                    bool upgradedFull = false;
+                    {
+                        std::unique_lock<std::mutex> lk(dagMtx);
+                        if (alignQueue.empty() && inFlightAlignCount == 0 &&
+                            inFlightConsCount == 1 && readyAncQueue.empty() &&
+                            !fullNodeAlignBusy && !fullNodeConsBusy) {
+                            /* LASTZ drained while CAF was running! Expand BAR + Reference to full-node 72 cores! */
+                            fullNodeConsBusy    = true;
+                            outAcquiredFullNode = true;
+                            upgradedFull        = true;
+                            grantedT            = std::max(1, consCores);
+                            grant.granted_threads = grantedT;
+                            const int ncp = std::min<int>(256, static_cast<int>(allNodePhysCpus.size()));
+                            grant.num_cpus = ncp;
+                            for (int i = 0; i < ncp; ++i) grant.cpus[i] = allNodePhysCpus[static_cast<size_t>(i)];
+                        } else if (targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks) {
+                            /* Preempt LASTZ on Socket `targetPhysSock` (~4-8s) while Socket 0 keeps aligning! */
+                            const size_t tps = static_cast<size_t>(targetPhysSock);
+                            physSockConsReserved[tps] = true;
+                            outAcquiredSock           = true;
+                            dagCv.notify_all();
+                            dagCv.wait(lk, [&]() {
+                                return !fatalErr.empty() || !anyAlignBusyOnPhysSockLocked(tps);
+                            });
+                            grant.granted_threads = grantedT;
+                            const int ncp = std::min<int>(256, static_cast<int>(slot.cpus.size()));
+                            grant.num_cpus = ncp;
+                            for (int i = 0; i < ncp; ++i) grant.cpus[i] = slot.cpus[static_cast<size_t>(i)];
+                        } else {
+                            grant.granted_threads = grantedT;
+                            grant.num_cpus        = 0;
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(logMutex);
+                        logProgress("BAR phase lease for " + sp.eventName + ": granted " +
+                                    std::to_string(grantedT) + " cores" +
+                                    (upgradedFull ? " (expanded to full node!)" : ""));
+                    }
+                    (void)writePipeExact(wfd, &grant, sizeof(grant));
+                }
+                ::close(rfd);
+                ::close(wfd);
+            });
+
+            try {
+                runSubprocess(consCmd, ancDir.string(), consEnv, nullptr, "", false, true, pinPtr, &passFds);
+            } catch (...) {
+                barLeaseWaiter.join();
+                throw;
+            }
+            barLeaseWaiter.join();
+        } else {
+            runSubprocess(consCmd, ancDir.string(), {}, nullptr, "", false, true, pinPtr);
+        }
         fs::remove_all(ancDir);
         return nowSec() - tAnc0;
     };
@@ -2299,26 +2533,18 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         discoverAndEnqueueLocked(totalCores);
     }
 
-    /* Launch persistent NUMA alignment workers */
+    /* Launch persistent NUMA socket alignment coordinators */
     std::vector<std::thread> alignWorkers;
     alignWorkers.reserve(nWorkers);
     for (size_t s = 0; s < nWorkers; ++s) {
         alignWorkers.emplace_back([&, s]() {
-            RcBpafBlock tlsBpaf;
-            rc_bpaf_block_init(&tlsBpaf);
-            struct BpafGuard {
-                RcBpafBlock &b;
-                ~BpafGuard() { rc_bpaf_block_free(&b); }
-            } bGuard{tlsBpaf};
-            std::vector<uint8_t> tlsWireFallback;
-
             for (;;) {
                 TargetBatchGroup grp;
-                CpuSocketInfo runSock = execSockets[s];
+                CpuSocketInfo runSock = sockets[s];
                 bool useFullNode = false;
                 {
                     std::unique_lock<std::mutex> lk(dagMtx);
-                    const size_t myPhys = workerPhysSock[s];
+                    const size_t myPhys = s;
                     dagCv.wait(lk, [&]() {
                         if (!fatalErr.empty() || completedAncestors >= nAnc) return true;
                         if (fullNodeConsBusy || fullNodeAlignBusy || physSockConsReserved[myPhys]) return false;
@@ -2326,7 +2552,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     });
                     if (!fatalErr.empty() || completedAncestors >= nAnc) return;
 
-                    /* Prefer a queued batch matching this worker's warm NUMA target index within the active tree height! */
+                    /* Prefer a queued batch matching this socket's warm NUMA target index within the active tree height! */
                     size_t pickIdx = alignQueue.size() - 1u;
                     const size_t topH = alignQueue.back().minTreeHeight;
                     if (!workerWarmTargetKey[s].empty()) {
@@ -2344,8 +2570,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     workerWarmTargetKey[s] = grp.targetCacheKey;
 
                     if (nWorkers == 1 && inFlightConsCount > 0 && totalCores >= 4) {
-                        runSock.numThreads = std::max(1, totalCores / 2);
+                        runSock.numThreads    = std::max(1, totalCores / 2);
+                        runSock.numSmtThreads = std::max(runSock.numThreads, runSock.numSmtThreads / 2);
                         runSock.cpus.clear();
+                        runSock.smtCpus.clear();
                     }
                     workerAlignBusy[s] = true;
                     ++inFlightAlignCount;
@@ -2354,7 +2582,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
 
                 std::vector<std::shared_ptr<PairBatchOwner>> completedOwners;
                 try {
-                    runOneGroupOnSocket(s, grp, runSock, tlsBpaf, tlsWireFallback, completedOwners);
+                    runOneGroupOnSocket(s, grp, runSock, completedOwners);
                 } catch (const std::exception &e) {
                     std::lock_guard<std::mutex> lk(dagMtx);
                     if (fatalErr.empty()) fatalErr = e.what();
@@ -2389,23 +2617,54 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         });
     }
 
-    /* Async ancestor reconstruction launcher: immediately publishes readyFasta & cascades parent alignments! */
+    /* Async ancestor reconstruction launcher: supports both immediate socket/full-node reservation
+     * and v5 Two-Phase Elastic CAF->BAR lease (keeping LASTZ at 100% dual-socket speed during CAF!) */
     std::vector<std::thread> consWorkerThreads;
-    auto spawnAsyncAncestor = [&](size_t ai, CpuSocketInfo slot, int reservedPhysSock, bool isFullNode) {
+    auto spawnAsyncAncestor = [&](size_t ai,
+                                  CpuSocketInfo slot,
+                                  int assignedPhysSock,
+                                  bool isFullNode,
+                                  bool deferredBarLease) {
         ++inFlightConsCount;
         ++activePostproc;
         if (isFullNode) fullNodeConsBusy = true;
-        if (reservedPhysSock >= 0) physSockConsReserved[static_cast<size_t>(reservedPhysSock)] = true;
+        if (assignedPhysSock >= 0) {
+            physSockConsAssigned[static_cast<size_t>(assignedPhysSock)] = true;
+            if (!deferredBarLease) {
+                physSockConsReserved[static_cast<size_t>(assignedPhysSock)] = true;
+            }
+        }
 
-        consWorkerThreads.emplace_back([&, ai, slot, reservedPhysSock, isFullNode]() {
+        consWorkerThreads.emplace_back([&, ai, slot, assignedPhysSock, isFullNode, deferredBarLease]() {
             double elapsed = 0.0;
             bool ok = false;
+            bool dynAcquiredSock     = false;
+            bool dynAcquiredFullNode = false;
             try {
-                elapsed = buildOneAncestorFn(ai, slot, reservedPhysSock >= 0 && !isFullNode);
+                elapsed = buildOneAncestorFn(
+                    ai, slot, assignedPhysSock,
+                    assignedPhysSock >= 0 && !isFullNode,
+                    deferredBarLease,
+                    dynAcquiredSock, dynAcquiredFullNode);
                 ok = true;
             } catch (const std::exception &e) {
                 std::lock_guard<std::mutex> lk(dagMtx);
                 if (fatalErr.empty()) fatalErr = e.what();
+            }
+
+            /* Immediately release BAR socket / full-node lease BEFORE post-discovery so LASTZ resumes at once! */
+            {
+                std::lock_guard<std::mutex> lk(dagMtx);
+                if (isFullNode || dynAcquiredFullNode) fullNodeConsBusy = false;
+                if (assignedPhysSock >= 0) {
+                    const size_t aps = static_cast<size_t>(assignedPhysSock);
+                    physSockConsAssigned[aps] = false;
+                    if (!deferredBarLease || dynAcquiredSock) {
+                        physSockConsReserved[aps] = false;
+                    }
+                }
+                --inFlightConsCount;
+                dagCv.notify_all();
             }
 
             if (ok) {
@@ -2428,7 +2687,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     }
                     {
                         std::lock_guard<std::mutex> dlk(discoverMtx);
-                        const int midThreads = std::max(1, std::min(16, slot.numThreads));
+                        const int midThreads = std::max(1, std::min(16, totalCores));
                         discoverAndEnqueueLocked(midThreads);
                     }
                 } catch (const std::exception &e) {
@@ -2439,9 +2698,6 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
 
             {
                 std::lock_guard<std::mutex> lk(dagMtx);
-                if (isFullNode) fullNodeConsBusy = false;
-                if (reservedPhysSock >= 0) physSockConsReserved[static_cast<size_t>(reservedPhysSock)] = false;
-                --inFlightConsCount;
                 --activePostproc;
                 dagCv.notify_all();
             }
@@ -2458,7 +2714,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 const bool alignActive = !alignQueue.empty() || inFlightAlignCount > 0;
 
                 if (alignActive) {
-                    /* Overlap 1 ready ancestor with active lastz alignment when >=4 cores & sufficient RAM */
+                    /* Overlap 1 ready ancestor with active lastz via Two-Phase Elastic CAF->BAR lease:
+                     * CAF runs immediately WITHOUT halting either socket's LASTZ workers! */
                     if (inFlightConsCount == 0 && totalCores >= 4 && consCores >= 2) {
                         size_t candAi = readyAncQueue.front();
                         lk.unlock();
@@ -2467,31 +2724,22 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         lk.lock();
 
                         if (fatalErr.empty() && !readyAncQueue.empty() && readyAncQueue.front() == candAi &&
-                            inFlightConsCount == 0 && !fullNodeAlignBusy && needRam <= availRam) {
+                            inFlightConsCount == 0 && !fullNodeAlignBusy && !fullNodeConsBusy && needRam <= availRam) {
+                            readyAncQueue.pop_front();
                             if (nPhysSocks >= 2 && !sockets.empty()) {
                                 const size_t consPs = nPhysSocks - 1;
-                                physSockConsReserved[consPs] = true;
-                                dagCv.wait(lk, [&]() {
-                                    return !fatalErr.empty() || !anyAlignBusyOnPhysSockLocked(consPs);
-                                });
-                                if (!fatalErr.empty()) break;
-                                if (!readyAncQueue.empty()) {
-                                    size_t ai = readyAncQueue.front();
-                                    readyAncQueue.pop_front();
-                                    CpuSocketInfo slot = sockets[consPs];
-                                    slot.numThreads = std::max(1, std::min(slot.numThreads, std::max(1, consCores / 2)));
-                                    spawnAsyncAncestor(ai, slot, static_cast<int>(consPs), false);
-                                    launchedAny = true;
-                                } else {
-                                    physSockConsReserved[consPs] = false;
-                                }
+                                CpuSocketInfo slot = sockets[consPs];
+                                slot.numThreads = std::max(1, std::min(slot.numThreads, std::max(1, consCores / 2)));
+                                spawnAsyncAncestor(candAi, slot, static_cast<int>(consPs),
+                                                   /*isFullNode=*/false, /*deferredBarLease=*/true);
                             } else {
-                                size_t ai = readyAncQueue.front();
-                                readyAncQueue.pop_front();
-                                CpuSocketInfo slot{0, std::max(1, consCores / 2), {}};
-                                spawnAsyncAncestor(ai, slot, -1, false);
-                                launchedAny = true;
+                                CpuSocketInfo slot{};
+                                slot.nodeId     = 0;
+                                slot.numThreads = std::max(1, consCores / 2);
+                                spawnAsyncAncestor(candAi, slot, -1,
+                                                   /*isFullNode=*/false, /*deferredBarLease=*/true);
                             }
+                            launchedAny = true;
                         }
                     }
                 } else {
@@ -2521,21 +2769,24 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                 CpuSocketInfo s1 = sockets[nPhysSocks - 1];
                                 s0.numThreads = std::max(1, std::min(s0.numThreads, consCores / 2));
                                 s1.numThreads = std::max(1, std::min(s1.numThreads, consCores - s0.numThreads));
-                                spawnAsyncAncestor(a0, s0, 0, false);
-                                spawnAsyncAncestor(a1, s1, static_cast<int>(nPhysSocks - 1), false);
+                                spawnAsyncAncestor(a0, s0, 0, false, false);
+                                spawnAsyncAncestor(a1, s1, static_cast<int>(nPhysSocks - 1), false, false);
                             } else {
-                                CpuSocketInfo s0{0, std::max(1, consCores / 2), {}};
-                                CpuSocketInfo s1{0, std::max(1, consCores - consCores / 2), {}};
-                                spawnAsyncAncestor(a0, s0, -1, false);
-                                spawnAsyncAncestor(a1, s1, -1, false);
+                                CpuSocketInfo s0{}; s0.numThreads = std::max(1, consCores / 2);
+                                CpuSocketInfo s1{}; s1.numThreads = std::max(1, consCores - consCores / 2);
+                                spawnAsyncAncestor(a0, s0, -1, false, false);
+                                spawnAsyncAncestor(a1, s1, -1, false, false);
                             }
                             launchedAny = true;
                         } else if (!readyAncQueue.empty() && inFlightConsCount == 0 &&
                                    alignQueue.empty() && inFlightAlignCount == 0) {
                             size_t a0 = readyAncQueue.front();
                             readyAncQueue.pop_front();
-                            CpuSocketInfo fullSlot{0, std::max(1, consCores), {}};
-                            spawnAsyncAncestor(a0, fullSlot, -1, true);
+                            CpuSocketInfo fullSlot{};
+                            fullSlot.nodeId     = 0;
+                            fullSlot.numThreads = std::max(1, consCores);
+                            fullSlot.cpus       = allNodePhysCpus;
+                            spawnAsyncAncestor(a0, fullSlot, -1, true, false);
                             launchedAny = true;
                         }
                     } else if (inFlightConsCount == 1 && nPhysSocks >= 2 && !sockets.empty() &&
@@ -2543,7 +2794,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         /* One physical socket is already reconstructing an ancestor and a second physical socket is free! */
                         int freePs = -1;
                         for (size_t ps = 0; ps < nPhysSocks; ++ps) {
-                            if (!physSockConsReserved[ps] && !anyAlignBusyOnPhysSockLocked(ps)) {
+                            if (!physSockConsAssigned[ps] && !physSockConsReserved[ps] && !anyAlignBusyOnPhysSockLocked(ps)) {
                                 freePs = static_cast<int>(ps);
                                 break;
                             }
@@ -2555,12 +2806,13 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                             uint64_t availRam = queryMemAvailableBytes();
                             lk.lock();
                             if (fatalErr.empty() && !readyAncQueue.empty() && readyAncQueue.front() == candAi &&
-                                !fullNodeConsBusy && !physSockConsReserved[static_cast<size_t>(freePs)] &&
+                                !fullNodeConsBusy && !physSockConsAssigned[static_cast<size_t>(freePs)] &&
+                                !physSockConsReserved[static_cast<size_t>(freePs)] &&
                                 !anyAlignBusyOnPhysSockLocked(static_cast<size_t>(freePs)) && needRam <= availRam) {
                                 readyAncQueue.pop_front();
                                 CpuSocketInfo slot = sockets[static_cast<size_t>(freePs)];
                                 slot.numThreads = std::max(1, std::min(slot.numThreads, std::max(1, consCores / 2)));
-                                spawnAsyncAncestor(candAi, slot, freePs, false);
+                                spawnAsyncAncestor(candAi, slot, freePs, false, false);
                                 launchedAny = true;
                             }
                         }
@@ -2588,16 +2840,12 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     for (auto &th : consWorkerThreads) {
         if (th.joinable()) th.join();
     }
-    /* Release in-memory virtual genome caches, worker0 target index, and companion processes before CHAL export */
+    /* Release in-memory virtual genome caches and NUMA companion processes before CHAL export */
     {
         std::lock_guard<std::mutex> lk(chunkCacheMutex);
         chunkCache.clear();
     }
-    if (worker0CachedIdx) {
-        rc_lastz_target_index_destroy(worker0CachedIdx);
-        worker0CachedIdx = nullptr;
-    }
-    for (auto &c : companions) c.shutdown();
+    for (auto &sc : sockComps) sc.shutdown();
     if (haveOrigAffinity) {
         (void)::pthread_setaffinity_np(::pthread_self(), sizeof(origAffinity), &origAffinity);
     }

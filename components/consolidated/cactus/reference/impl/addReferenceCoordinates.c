@@ -371,6 +371,12 @@ typedef struct {
 } RootSegTask;
 
 typedef struct {
+    char  *dst;
+    char  *src;
+    size_t len;
+} RootNestedCopyTask;
+
+typedef struct {
     bool isNestedStr;
     char *nestedStr;
     size_t len;
@@ -415,6 +421,9 @@ static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps,
 
     size_t capTasks = 1024, numTasks = 0;
     RootSegTask *tasks = st_malloc(capTasks * sizeof(RootSegTask));
+
+    size_t capCopies = 256, numCopies = 0;
+    RootNestedCopyTask *copies = st_malloc(capCopies * sizeof(RootNestedCopyTask));
 
     size_t capPieces = 256;
     ThreadPieceTmp *pieces = st_malloc(capPieces * sizeof(ThreadPieceTmp));
@@ -477,8 +486,14 @@ static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps,
         size_t off = 0;
         for (size_t p = 0; p < numPieces; p++) {
             if (pieces[p].isNestedStr) {
-                memcpy(buf + off, pieces[p].nestedStr, pieces[p].len);
-                free(pieces[p].nestedStr);
+                if (numCopies == capCopies) {
+                    capCopies *= 2;
+                    copies = st_realloc(copies, capCopies * sizeof(RootNestedCopyTask));
+                }
+                copies[numCopies].dst = buf + off;
+                copies[numCopies].src = pieces[p].nestedStr;
+                copies[numCopies].len = pieces[p].len;
+                numCopies++;
                 off += pieces[p].len;
             } else {
                 enum { ROOT_ML_TILE = 16384 };
@@ -508,11 +523,23 @@ static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps,
     }
     free(pieces);
 
+    /* Parallel first-touch & copy of nested flower subsequences into root chromosome buffers! */
+    if (numCopies > 0) {
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(dynamic, 64)
+#endif
+        for (int64_t ci = 0; ci < (int64_t)numCopies; ci++) {
+            memcpy(copies[ci].dst, copies[ci].src, copies[ci].len);
+            free(copies[ci].src);
+        }
+    }
+    free(copies);
+
     /* Parallel Felsenstein ML across all root segment tiles! */
     if (numTasks > 0) {
         MlBlockTies *tiesArr = st_calloc(numTasks, sizeof(MlBlockTies));
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic, 8)
+#pragma omp parallel for schedule(dynamic, 256)
 #endif
         for (int64_t m = 0; m < (int64_t)numTasks; m++) {
             computeBlockMLSliceIntoBufferParallel(phylogeneticTree,

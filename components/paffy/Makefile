@@ -16,9 +16,12 @@ INC_DIRS := -I../../include \
             -I$(CONS_DIR)/deps/paffy/inc \
             -I$(CONS_DIR)/deps/sonLib/C/inc
 
-CFLAGS   ?= -O3 $(ISA_FLAGS) -fopenmp -fPIC -DNDEBUG $(INC_DIRS)
-CXXFLAGS ?= -O3 -std=c++17 $(ISA_FLAGS) -fopenmp -fPIC -DNDEBUG $(INC_DIRS)
-LDFLAGS  ?= -fopenmp
+EXTRA_CFLAGS   ?=
+EXTRA_CXXFLAGS ?=
+EXTRA_LDFLAGS  ?=
+CFLAGS   ?= -O3 $(ISA_FLAGS) -fopenmp -fPIC -DNDEBUG $(INC_DIRS) $(EXTRA_CFLAGS)
+CXXFLAGS ?= -O3 -std=c++17 $(ISA_FLAGS) -fopenmp -fPIC -DNDEBUG $(INC_DIRS) $(EXTRA_CXXFLAGS)
+LDFLAGS  ?= -fopenmp $(EXTRA_LDFLAGS)
 
 STATIC_LIBS := \
     $(CONS_DIR)/build/lib/stPaf.a \

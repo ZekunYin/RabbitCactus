@@ -35,10 +35,21 @@
 // 0. Thread Count Configuration
 // ============================================================================
 
-#define CLI_MAX_THREADS 64
+#define CLI_MAX_THREADS 128
 
-static int g_cli_threads          = 1;
-static int g_cli_threads_init     = 0;
+static int       g_cli_threads       = 1;
+static int       g_cli_threads_init  = 0;
+static void     *g_ext_shm_ptr       = NULL;
+static size_t    g_ext_shm_cap       = 0;
+static int       g_ext_shm_mode      = 0;
+static int       g_pool_has_cpuset   = 0;
+static cpu_set_t g_pool_cpuset;
+
+void fast_lastz_cli_bind_ext_shm(void *arena_ptr, size_t arena_cap, int mode) {
+    g_ext_shm_ptr  = arena_ptr;
+    g_ext_shm_cap  = arena_cap;
+    g_ext_shm_mode = (arena_ptr != NULL && arena_cap > 0) ? mode : 0;
+}
 static int g_cli_prof_checked     = 0;
 static int g_cli_prof_on          = 0;
 static double g_prof_t0           = 0.0;
@@ -795,6 +806,17 @@ void fast_lastz_cli_cleanup(void) {
     if (tls_ge_tb) { free_traceback(tls_ge_tb); tls_ge_tb = NULL; tls_ge_tb_bytes = 0; }
     gapped_extend_tls_cleanup();
 }
+void fast_lastz_cli_set_pool_affinity(const int *cpus, int num_cpus) {
+    if (!cpus || num_cpus <= 0) return;
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    for (int i = 0; i < num_cpus; i++) {
+        if (cpus[i] >= 0 && cpus[i] < CPU_SETSIZE) CPU_SET(cpus[i], &cs);
+    }
+    g_pool_cpuset     = cs;
+    g_pool_has_cpuset = 1;
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+}
 
 #else
 
@@ -901,6 +923,7 @@ typedef struct {
     void     *mt_pool;
     void     *shm_map_ptr;
     size_t    shm_map_len;
+    int       ext_shm_mapped;
     int       shm_hit;
     int32_t   batch_active_slot;
     u8       *b_rc_arena;
@@ -1736,9 +1759,12 @@ static void cli_compute_shm_key(
 
 static void cli_unmap_shm_target(FastCliEngine *ctx) {
     if (ctx->shm_map_ptr != NULL) {
-        munmap(ctx->shm_map_ptr, ctx->shm_map_len);
-        ctx->shm_map_ptr = NULL;
-        ctx->shm_map_len = 0;
+        if (!ctx->ext_shm_mapped) {
+            munmap(ctx->shm_map_ptr, ctx->shm_map_len);
+        }
+        ctx->shm_map_ptr    = NULL;
+        ctx->shm_map_len    = 0;
+        ctx->ext_shm_mapped = 0;
         if (ctx->pos_cap == 0u)      ctx->pos_arr  = NULL;
         if (ctx->t_cls_cap == 0u)    ctx->t_cls    = NULL;
         if (ctx->csr_bm_cap == 0u)   ctx->csr_bm   = NULL;
@@ -1747,6 +1773,67 @@ static void cli_unmap_shm_target(FastCliEngine *ctx) {
         if (ctx->ag_cap == 0u)       ctx->ag_arr   = NULL;
     }
     ctx->shm_hit = 0;
+}
+
+static void cli_apply_mapped_target(FastCliEngine *ctx, void *mp, size_t map_len, int is_ext) {
+    const CliShmIdxHdr *h = (const CliShmIdxHdr *)mp;
+    if (ctx->pos_cap > 0u)      { free(ctx->pos_arr);  ctx->pos_cap = 0; }
+    if (ctx->t_cls_cap > 0u)    { free(ctx->t_cls);    ctx->t_cls_cap = 0; }
+    if (ctx->csr_bm_cap > 0u)   { free(ctx->csr_bm);   ctx->csr_bm_cap = 0; }
+    if (ctx->csr_rank_cap > 0u) { free(ctx->csr_rank); ctx->csr_rank_cap = 0; }
+    if (ctx->csr_off_cap > 0u)  { free(ctx->csr_off);  ctx->csr_off_cap = 0; }
+    if (ctx->ag_cap > 0u)       { free(ctx->ag_arr);   ctx->ag_cap = 0; }
+
+    const uint8_t *base = (const uint8_t *)mp;
+    ctx->shm_map_ptr    = mp;
+    ctx->shm_map_len    = map_len;
+    ctx->ext_shm_mapped = is_ext;
+    ctx->shm_hit        = 1;
+
+    ctx->n_t_seeds  = h->n_t_seeds;
+    ctx->use_csr    = (int)h->use_csr;
+    ctx->csr_words  = h->csr_words;
+    ctx->csr_groups = h->csr_groups;
+    ctx->max_ry_tn  = h->max_ry_tn;
+    ctx->t_cls_ok   = h->t_cls_ok;
+    ctx->t_has_sent = h->t_has_sent;
+
+    ctx->pos_arr = (uint32_t *)(base + h->off_pos);
+    ctx->t_cls   = h->t_cls_ok ? (u8 *)(base + h->off_tcls) : NULL;
+
+    if (ctx->use_csr) {
+        ctx->csr_bm   = (uint64_t *)(base + h->off_bm);
+        ctx->csr_rank = (uint32_t *)(base + h->off_rank);
+        ctx->csr_off  = (uint32_t *)(base + h->off_coff);
+    } else {
+        memcpy(ctx->ry_off, base + h->off_ryoff, (size_t)(ctx->ry_buckets + 2u) * sizeof(uint32_t));
+        ctx->ag_arr = (uint16_t *)(base + h->off_ag);
+        if (ctx->max_ry_tn + 64u > ctx->next_cap) {
+            uint32_t nc = cli_next_pow2(ctx->max_ry_tn + 64u);
+            free(ctx->ag_next32);
+            ctx->ag_next32 = (uint32_t *)cli_alloc64((size_t)nc * sizeof(uint32_t));
+            ctx->next_cap  = nc;
+        }
+    }
+}
+
+static int cli_ext_shm_try_load(
+    FastCliEngine *ctx,
+    void *ext_ptr, size_t ext_cap,
+    uint64_t key_lo, uint64_t key_hi,
+    uint64_t s0, uint64_t s1, uint64_t s2,
+    uint32_t t_len
+) {
+    if (!ext_ptr || ext_cap < sizeof(CliShmIdxHdr)) return 0;
+    const CliShmIdxHdr *h = (const CliShmIdxHdr *)ext_ptr;
+    uint64_t magic = __atomic_load_n(&h->magic, __ATOMIC_ACQUIRE);
+    if (magic != CLI_SHM_MAGIC || h->key_lo != key_lo || h->key_hi != key_hi ||
+        h->total_bytes > ext_cap || h->total_bytes < sizeof(CliShmIdxHdr) ||
+        h->t_len != t_len || h->sample0 != s0 || h->sample1 != s1 || h->sample2 != s2) {
+        return 0;
+    }
+    cli_apply_mapped_target(ctx, ext_ptr, (size_t)h->total_bytes, 1);
+    return 1;
 }
 
 static int cli_shm_get_dir(char *buf, size_t cap) {
@@ -1977,6 +2064,69 @@ static void cli_shm_try_save_and_map(
     ctx->shm_hit = 0; // First builder created the entry
 }
 
+static void cli_ext_shm_try_save_and_map(
+    FastCliEngine *ctx,
+    void *ext_ptr, size_t ext_cap,
+    uint64_t key_lo, uint64_t key_hi,
+    uint64_t s0, uint64_t s1, uint64_t s2,
+    uint32_t t_len
+) {
+    if (!ext_ptr || ext_cap < sizeof(CliShmIdxHdr)) return;
+    uint64_t off = cli_align64_u64(sizeof(CliShmIdxHdr));
+    uint64_t sz_pos   = (uint64_t)(ctx->n_t_seeds + 320u) * sizeof(uint32_t);
+    uint64_t sz_tcls  = ctx->t_cls_ok ? (uint64_t)((t_len >> 1) + 128u) : 0ULL;
+    uint64_t sz_bm    = ctx->use_csr ? (uint64_t)ctx->csr_words * sizeof(uint64_t) : 0ULL;
+    uint64_t sz_rank  = ctx->use_csr ? (uint64_t)ctx->csr_words * sizeof(uint32_t) : 0ULL;
+    uint64_t sz_coff  = ctx->use_csr ? (uint64_t)(ctx->csr_groups + 2u) * sizeof(uint32_t) : 0ULL;
+    uint64_t sz_ryoff = ctx->use_csr ? 0ULL : (uint64_t)(ctx->ry_buckets + 2u) * sizeof(uint32_t);
+    uint64_t sz_ag    = ctx->use_csr ? 0ULL : (uint64_t)(ctx->n_t_seeds + 320u) * sizeof(uint16_t);
+
+    CliShmIdxHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic      = 0ULL;
+    hdr.key_lo     = key_lo;
+    hdr.key_hi     = key_hi;
+    hdr.sample0    = s0;
+    hdr.sample1    = s1;
+    hdr.sample2    = s2;
+    hdr.t_len      = t_len;
+    hdr.n_t_seeds  = ctx->n_t_seeds;
+    hdr.use_csr    = (uint32_t)ctx->use_csr;
+    hdr.csr_words  = ctx->csr_words;
+    hdr.csr_groups = ctx->csr_groups;
+    hdr.max_ry_tn  = ctx->max_ry_tn;
+    hdr.ry_buckets = ctx->ry_buckets;
+    hdr.t_cls_ok   = ctx->t_cls_ok;
+    hdr.t_has_sent = ctx->t_has_sent;
+
+    hdr.off_pos = off; off = cli_align64_u64(off + sz_pos);
+    if (sz_tcls)  { hdr.off_tcls  = off; off = cli_align64_u64(off + sz_tcls); }
+    if (sz_bm)    { hdr.off_bm    = off; off = cli_align64_u64(off + sz_bm); }
+    if (sz_rank)  { hdr.off_rank  = off; off = cli_align64_u64(off + sz_rank); }
+    if (sz_coff)  { hdr.off_coff  = off; off = cli_align64_u64(off + sz_coff); }
+    if (sz_ryoff) { hdr.off_ryoff = off; off = cli_align64_u64(off + sz_ryoff); }
+    if (sz_ag)    { hdr.off_ag    = off; off = cli_align64_u64(off + sz_ag); }
+    hdr.total_bytes = off;
+
+    if (hdr.total_bytes > ext_cap) return;
+
+    uint8_t *mp = (uint8_t *)ext_ptr;
+    __atomic_store_n(&((CliShmIdxHdr *)mp)->magic, 0ULL, __ATOMIC_RELAXED);
+    memset(mp + (ctx->n_t_seeds * sizeof(uint32_t)) + hdr.off_pos, 0, 320u * sizeof(uint32_t));
+    memcpy(mp + hdr.off_pos, ctx->pos_arr, (size_t)ctx->n_t_seeds * sizeof(uint32_t));
+    if (sz_tcls)  memcpy(mp + hdr.off_tcls,  ctx->t_cls,    (size_t)sz_tcls);
+    if (sz_bm)    memcpy(mp + hdr.off_bm,    ctx->csr_bm,   (size_t)sz_bm);
+    if (sz_rank)  memcpy(mp + hdr.off_rank,  ctx->csr_rank, (size_t)sz_rank);
+    if (sz_coff)  memcpy(mp + hdr.off_coff,  ctx->csr_off,  (size_t)sz_coff);
+    if (sz_ryoff) memcpy(mp + hdr.off_ryoff, ctx->ry_off,   (size_t)sz_ryoff);
+    if (sz_ag)    memcpy(mp + hdr.off_ag,    ctx->ag_arr,   (size_t)sz_ag);
+    memcpy(mp, &hdr, sizeof(hdr));
+    __atomic_store_n(&((CliShmIdxHdr *)mp)->magic, CLI_SHM_MAGIC, __ATOMIC_RELEASE);
+
+    cli_apply_mapped_target(ctx, ext_ptr, (size_t)hdr.total_bytes, 1);
+    ctx->shm_hit = 0;
+}
+
 typedef struct {
     FastCliEngine *ctx;
     const u8      *t_v;
@@ -2191,9 +2341,22 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
 
     char shm_dir[384];
     int is_inproc_mem = (target->filename != NULL && strncmp(target->filename, "/@rc_mem_", 9) == 0);
-    int use_shm = (!is_inproc_mem) && (t_len >= (1u << 20)) && cli_shm_get_dir(shm_dir, sizeof(shm_dir));
+    int use_ext_shm = (g_ext_shm_ptr != NULL && g_ext_shm_cap >= sizeof(CliShmIdxHdr) && g_ext_shm_mode != 0);
+    int use_shm = (!use_ext_shm) && (!is_inproc_mem) && (t_len >= (1u << 20)) && cli_shm_get_dir(shm_dir, sizeof(shm_dir));
     uint64_t shm_klo = 0, shm_khi = 0, shm_s0 = 0, shm_s1 = 0, shm_s2 = 0;
-    if (use_shm) {
+    if (use_ext_shm) {
+        cli_compute_shm_key(ctx, target->v, t_len, has_parts, p->xDrop,
+                            &shm_klo, &shm_khi, &shm_s0, &shm_s1, &shm_s2);
+        if (g_ext_shm_mode == 2) {
+            if (cli_ext_shm_try_load(ctx, g_ext_shm_ptr, g_ext_shm_cap,
+                                     shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len)) {
+                if (g_cli_prof_on) g_prof_build_s += cli_now_sec() - _tb0;
+                return;
+            }
+        } else if (g_ext_shm_mode == 1) {
+            __atomic_store_n(&((CliShmIdxHdr *)g_ext_shm_ptr)->magic, 0ULL, __ATOMIC_RELAXED);
+        }
+    } else if (use_shm) {
         cli_compute_shm_key(ctx, target->v, t_len, has_parts, p->xDrop,
                             &shm_klo, &shm_khi, &shm_s0, &shm_s1, &shm_s2);
         if (cli_shm_try_load(ctx, shm_dir, shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len)) {
@@ -2314,7 +2477,10 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
                 ctx->tmp_pack = NULL;
                 ctx->seed_cap = 0;
             }
-            if (use_shm && ctx->n_t_seeds > 0u) {
+            if (use_ext_shm && g_ext_shm_mode == 1 && ctx->n_t_seeds > 0u) {
+                cli_ext_shm_try_save_and_map(ctx, g_ext_shm_ptr, g_ext_shm_cap,
+                                             shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len);
+            } else if (use_shm && ctx->n_t_seeds > 0u) {
                 cli_shm_try_save_and_map(ctx, shm_dir, shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len);
             }
             if (g_cli_prof_on) g_prof_build_s += cli_now_sec() - _tb0;
@@ -2450,7 +2616,10 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
         ctx->t_cls_ok = 0;
         ctx->t_has_sent = 0;
     }
-    if (use_shm && ctx->n_t_seeds > 0u) {
+    if (use_ext_shm && g_ext_shm_mode == 1 && ctx->n_t_seeds > 0u) {
+        cli_ext_shm_try_save_and_map(ctx, g_ext_shm_ptr, g_ext_shm_cap,
+                                     shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len);
+    } else if (use_shm && ctx->n_t_seeds > 0u) {
         cli_shm_try_save_and_map(ctx, shm_dir, shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len);
     }
     if (g_cli_prof_on) g_prof_build_s += cli_now_sec() - _tb0;
@@ -2789,17 +2958,19 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
     uint32_t h = *cur_h;
 
     for (; h < n_hits; h++) {
-        if (__builtin_expect(h + 24u < n_hits, 1)) {
-            uint32_t np2_24 = pos2_base + (sorted[h + 24u].key >> 4);
-            uint32_t np1_24 = sorted[h + 24u].pos1;
-            uint32_t nhd_24 = ((uint32_t)((int32_t)np1_24 - (int32_t)np2_24)) & CLI_DIAG_HASH_MASK;
-            _mm_prefetch((const char *)&diag_tab[nhd_24], _MM_HINT_T0);
+        // Each thread's diag_tab shard is <= 14.2 KiB (permanently L1d-resident); use 2-level L2 (_MM_HINT_T1, 32-entry
+        // SuperQueue) + L1d (_MM_HINT_T0, 12 LFBs) prefetch exclusively for 47.7 MiB t_cls4 random accesses!
+        if (__builtin_expect(h + 28u < n_hits, 1)) {
+            uint32_t np1_28  = sorted[h + 28u].pos1;
+            uint32_t noff_28 = (np1_28 >= 64u ? np1_28 - 64u : 0u) >> 1;
+            _mm_prefetch((const char *)(t_cls + noff_28),       _MM_HINT_T1);
+            _mm_prefetch((const char *)(t_cls + noff_28 + 48u), _MM_HINT_T1);
         }
-        if (__builtin_expect(h + 18u < n_hits, 1)) {
-            uint32_t np1_18  = sorted[h + 18u].pos1;
-            uint32_t noff_18 = (np1_18 >= 64u ? np1_18 - 64u : 0u) >> 1;
-            _mm_prefetch((const char *)(t_cls + noff_18),       _MM_HINT_T0);
-            _mm_prefetch((const char *)(t_cls + noff_18 + 48u), _MM_HINT_T0);
+        if (__builtin_expect(h + 8u < n_hits, 1)) {
+            uint32_t np1_8  = sorted[h + 8u].pos1;
+            uint32_t noff_8 = (np1_8 >= 64u ? np1_8 - 64u : 0u) >> 1;
+            _mm_prefetch((const char *)(t_cls + noff_8),       _MM_HINT_T0);
+            _mm_prefetch((const char *)(t_cls + noff_8 + 48u), _MM_HINT_T0);
         }
 
         uint32_t pos1 = sorted[h].pos1;
@@ -4017,16 +4188,78 @@ static inline void mt_hitvec_push(MtHitVec *v, uint32_t key, uint32_t pos1) {
     v->len++;
 }
 
-static inline void mt_hitvec_push_sb(MtHitVec *v, uint32_t key, uint32_t pos1) {
-    if (__builtin_expect(v->len >= v->cap, 0)) {
-        uint32_t nc = v->cap ? v->cap * 2u : 512u;
-        v->data = (CliPackedHit *)realloc(v->data, (size_t)nc * sizeof(CliPackedHit));
-        if (!v->data) { perror("realloc MtHitVec sb"); exit(1); }
-        v->cap = nc;
+typedef struct {
+    CliPackedHit slot[CLI_MT_OUTBOX_SB][CLI_MAX_THREADS][8] __attribute__((aligned(64)));
+    uint8_t      cnt [CLI_MT_OUTBOX_SB][CLI_MAX_THREADS];
+} MtSbWcStaging;
+
+static void mt_hitvec_grow_sb64(MtHitVec *v) {
+    _mm_sfence();
+    uint32_t nc = v->cap ? (v->cap * 2u) : 512u;
+    CliPackedHit *nd = (CliPackedHit *)cli_alloc64((size_t)nc * sizeof(CliPackedHit));
+    if (v->data && v->len > 0u) {
+        memcpy(nd, v->data, (size_t)v->len * sizeof(CliPackedHit));
     }
-    v->data[v->len].key  = key;
-    v->data[v->len].pos1 = pos1;
-    v->len++;
+    free(v->data);
+    v->data = nd;
+    v->cap  = nc;
+}
+
+static inline void mt_hitvec_push_sb_wc(
+    MtHitVec * restrict my_sb,
+    CliPackedHit (* restrict wc_sb)[8],
+    uint8_t * restrict wc_cnt,
+    uint32_t ow,
+    uint32_t key,
+    uint32_t pos1
+) {
+    uint8_t c = wc_cnt[ow];
+    wc_sb[ow][c].key  = key;
+    wc_sb[ow][c].pos1 = pos1;
+    c++;
+    if (__builtin_expect(c == 8u, 0)) {
+        MtHitVec *v = &my_sb[ow];
+        if (__builtin_expect(v->len + 8u > v->cap, 0)) {
+            mt_hitvec_grow_sb64(v);
+        }
+#if defined(__AVX512F__)
+        __m512i vline = _mm512_load_si512((const void *)wc_sb[ow]);
+        _mm512_stream_si512((__m512i *)(v->data + v->len), vline);
+#elif defined(__AVX2__)
+        __m256i vl0 = _mm256_load_si256((const __m256i *)&wc_sb[ow][0]);
+        __m256i vl1 = _mm256_load_si256((const __m256i *)&wc_sb[ow][4]);
+        _mm256_stream_si256((__m256i *)(v->data + v->len),      vl0);
+        _mm256_stream_si256((__m256i *)(v->data + v->len + 4u), vl1);
+#else
+        memcpy(v->data + v->len, wc_sb[ow], 8u * sizeof(CliPackedHit));
+#endif
+        v->len += 8u;
+        c = 0u;
+    }
+    wc_cnt[ow] = c;
+}
+
+static inline void mt_hitvec_flush_sb_wc(
+    MtHitVec (* restrict my_out_sb)[CLI_MAX_THREADS],
+    MtSbWcStaging * restrict wc,
+    uint32_t n_sb,
+    uint32_t nth
+) {
+    for (uint32_t sb = 0; sb < n_sb; sb++) {
+        for (uint32_t w = 0; w < nth; w++) {
+            uint8_t c = wc->cnt[sb][w];
+            if (c > 0u) {
+                MtHitVec *v = &my_out_sb[sb][w];
+                if (__builtin_expect(v->len + (uint32_t)c > v->cap, 0)) {
+                    mt_hitvec_grow_sb64(v);
+                }
+                memcpy(v->data + v->len, wc->slot[sb][w], (size_t)c * sizeof(CliPackedHit));
+                v->len += (uint32_t)c;
+                wc->cnt[sb][w] = 0u;
+            }
+        }
+    }
+    _mm_sfence();
 }
 
 static inline void mt_hspvec_push(MtHspVec *v, uint64_t ord, uint32_t p1, uint32_t p2, uint32_t len, score sim) {
@@ -4089,12 +4322,12 @@ static uint32_t cli_get_l3_tile_bases(uint32_t t_len) {
         atomic_store_explicit(&cached_llc, llc_bytes, memory_order_relaxed);
     }
 
-    // With L1/L2-resident 16 Kbp sub-binning in mt_p2 (working set <= 512 KiB/core in private 1.25 MiB L2!),
-    // when 4-bit t_cls4 (0.5 B/base) fits within 85% of Socket LLC (<= 96 Mbp = 45.8 MiB on 54 MiB Xeon L3),
-    // single-pass L3-resident scan keeps t_cls4 warm in L3 AND skips ~35% of hits via 2-cycle oldDiagEnd BEFORE t_cls load!
-    // When t_cls4 exceeds 85% of LLC (or RC_LASTZ_TILE_BP is set), Virtual Target L3 Tiling slices t_cls4 into 16/8/4 Mbp L3 windows.
+    // Modern server sockets combine shared L3 with large non-inclusive private L2 (e.g., 54 MiB L3 + 45 MiB L2 = 99 MiB
+    // on Xeon 8373C), while 16 Kbp sub-binning + NT-outbox keeps w_hits_a/b (~560 KiB) inside L2 without polluting L3!
+    // Retaining all targets up to 2.0x LLC (<= 226 Mbp on 54 MiB L3, covering all 100.01 Mbp Cactus chunks = 47.7 MiB t_cls4)
+    // on the single-pass L2-sub-binned path filters ~35% of hits via 2-cycle oldDiagEnd BEFORE touching t_cls4!
     uint64_t tcls4_bytes = (uint64_t)(t_len >> 1);
-    if (tcls4_bytes <= (llc_bytes * 85ULL) / 100ULL) return 0u;
+    if (tcls4_bytes <= llc_bytes * 2ULL) return 0u;
     if (llc_bytes >= 44ULL * 1024ULL * 1024ULL) {
         return (1u << 24); // 16,777,216 bp (8.0 MiB t_cls4)
     } else if (llc_bytes >= 20ULL * 1024ULL * 1024ULL) {
@@ -4513,6 +4746,7 @@ typedef struct {
     uint32_t            *w_ry_tmp    [CLI_MAX_THREADS];
     uint64_t            *w_diag_tab  [CLI_MAX_THREADS];
     uint32_t             w_diag_epoch[CLI_MAX_THREADS];
+    MtSbWcStaging       *w_sb_wc     [CLI_MAX_THREADS];
 
     // Multi-query short/medium batch state (up to CLI_BATCH_MAX_SLOTS = 65536 strand slots via unified Q_cat stream)
     uint32_t             b_n_slots;
@@ -4638,8 +4872,9 @@ static void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
 
             cli_spin_barrier_wait(&sh->bar);
 
-            // Stage 1b: Dynamic 16-RY-bucket L2 cache-tiled CSR join (monotonic _rel keeps only 36 L1d lines active!)
+            // Stage 1b: Dynamic 16-RY-bucket L2 cache-tiled CSR join + Non-Temporal vmovntdq WC outbox bypass!
             MtHitVec (*my_out_sb)[CLI_MAX_THREADS] = sh->outbox_sb[tid];
+            MtSbWcStaging * restrict my_wc         = sh->w_sb_wc[tid];
             const uint32_t csr_words  = ctx->csr_words;
             const uint32_t csr_groups = ctx->csr_groups;
             const int      self_mode  = sh->self_mode;
@@ -4667,13 +4902,16 @@ static void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
                             if (qb == qe) continue;
                             const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
                             for (uint32_t qi = qb; qi < qe; qi++) {
-                                uint32_t qpk    = qpk_arr[qi];
-                                uint32_t _qag   = qpk & ag_mask;
-                                uint32_t _rel   = qpk >> ag_bits;
-                                uint32_t _p2    = p2_base + _rel;
-                                uint32_t _kbase = _rel << 4;
-                                MtHitVec *my_out = my_out_sb[_kbase >> 18];
-                                uint32_t _k0    = _ry_sh | _qag;
+                                uint32_t qpk     = qpk_arr[qi];
+                                uint32_t _qag    = qpk & ag_mask;
+                                uint32_t _rel    = qpk >> ag_bits;
+                                uint32_t _p2     = p2_base + _rel;
+                                uint32_t _kbase  = _rel << 4;
+                                uint32_t _sb_ix  = _kbase >> 18;
+                                MtHitVec *my_out = my_out_sb[_sb_ix];
+                                CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+                                uint32_t _k0     = _ry_sh | _qag;
                                 if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) {
                                     uint32_t _g = cli_csr_gid(bm, rnk, _k0);
                                     uint32_t _b = coff[_g], _e = coff[_g + 1u];
@@ -4681,7 +4919,7 @@ static void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
                                         uint32_t _p1 = parr[_x];
                                         uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
                                         uint32_t _ow = ((_hd >> 3) * nth) >> 13;
-                                        mt_hitvec_push_sb(&my_out[_ow], _kbase, _p1);
+                                        mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
                                     }
                                 }
                                 if (with_trans == 1u) {
@@ -4695,7 +4933,7 @@ static void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
                                                 uint32_t _p1 = parr[_x];
                                                 uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
                                                 uint32_t _ow = ((_hd >> 3) * nth) >> 13;
-                                                mt_hitvec_push_sb(&my_out[_ow], _kr, _p1);
+                                                mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
                                             }
                                         }
                                     }
@@ -4710,14 +4948,17 @@ static void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
                             if (qb == qe) continue;
                             const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
                             for (uint32_t qi = qb; qi < qe; qi++) {
-                                uint32_t qpk    = qpk_arr[qi];
-                                uint32_t _qag   = qpk & ag_mask;
-                                uint32_t _rel   = qpk >> ag_bits;
-                                uint32_t _p2    = p2_base + _rel;
-                                uint32_t _kbase = _rel << 4;
-                                MtHitVec *my_out = my_out_sb[_kbase >> 18];
-                                uint32_t _lim1  = cli_self_lim1(_p2, self_mode, opp_sum, seed_len, q_sp, &part_ix);
-                                uint32_t _k0    = _ry_sh | _qag;
+                                uint32_t qpk     = qpk_arr[qi];
+                                uint32_t _qag    = qpk & ag_mask;
+                                uint32_t _rel    = qpk >> ag_bits;
+                                uint32_t _p2     = p2_base + _rel;
+                                uint32_t _kbase  = _rel << 4;
+                                uint32_t _sb_ix  = _kbase >> 18;
+                                MtHitVec *my_out = my_out_sb[_sb_ix];
+                                CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+                                uint32_t _lim1   = cli_self_lim1(_p2, self_mode, opp_sum, seed_len, q_sp, &part_ix);
+                                uint32_t _k0     = _ry_sh | _qag;
                                 if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) {
                                     uint32_t _g = cli_csr_gid(bm, rnk, _k0);
                                     uint32_t _b = coff[_g], _e = coff[_g + 1u];
@@ -4726,7 +4967,7 @@ static void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
                                         uint32_t _p1 = parr[_x];
                                         uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
                                         uint32_t _ow = ((_hd >> 3) * nth) >> 13;
-                                        mt_hitvec_push_sb(&my_out[_ow], _kbase, _p1);
+                                        mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
                                     }
                                 }
                                 if (with_trans == 1u) {
@@ -4741,7 +4982,7 @@ static void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
                                                 uint32_t _p1 = parr[_x];
                                                 uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
                                                 uint32_t _ow = ((_hd >> 3) * nth) >> 13;
-                                                mt_hitvec_push_sb(&my_out[_ow], _kr, _p1);
+                                                mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
                                             }
                                         }
                                     }
@@ -4751,6 +4992,7 @@ static void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
                     }
                 }
             }
+            mt_hitvec_flush_sb_wc(my_out_sb, my_wc, n_sb, nth);
         } else if (c_beg < c_end) {
             MtHitVec *my_out = sh->outbox[tid];
 
@@ -5511,11 +5753,30 @@ static void cli_destroy_mt_pool(FastCliEngine *ctx) {
         free(sh->w_ry_cur    [c]);
         free(sh->w_ry_tmp    [c]);
         free(sh->w_diag_tab  [c]);
+        free(sh->w_sb_wc     [c]);
     }
     free(sh->b_out_hsps.data);
     free(sh->merge_buf);
     free(sh);
     ctx->mt_pool = NULL;
+}
+
+void fast_lastz_cli_set_pool_affinity(const int *cpus, int num_cpus) {
+    if (!cpus || num_cpus <= 0) return;
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    for (int i = 0; i < num_cpus; i++) {
+        if (cpus[i] >= 0 && cpus[i] < CPU_SETSIZE) CPU_SET(cpus[i], &cs);
+    }
+    g_pool_cpuset     = cs;
+    g_pool_has_cpuset = 1;
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+    MtCsrShared *sh = (MtCsrShared *)g_cli.mt_pool;
+    if (sh) {
+        for (int t = 1; t < sh->pool_nth; t++) {
+            (void)pthread_setaffinity_np(sh->ths[t], sizeof(cs), &cs);
+        }
+    }
 }
 
 static MtCsrShared *cli_ensure_mt_pool(FastCliEngine *ctx, int nth) {
@@ -5539,11 +5800,16 @@ static MtCsrShared *cli_ensure_mt_pool(FastCliEngine *ctx, int nth) {
             sh->w_local_cand[c] = (CliHspCand *)cli_alloc64(CLI_HSP_CAND_BATCH * sizeof(CliHspCand));
             sh->w_ry_off    [c] = (uint32_t *)cli_alloc64((CLI_MAX_RY_BUCKETS + 16u) * sizeof(uint32_t));
             sh->w_ry_cur    [c] = (uint32_t *)cli_alloc64((CLI_MAX_RY_BUCKETS + 16u) * sizeof(uint32_t));
+            sh->w_sb_wc     [c] = (MtSbWcStaging *)cli_alloc64(sizeof(MtSbWcStaging));
+            memset(sh->w_sb_wc[c], 0, sizeof(MtSbWcStaging));
         }
         for (int t = 1; t < pnth; t++) {
             g_mt_wargs[t].tid = t;
             g_mt_wargs[t].sh  = sh;
             pthread_create(&sh->ths[t], NULL, cli_csr_mt_pool_main, &g_mt_wargs[t]);
+            if (g_pool_has_cpuset) {
+                (void)pthread_setaffinity_np(sh->ths[t], sizeof(g_pool_cpuset), &g_pool_cpuset);
+            }
         }
         ctx->mt_pool = sh;
     }

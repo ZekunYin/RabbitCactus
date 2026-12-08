@@ -61,8 +61,9 @@ else
     OPT_CFLAGS  := -O3 -fPIC -march=native -mtune=native $(WARN_BASE) -Wno-deprecated-non-prototype
     OPT_LDFLAGS := -O3 -march=native
   else
-    OPT_CFLAGS  := -O3 -fPIC -march=native -mtune=native -flto=auto -ffat-lto-objects $(WARN_BASE)
-    OPT_LDFLAGS := -O3 -march=native -flto=auto
+    ZMM_PREF := $(shell grep -q avx512f /proc/cpuinfo 2>/dev/null && $(CC) -mprefer-vector-width=512 -Werror -x c -c /dev/null -o /dev/null 2>/dev/null && echo -mprefer-vector-width=512)
+    OPT_CFLAGS  := -O3 -fPIC -march=native -mtune=native $(ZMM_PREF) -flto=auto -ffat-lto-objects $(WARN_BASE)
+    OPT_LDFLAGS := -O3 -march=native $(ZMM_PREF) -flto=auto
   endif
 endif
 

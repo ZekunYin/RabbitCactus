@@ -10,7 +10,9 @@ else
   ARCH_FLAGS :=
 endif
 
-CXXFLAGS ?= -O3 -std=c++20 $(ARCH_FLAGS) -fopenmp -fPIC -DNDEBUG -Wall -Wextra
+EXTRA_CXXFLAGS ?=
+EXTRA_LDFLAGS  ?=
+CXXFLAGS ?= -O3 -std=c++20 $(ARCH_FLAGS) -fopenmp -fPIC -DNDEBUG -Wall -Wextra $(EXTRA_CXXFLAGS)
 
 CONDA_ZLIB := $(wildcard $(HOME)/anaconda3/lib/libz.a)
 ifneq ($(CONDA_ZLIB),)
@@ -82,7 +84,7 @@ librc_engine.a: $(OBJS)
 	ar rcs $@ $(OBJS)
 
 rabbit-cactus: rc_cactus_main.o librc_engine.a
-	$(CXX) $(CXXFLAGS) rc_cactus_main.o -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp
+	$(CXX) $(CXXFLAGS) rc_cactus_main.o -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp $(EXTRA_LDFLAGS)
 
 rabbit-cactus-mpi: rc_cactus_mpi_main.o $(MPI_OBJS) librc_engine.a
 	$(MPICXX) $(CXXFLAGS) rc_cactus_mpi_main.o $(MPI_OBJS) -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp

@@ -10,6 +10,9 @@
 
 #include <stdlib.h>
 #include <string.h>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 #include "sonLib.h"
 #include "stPinchGraphs.h"
 
@@ -1147,40 +1150,92 @@ static bool stPinchBlock_segmentsSorted(stPinchBlock *block) {
     return 1;
 }
 
+static inline int64_t sortOnePinchBlockSegments(stPinchBlock *block, stPinchSegment ***p_segments, int64_t *p_cap) {
+    if (block == NULL || stPinchBlock_segmentsSorted(block)) {
+        return 0;
+    }
+    if ((int64_t)block->degree > *p_cap) {
+        *p_cap = 2 * (int64_t)block->degree;
+        *p_segments = st_realloc(*p_segments, (size_t)(*p_cap) * sizeof(stPinchSegment *));
+    }
+    stPinchSegment **segments = *p_segments;
+    int64_t n = 0;
+    for (stPinchSegment *segment = block->headSegment; segment != NULL; segment = segment->nBlockSegment) {
+        segments[n++] = segment;
+    }
+    assert(n == block->degree);
+    qsort(segments, (size_t)n, sizeof(stPinchSegment *), compareSegmentsByThreadAndStart);
+    //a segment's orientation is relative to its block's, so turning the block round flips every one of them
+    bool turn = !stPinchSegment_orientation(segments[0]);
+    for (int64_t i = 0; i < n; i++) {
+        segments[i]->nBlockSegment = i + 1 < n ? segments[i + 1] : NULL;
+        if (turn) {
+            segments[i]->blockAndOrientation ^= (uintptr_t) 1;
+        }
+    }
+    block->headSegment = segments[0];
+    block->tailSegment = segments[n - 1];
+    return 1;
+}
+
 int64_t stPinchThreadSet_sortBlockSegments(stPinchThreadSet *threadSet) {
-    int64_t changed = 0, capacity = 0;
-    stPinchSegment **segments = NULL;
-    //The block iterator walks the threads and gives a block at its first segment.  Sorting a block can move that
-    //further along, and then the block comes round again, already sorted: the check costs a pass over its segments
-    stPinchThreadSetBlockIt blockIt = stPinchThreadSet_getBlockIt(threadSet);
-    stPinchBlock *block;
-    while ((block = stPinchThreadSetBlockIt_getNext(&blockIt)) != NULL) {
-        if (stPinchBlock_segmentsSorted(block)) {
-            continue;
+    int64_t changed = 0;
+    if (threadSet->endChunks != NULL && threadSet->attachedEpoch == threadSet->blockEpoch) {
+        const int64_t nChunks = stList_length(threadSet->endChunks);
+        const int64_t lastUsed = threadSet->endChunkUsed;
+#if defined(_OPENMP)
+        #pragma omp parallel reduction(+:changed)
+#endif
+        {
+            stPinchSegment **segments = NULL;
+            int64_t capacity = 0;
+#if defined(_OPENMP)
+            #pragma omp for schedule(dynamic, 1)
+#endif
+            for (int64_t ci = 0; ci < nChunks; ci++) {
+                stPinchBlockEnds *chunk = stList_get(threadSet->endChunks, ci);
+                const int64_t used = (ci + 1 == nChunks) ? lastUsed : ST_PINCH_END_CHUNK_SIZE;
+                for (int64_t j = 0; j < used; j++) {
+                    changed += sortOnePinchBlockSegments(chunk[j].ends[0].block, &segments, &capacity);
+                }
+            }
+            free(segments);
         }
-        if (block->degree > capacity) {
-            capacity = 2 * (int64_t) block->degree;
-            segments = st_realloc(segments, capacity * sizeof(stPinchSegment *));
-        }
-        int64_t n = 0;
-        for (stPinchSegment *segment = block->headSegment; segment != NULL; segment = segment->nBlockSegment) {
-            segments[n++] = segment;
-        }
-        assert(n == block->degree);
-        qsort(segments, n, sizeof(stPinchSegment *), compareSegmentsByThreadAndStart);
-        //a segment's orientation is relative to its block's, so turning the block round flips every one of them
-        bool turn = !stPinchSegment_orientation(segments[0]);
-        for (int64_t i = 0; i < n; i++) {
-            segments[i]->nBlockSegment = i + 1 < n ? segments[i + 1] : NULL;
-            if (turn) {
-                segments[i]->blockAndOrientation ^= (uintptr_t) 1;
+    } else {
+        // Snapshot all unique blocks first (before mutating any block->headSegment!) so each block is
+        // visited strictly once and can be sorted in lock-free OpenMP parallel across blocks!
+        int64_t capBlocks = 1024, numBlocks = 0;
+        stPinchBlock **blocks = st_malloc((size_t)capBlocks * sizeof(stPinchBlock *));
+        const int64_t nThreads = stList_length(threadSet->threads);
+        for (int64_t ti = 0; ti < nThreads; ti++) {
+            stPinchThread *th = stList_get(threadSet->threads, ti);
+            for (stPinchSegment *seg = th->firstSegment; seg != th->terminatorSegment; seg = seg->nSegment) {
+                stPinchBlock *blk = stPinchSegment_getBlock(seg);
+                if (blk != NULL && blk->headSegment == seg) {
+                    if (numBlocks == capBlocks) {
+                        capBlocks *= 2;
+                        blocks = st_realloc(blocks, (size_t)capBlocks * sizeof(stPinchBlock *));
+                    }
+                    blocks[numBlocks++] = blk;
+                }
             }
         }
-        block->headSegment = segments[0];
-        block->tailSegment = segments[n - 1];
-        changed++;
+#if defined(_OPENMP)
+        #pragma omp parallel reduction(+:changed)
+#endif
+        {
+            stPinchSegment **segments = NULL;
+            int64_t capacity = 0;
+#if defined(_OPENMP)
+            #pragma omp for schedule(dynamic, 1024)
+#endif
+            for (int64_t bi = 0; bi < numBlocks; bi++) {
+                changed += sortOnePinchBlockSegments(blocks[bi], &segments, &capacity);
+            }
+            free(segments);
+        }
+        free(blocks);
     }
-    free(segments);
     if (changed > 0) {
         //first segments have moved, and blocks turned round have their ends the other way, so any records are stale
         threadSet->blockEpoch++;

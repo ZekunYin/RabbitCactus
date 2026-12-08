@@ -1,8 +1,23 @@
 # Top-level Makefile for rabbit-cactus (Progressive Cactus Acceleration & MPI Suite)
 ISA ?= native
-CC  ?= gcc
-CXX ?= g++
+ifeq ($(origin CC),default)
+  ifneq ($(wildcard /opt/rh/gcc-toolset-14/root/usr/bin/gcc),)
+    CC := /opt/rh/gcc-toolset-14/root/usr/bin/gcc
+  else
+    CC := gcc
+  endif
+endif
+ifeq ($(origin CXX),default)
+  ifneq ($(wildcard /opt/rh/gcc-toolset-14/root/usr/bin/g++),)
+    CXX := /opt/rh/gcc-toolset-14/root/usr/bin/g++
+  else
+    CXX := g++
+  endif
+endif
 MPICXX ?= mpicxx
+EXTRA_CFLAGS   ?=
+EXTRA_CXXFLAGS ?=
+EXTRA_LDFLAGS  ?=
 
 ZSTD_DIR    := deps/zstd
 DEFLATE_DIR := deps/libdeflate
@@ -24,7 +39,7 @@ CHAL_BINS := \
 	rabbit-cactus-hal2maf \
 	chal2hal
 
-.PHONY: all deps lastz red consolidated paffy chal engine mpi dropin test clean
+.PHONY: all deps lastz red consolidated paffy chal engine mpi dropin pgo test clean
 
 all: dropin
 
@@ -33,7 +48,7 @@ deps:
 	$(MAKE) -C $(DEFLATE_DIR) CC="$(CC)" ISA="$(ISA)" all
 
 lastz:
-	$(MAKE) -C $(LASTZ_DIR) CC="$(CC)" ISA="$(ISA)" librc_lastz.a rabbitlastz rabbitlastz-fill bench_1core
+	$(MAKE) -C $(LASTZ_DIR) CC="$(CC)" ISA="$(ISA)" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" librc_lastz.a rabbitlastz rabbitlastz-fill bench_1core
 	mkdir -p bin
 	cp -f $(LASTZ_DIR)/rabbitlastz bin/rabbitlastz
 	cp -f $(LASTZ_DIR)/rabbitlastz-fill bin/rabbitlastz-fill
@@ -47,7 +62,7 @@ consolidated:
 	$(MAKE) -C $(CONS_DIR) CC="$(CC)" CXX="$(CXX)" ISA="$(ISA)" all
 
 paffy: consolidated
-	$(MAKE) -C $(PAFFY_DIR) CC="$(CC)" CXX="$(CXX)" ISA="$(ISA)" all
+	$(MAKE) -C $(PAFFY_DIR) CC="$(CC)" CXX="$(CXX)" ISA="$(ISA)" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" all
 	mkdir -p bin
 	cp -f $(PAFFY_DIR)/rabbit-paffy bin/rabbit-paffy
 	cp -f $(PAFFY_DIR)/rabbit-faffy bin/rabbit-faffy
@@ -59,7 +74,7 @@ chal: deps consolidated
 	ln -sfn rabbit-hal2maf bin/chal2maf
 
 engine: deps lastz red consolidated paffy chal
-	$(MAKE) -C $(ENGINE_DIR) CXX="$(CXX)" ISA="$(ISA)" all
+	$(MAKE) -C $(ENGINE_DIR) CXX="$(CXX)" ISA="$(ISA)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" all
 	mkdir -p bin
 	cp -f $(ENGINE_DIR)/rabbit-cactus bin/rabbit-cactus
 
@@ -88,12 +103,28 @@ dropin: lastz red consolidated paffy chal engine
 	ln -sfn ../bin/rabbit-cactus-hal2maf dropin/cactus-hal2maf
 	ln -sfn ../bin/chal2hal dropin/chal2hal
 
+PGO_DIR ?= $(abspath .pgo_profile)
+
+pgo: deps red consolidated chal
+	rm -rf "$(PGO_DIR)" && mkdir -p "$(PGO_DIR)"
+	$(MAKE) -C $(LASTZ_DIR) clean
+	$(MAKE) -C $(PAFFY_DIR) clean
+	$(MAKE) -C $(ENGINE_DIR) clean
+	$(MAKE) dropin EXTRA_CFLAGS="-fprofile-generate=$(PGO_DIR)" EXTRA_CXXFLAGS="-fprofile-generate=$(PGO_DIR)" EXTRA_LDFLAGS="-fprofile-generate=$(PGO_DIR)"
+	python3 tests/test_cactus_dropin_lastz.py
+	RC_ENABLE_SMT=1 RC_WORKERS_PER_SOCKET=2 python3 tests/test_engine_progressive.py
+	$(MAKE) -C $(LASTZ_DIR) clean
+	$(MAKE) -C $(PAFFY_DIR) clean
+	$(MAKE) -C $(ENGINE_DIR) clean
+	$(MAKE) dropin EXTRA_CFLAGS="-fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile" EXTRA_CXXFLAGS="-fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile" EXTRA_LDFLAGS="-fprofile-use=$(PGO_DIR) -fprofile-correction"
+	rm -rf "$(PGO_DIR)"
+
 test: dropin
 	$(MAKE) -C $(LASTZ_DIR) CC="$(CC)" ISA="$(ISA)" test
 	@if [ -f tests/test_cactus_dropin_lastz.py ]; then python3 tests/test_cactus_dropin_lastz.py; fi
 	@if [ -f tests/test_chal_dropin.py ]; then python3 tests/test_chal_dropin.py; fi
 	@if [ -f tests/test_consolidated_dropin.py ]; then python3 tests/test_consolidated_dropin.py; fi
-	@if [ -f tests/test_m2b_operators.py ]; then python3 tests/test_m2b_operators.py; fi
+	@if [ -f tests/test_m2b_operators.py ]; then CC="$(CC)" CXX="$(CXX)" python3 tests/test_m2b_operators.py; fi
 	@if [ -f tests/test_engine_progressive.py ]; then python3 tests/test_engine_progressive.py; fi
 	@if [ -f tests/test_mpi_scaling.py ] && [ -x bin/rabbit-cactus-mpi ]; then python3 tests/test_mpi_scaling.py; fi
 
@@ -106,4 +137,4 @@ clean:
 	$(MAKE) -C $(CHAL_DIR) clean
 	$(MAKE) -C $(ENGINE_DIR) clean
 	$(MAKE) -C $(CONS_DIR) clean
-	rm -rf bin/* dropin/*
+	rm -rf bin/* dropin/* "$(PGO_DIR)"

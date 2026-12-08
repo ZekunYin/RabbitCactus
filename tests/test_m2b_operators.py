@@ -22,6 +22,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DROPIN_DIR = REPO_ROOT / "dropin"
 BIN_DIR = REPO_ROOT / "bin"
 INCLUDE_DIR = REPO_ROOT / "include"
+DEFAULT_CXX = (
+    "/opt/rh/gcc-toolset-14/root/usr/bin/g++"
+    if os.path.exists("/opt/rh/gcc-toolset-14/root/usr/bin/g++")
+    else "g++"
+)
 
 
 def run_cmd(cmd, env=None, stdin_bytes=None, check=True):
@@ -218,7 +223,7 @@ int main(int argc, char **argv) {
 }
 """
     )
-    cxx = os.environ.get("CXX", "g++")
+    cxx = os.environ.get("CXX", DEFAULT_CXX)
     run_cmd([
         cxx, "-O2", "-std=c++17", "-fopenmp",
         "-I", INCLUDE_DIR,
@@ -254,6 +259,9 @@ def test_lastz_and_paffy_c_apis(tmp, masked_fa_path):
     for k, seq in fa_dict.items():
         # Include an inversion + translocation fragment + collinear divergent copy
         q_dict["q_" + k] = mutate_seq(seq[:90000], rng, sub_rate=0.04)
+    # Include both >=100 bp and <100 bp completely unaligned query contigs to test missing-contig BED + faffy extract edge cases!
+    q_dict["q_unaligned_long"] = "ACGT" * 400
+    q_dict["q_unaligned_short"] = "TGCA" * 20
     target_fa = tmp / "target.fa"
     query_fa = tmp / "query.fa"
     write_fasta_dict(fa_dict, target_fa)
@@ -414,13 +422,47 @@ int main(int argc, char **argv) {
     rc_paffy_seqmap_destroy(t_map);
     rc_paffy_seqmap_destroy(q_map);
 
+    /* v5 fused in-memory paffy invert + trimIngroups + trimOutgroups/upconvert checks */
+    {
+        char *inv_buf = nullptr;
+        size_t inv_len = 0;
+        assert(rc_paffy_invert_mem(trimmed_buf, trimmed_len, 8, &inv_buf, &inv_len) == 0);
+        {
+            std::ofstream ofs(std::string(argv[5]) + ".inv", std::ios::binary);
+            ofs.write(inv_buf, static_cast<std::streamsize>(inv_len));
+        }
+        std::free(inv_buf);
+
+        char *tig_buf = nullptr;
+        size_t tig_len = 0;
+        assert(rc_paffy_trim_ingroups_extract_mem(trimmed_buf, trimmed_len, argv[4], 250, 20, 8, &tig_buf, &tig_len) == 0);
+        {
+            std::ofstream ofs(std::string(argv[5]) + ".tig.fa", std::ios::binary);
+            ofs.write(tig_buf, static_cast<std::streamsize>(tig_len));
+        }
+        std::free(tig_buf);
+
+        std::string og0_out = std::string(argv[5]) + ".og0.fa";
+        std::string og1_out = std::string(argv[5]) + ".og1.fa";
+        const char *og_in[2]  = {argv[3], argv[4]};
+        const char *og_out[2] = {og0_out.c_str(), og1_out.c_str()};
+        char *up_buf = nullptr;
+        size_t up_len = 0;
+        assert(rc_paffy_trim_outgroups_upconvert_mem(trimmed_buf, trimmed_len, og_in, og_out, 2, 50, 8, &up_buf, &up_len) == 0);
+        {
+            std::ofstream ofs(std::string(argv[5]) + ".up.paf", std::ios::binary);
+            ofs.write(up_buf, static_cast<std::streamsize>(up_len));
+        }
+        std::free(up_buf);
+    }
+
     std::free(paf_buf);
     std::free(trimmed_buf);
     return 0;
 }
 """
     )
-    cxx = os.environ.get("CXX", "g++")
+    cxx = os.environ.get("CXX", DEFAULT_CXX)
     cons_lib = REPO_ROOT / "components/consolidated/build/lib"
     run_cmd([
         cxx, "-O2", "-std=c++17", "-fopenmp",
@@ -439,8 +481,51 @@ int main(int argc, char **argv) {
     out_trim_mem = Path(str(out_raw_mem) + ".trim")
     assert sha256_file(out_raw_mem) == sha256_bytes(raw_paf), "rc_lastz_align_mem PAF mismatch vs CLI"
     assert sha256_file(out_trim_mem) == sha256_bytes(trimmed_1t), "rc_paffy_pipeline_mem PAF mismatch vs CLI chain|tile|trim"
+
+    # Verify v5 in-memory paffy invert, trimIngroups, and trimOutgroups+upconvert 100% SHA-256 vs CLI!
+    _, cli_inv, _ = run_cmd([DROPIN_DIR / "paffy", "invert"], stdin_bytes=trimmed_1t)
+    assert sha256_file(str(out_raw_mem) + ".inv") == sha256_bytes(cli_inv), "rc_paffy_invert_mem mismatch vs CLI"
+
+    cli_trim_paf = tmp / "cli_trimmed.paf"
+    cli_trim_paf.write_bytes(trimmed_1t)
+    _, cli_tig_bed, _ = run_cmd([
+        DROPIN_DIR / "paffy", "to_bed", "--excludeAligned", "--binary",
+        "--minSize", "250", "-i", cli_trim_paf, "--queryFastaFile", query_fa, "--logLevel", "CRITICAL",
+    ])
+    cli_tig_bed_p = tmp / "cli_tig.bed"
+    cli_tig_bed_p.write_bytes(cli_tig_bed)
+    _, cli_tig_fa, _ = run_cmd([
+        DROPIN_DIR / "faffy", "extract", "-i", cli_tig_bed_p, query_fa, "--flank", "20", "--logLevel", "CRITICAL",
+    ])
+    assert sha256_file(str(out_raw_mem) + ".tig.fa") == sha256_bytes(cli_tig_fa), "rc_paffy_trim_ingroups_extract_mem mismatch vs CLI"
+
+    _, cli_og_bed, _ = run_cmd([
+        DROPIN_DIR / "paffy", "to_bed", "--binary", "--excludeUnaligned", "--includeInverted",
+        "-i", cli_trim_paf, "--logLevel", "CRITICAL",
+    ])
+    cli_og_bed_p = tmp / "cli_og.bed"
+    cli_og_bed_p.write_bytes(cli_og_bed)
+    cli_og0 = tmp / "cli_og0.fa"
+    cli_og1 = tmp / "cli_og1.fa"
+    _, og0_bytes, _ = run_cmd([
+        DROPIN_DIR / "faffy", "extract", "-i", cli_og_bed_p, target_fa,
+        "--skipMissing", "--minSize", "1", "--flank", "50", "--logLevel", "CRITICAL",
+    ])
+    _, og1_bytes, _ = run_cmd([
+        DROPIN_DIR / "faffy", "extract", "-i", cli_og_bed_p, query_fa,
+        "--skipMissing", "--minSize", "1", "--flank", "50", "--logLevel", "CRITICAL",
+    ])
+    cli_og0.write_bytes(og0_bytes)
+    cli_og1.write_bytes(og1_bytes)
+    _, cli_up_paf, _ = run_cmd([
+        DROPIN_DIR / "paffy", "upconvert", "-i", cli_trim_paf, cli_og0, cli_og1, "--logLevel", "CRITICAL",
+    ])
+    assert sha256_file(str(out_raw_mem) + ".og0.fa") == sha256_bytes(og0_bytes), "trimOutgroups og0.fa mismatch vs CLI"
+    assert sha256_file(str(out_raw_mem) + ".og1.fa") == sha256_bytes(og1_bytes), "trimOutgroups og1.fa mismatch vs CLI"
+    assert sha256_file(str(out_raw_mem) + ".up.paf") == sha256_bytes(cli_up_paf), "trimOutgroups upconvert PAF mismatch vs CLI"
+
     print(
-        "        OK: HitMeter + rc_lastz_align_mem + rc_paffy_pipeline_mem 100% SHA-256 exact ({:.2f}s)".format(dt),
+        "        OK: HitMeter + rc_lastz_align_mem + parallel chain/invert/trimIngroups/trimOutgroups 100% SHA-256 exact ({:.2f}s)".format(dt),
         flush=True,
     )
 
