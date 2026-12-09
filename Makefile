@@ -121,6 +121,7 @@ pgo: deps red consolidated chal
 
 test: dropin
 	$(MAKE) -C $(LASTZ_DIR) CC="$(CC)" ISA="$(ISA)" test
+	@if [ -f tests/test_lastz_l1_l2_equiv.py ]; then python3 tests/test_lastz_l1_l2_equiv.py; fi
 	@if [ -f tests/test_cactus_dropin_lastz.py ]; then python3 tests/test_cactus_dropin_lastz.py; fi
 	@if [ -f tests/test_chal_dropin.py ]; then python3 tests/test_chal_dropin.py; fi
 	@if [ -f tests/test_consolidated_dropin.py ]; then python3 tests/test_consolidated_dropin.py; fi

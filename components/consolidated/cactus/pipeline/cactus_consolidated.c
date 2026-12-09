@@ -15,6 +15,7 @@
 #include <math.h>
 #include <dlfcn.h>
 #include <sys/types.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #include "sonLib.h"
 #include "cactus.h"
@@ -35,6 +36,15 @@
 #endif
 
 extern void rc_cons_elastic_bar_handshake(void);
+
+static double rc_cons_cpu_sec(void) {
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        return (double)ru.ru_utime.tv_sec + (double)ru.ru_utime.tv_usec * 1e-6 +
+               (double)ru.ru_stime.tv_sec + (double)ru.ru_stime.tv_usec * 1e-6;
+    }
+    return 0.0;
+}
 
 /*
  * TODOs:
@@ -585,6 +595,14 @@ int main(int argc, char *argv[]) {
     // Configure mimalloc bounded page purge delay (avoid 0ms page-fault thrashing AND avoid infinite 299 GiB retention)
     mi_option_set(mi_option_purge_delay, 2000);
     mi_option_set(mi_option_arena_eager_commit, 0);
+    const char *rcTimingEnv = getenv("RC_CONS_TIMING");
+    const int rcTimingOn = (rcTimingEnv != NULL && rcTimingEnv[0] == '1');
+    double rcT0Wall = stCaf_now(), rcT0Cpu = rc_cons_cpu_sec();
+    double rcSetupWall = 0.0, rcSetupCpu = 0.0;
+    double rcCafWall   = 0.0, rcCafCpu   = 0.0;
+    double rcBarWall   = 0.0, rcBarCpu   = 0.0;
+    double rcRefWall   = 0.0, rcRefCpu   = 0.0;
+    double rcC2hWall   = 0.0, rcC2hCpu   = 0.0;
 
     //////////////////////////////////////////////
     //Set up logging
@@ -691,6 +709,9 @@ int main(int argc, char *argv[]) {
     tPhase = stCaf_now();
     stripUniqueIdsFromLeafSequences(flower);
     st_logInfo("Stripped any unique IDs (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tPhase, time(NULL) - startTime);
+    double rcCafStartW = stCaf_now(), rcCafStartC = rc_cons_cpu_sec();
+    rcSetupWall = rcCafStartW - rcT0Wall;
+    rcSetupCpu  = rcCafStartC - rcT0Cpu;
 
     //////////////////////////////////////////////
     //Call cactus caf
@@ -720,7 +741,11 @@ int main(int argc, char *argv[]) {
         return 0;
     }
     mi_collect(true);
+    double rcBarHandshakeW = stCaf_now(), rcBarHandshakeC = rc_cons_cpu_sec();
+    rcCafWall = rcBarHandshakeW - rcCafStartW;
+    rcCafCpu  = rcBarHandshakeC - rcCafStartC;
     rc_cons_elastic_bar_handshake();
+    double rcBarStartW = stCaf_now(), rcBarStartC = rc_cons_cpu_sec();
 
     //////////////////////////////////////////////
     //Call cactus bar
@@ -752,6 +777,9 @@ int main(int argc, char *argv[]) {
     //////////////////////////////////////////////
     //Call cactus reference
     //////////////////////////////////////////////
+    double rcRefStartW = stCaf_now(), rcRefStartC = rc_cons_cpu_sec();
+    rcBarWall = rcRefStartW - rcBarStartW;
+    rcBarCpu  = rcRefStartC - rcBarStartC;
 
     // Get the flowers in the tree so that level 0 contains just the root flower,
     // level 1 contains the flowers that are children of the root flower, etc.
@@ -814,6 +842,9 @@ int main(int argc, char *argv[]) {
     //////////////////////////////////////////////
     //Make c2h files, then build hal
     //////////////////////////////////////////////
+    double rcC2hStartW = stCaf_now(), rcC2hStartC = rc_cons_cpu_sec();
+    rcRefWall = rcC2hStartW - rcRefStartW;
+    rcRefCpu  = rcC2hStartC - rcRefStartC;
 
     tPhase = stCaf_now();
     rh = doBottomUpTraversal(flowerLayers, callHalFn, (void *)referenceEventName);
@@ -855,6 +886,27 @@ int main(int argc, char *argv[]) {
     //////////////////////////////////////////////
 
     // Note: No temporary PAF files were written on disk, and caller's original input PAF is preserved!
+    if (rcTimingOn) {
+        double rcEndW = stCaf_now(), rcEndC = rc_cons_cpu_sec();
+        rcC2hWall = rcEndW - rcC2hStartW;
+        rcC2hCpu  = rcEndC - rcC2hStartC;
+        double totW = rcEndW - rcT0Wall, totC = rcEndC - rcT0Cpu;
+        fprintf(stderr,
+            "[M::rc_cons_timing] {\"event\":\"%s\","
+            "\"total_wall_s\":%.3f,\"total_cpu_s\":%.3f,\"total_avg_cores\":%.2f,"
+            "\"setup_wall_s\":%.3f,\"setup_cpu_s\":%.3f,\"setup_avg_cores\":%.2f,"
+            "\"caf_wall_s\":%.3f,\"caf_cpu_s\":%.3f,\"caf_avg_cores\":%.2f,"
+            "\"bar_wall_s\":%.3f,\"bar_cpu_s\":%.3f,\"bar_avg_cores\":%.2f,"
+            "\"ref_wall_s\":%.3f,\"ref_cpu_s\":%.3f,\"ref_avg_cores\":%.2f,"
+            "\"c2h_wall_s\":%.3f,\"c2h_cpu_s\":%.3f,\"c2h_avg_cores\":%.2f}\n",
+            referenceEventString ? referenceEventString : "",
+            totW, totC, totW > 1e-6 ? totC / totW : 0.0,
+            rcSetupWall, rcSetupCpu, rcSetupWall > 1e-6 ? rcSetupCpu / rcSetupWall : 0.0,
+            rcCafWall, rcCafCpu, rcCafWall > 1e-6 ? rcCafCpu / rcCafWall : 0.0,
+            rcBarWall, rcBarCpu, rcBarWall > 1e-6 ? rcBarCpu / rcBarWall : 0.0,
+            rcRefWall, rcRefCpu, rcRefWall > 1e-6 ? rcRefCpu / rcRefWall : 0.0,
+            rcC2hWall, rcC2hCpu, rcC2hWall > 1e-6 ? rcC2hCpu / rcC2hWall : 0.0);
+    }
     st_logInfo("Cactus consolidated is done!, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
 
     return 0; // Exit without cleaning

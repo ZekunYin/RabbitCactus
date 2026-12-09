@@ -67,6 +67,58 @@ static double g_prof_gap_arr[4]   = { 0.0, 0.0, 0.0, 0.0 };
 static _Atomic uint32_t g_prof_gap_cnt = 0;
 static _Atomic uint64_t g_prof_anc     = 0;
 
+// ============================================================================
+// 0b. Read-Only P0/G0 Decision Metrics Observer (RABBITLASTZ_STATS=1)
+//     Zero instructions in hot path when disabled; 100% read-only shadow state when enabled.
+// ============================================================================
+
+typedef struct {
+    uint32_t  epoch;
+    uint32_t *shadow_diag_end;
+    uint32_t *max_reach;
+    uint8_t  *reach_owner_cnt;
+    uint32_t *w64_reach;
+    uint8_t  *w64_owner_cnt;
+    uint32_t *w128_reach;
+    uint8_t  *w128_owner_cnt;
+
+    uint64_t  total_hits;
+    uint64_t  skipped_by_diag;
+    uint64_t  evaluated_hits;
+
+    uint64_t  n1_bidir;
+    uint64_t  n1_backward;
+    uint64_t  n1_w64_bidir;
+    uint64_t  n1_w128_bidir;
+
+    uint64_t  right_ge_hsp;
+    uint64_t  vnni64_rejected;
+    uint64_t  short_maxleft_rejected;
+    uint64_t  exact_left_entered;
+    uint64_t  exact_left_past32;
+    uint64_t  exact_left_past64;
+    uint64_t  unclipped_ub_cands;
+
+    uint64_t  emitted_hsps;
+    uint64_t  emitted_hsps_clamped_by_diag;
+    uint64_t  unclipped_would_be_hsps;
+
+    uint64_t  need_left_hist[5]; // [0]: <=0, [1]: 1..500, [2]: 501..1000, [3]: 1001..1500, [4]: >1500
+} CliG0StatsTls;
+
+static int           g_cli_stats_checked = 0;
+static int           g_cli_stats_on      = 0;
+static CliG0StatsTls g_cli_stats_tls[CLI_MAX_THREADS];
+
+static inline int cli_stats_enabled(void) {
+    if (__builtin_expect(!g_cli_stats_checked, 0)) {
+        const char *e = getenv("RABBITLASTZ_STATS");
+        g_cli_stats_on = (e != NULL && e[0] == '1');
+        g_cli_stats_checked = 1;
+    }
+    return g_cli_stats_on;
+}
+
 static inline double cli_now_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1078,6 +1130,15 @@ static int parse_seed_masks_and_ranks(
 }
 
 int fast_lastz_cli_can_accelerate(const control *p, const seq *target, const seq *query, int has_debug_or_stats) {
+    static int g_force_stock_checked = 0;
+    static int g_force_stock_on      = 0;
+    if (__builtin_expect(!g_force_stock_checked, 0)) {
+        const char *e = getenv("RC_LASTZ_FORCE_STOCK_REF");
+        g_force_stock_on = (e != NULL && e[0] == '1');
+        g_force_stock_checked = 1;
+    }
+    if (__builtin_expect(g_force_stock_on, 0)) return 0;
+    (void)cli_stats_enabled();
     if (has_debug_or_stats) return 0;
     if (!p || !target || !target->v) return 0;
     if (p->inferScores || p->capsule != NULL || p->writeCapsule || p->anchorsFile != NULL) return 0;
@@ -2816,6 +2877,353 @@ static inline uint8_t cli_tcls4_scalar(const u8 * restrict t_cls4, uint32_t idx)
     return (uint8_t)((((uint32_t)t_cls4[idx >> 1] >> ((idx & 1u) << 2)) & 0x0Fu) << 3);
 }
 
+static __attribute__((noinline)) void cli_stats_reset_tls_epoch(CliG0StatsTls *st, uint32_t ep) {
+    if (!st->shadow_diag_end) {
+        st->shadow_diag_end = (uint32_t *)calloc(CLI_DIAG_HASH_SIZE, sizeof(uint32_t));
+        st->max_reach       = (uint32_t *)calloc(CLI_DIAG_HASH_SIZE, sizeof(uint32_t));
+        st->reach_owner_cnt = (uint8_t  *)calloc(CLI_DIAG_HASH_SIZE, sizeof(uint8_t));
+        st->w64_reach       = (uint32_t *)calloc(CLI_DIAG_HASH_SIZE, sizeof(uint32_t));
+        st->w64_owner_cnt   = (uint8_t  *)calloc(CLI_DIAG_HASH_SIZE, sizeof(uint8_t));
+        st->w128_reach      = (uint32_t *)calloc(CLI_DIAG_HASH_SIZE, sizeof(uint32_t));
+        st->w128_owner_cnt  = (uint8_t  *)calloc(CLI_DIAG_HASH_SIZE, sizeof(uint8_t));
+    } else {
+        memset(st->shadow_diag_end, 0, CLI_DIAG_HASH_SIZE * sizeof(uint32_t));
+        memset(st->max_reach,       0, CLI_DIAG_HASH_SIZE * sizeof(uint32_t));
+        memset(st->reach_owner_cnt, 0, CLI_DIAG_HASH_SIZE * sizeof(uint8_t));
+        memset(st->w64_reach,       0, CLI_DIAG_HASH_SIZE * sizeof(uint32_t));
+        memset(st->w64_owner_cnt,   0, CLI_DIAG_HASH_SIZE * sizeof(uint8_t));
+        memset(st->w128_reach,      0, CLI_DIAG_HASH_SIZE * sizeof(uint32_t));
+        memset(st->w128_owner_cnt,  0, CLI_DIAG_HASH_SIZE * sizeof(uint8_t));
+    }
+    st->epoch = ep;
+}
+
+static inline int cli_stats_vnni64_ub_scalar(
+    const u8 * restrict t_cls, uint32_t pos1,
+    const u8 * restrict q_cls, uint32_t pos2,
+    const int8_t * restrict msub8,
+    score xDrop, int32_t max_3sub,
+    int32_t *out_ub
+) {
+    if (!t_cls || !q_cls) return 0;
+    int32_t blk[16];
+    for (uint32_t b = 0; b < 16u; b++) {
+        int32_t s4 = 0;
+        for (uint32_t j = 0; j < 4u; j++) {
+            uint32_t off = (b << 2) + j + 1u; // reverse blocks: b=0 covers [pos-4..pos-1]
+            int8_t sv = msub8[cli_tcls4_scalar(t_cls, pos1 - off) | q_cls[pos2 - off]];
+            if (sv == (int8_t)-128) return 0;
+            s4 += (int32_t)sv;
+        }
+        blk[b] = s4;
+    }
+    int32_t run = 0, lb = 0;
+    for (uint32_t b = 0; b < 16u; b++) {
+        run += blk[b];
+        if (run > lb) lb = run;
+        if (run < lb - (int32_t)xDrop) {
+            *out_ub = lb + max_3sub;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) void cli_stats_observe_hits(
+    int tid, uint32_t ep, uint32_t seed_len,
+    const hitprocinfo *hp, int32_t max_sub, int xdrop8_safe, const int8_t * restrict msub8,
+    const u8 * restrict t_v, const u8 * restrict t_cls, uint32_t t_len,
+    const u8 * restrict q_v, const u8 * restrict q_cls, uint32_t q_len,
+    uint32_t pos2_base, const CliPackedHit * restrict sorted, uint32_t n_hits
+) {
+    if (n_hits == 0u || tid < 0 || tid >= CLI_MAX_THREADS) return;
+    CliG0StatsTls *st = &g_cli_stats_tls[tid];
+    if (st->epoch != ep) cli_stats_reset_tls_epoch(st, ep);
+
+    const score xDrop = hp->xDrop;
+    const score hsp_s = hp->hspThreshold.s;
+    const scorerow *sub = hp->scoring->sub;
+    const int32_t max_3sub = 3 * max_sub;
+
+    for (uint32_t h = 0; h < n_hits; h++) {
+        uint32_t pos1  = sorted[h].pos1;
+        uint32_t pos2  = pos2_base + (sorted[h].key >> 4);
+        int32_t  diag  = (int32_t)pos1 - (int32_t)pos2;
+        uint32_t hDiag = ((uint32_t)diag) & CLI_DIAG_HASH_MASK;
+
+        st->total_hits++;
+
+        int32_t  rlim       = (int32_t)q_len + diag;
+        uint32_t stop_r_pos = ((int32_t)t_len <= rlim) ? t_len : (uint32_t)rlim;
+        uint32_t max_right  = stop_r_pos - pos1;
+
+        // 1. Order-independent exact right scan (Lemma A)
+        score rightScore = 0, rrun = 0;
+        uint32_t rightLen = 0;
+        const u8 *rs1 = t_v + pos1, *rs2 = q_v + pos2, *rs1_end = t_v + stop_r_pos;
+        while (rs1 < rs1_end && rrun >= rightScore - xDrop) {
+            rrun += sub[*rs1++][*rs2++];
+            if (rrun > rightScore) {
+                rightScore = rrun;
+                rightLen   = (uint32_t)(rs1 - (t_v + pos1));
+            }
+        }
+        uint32_t rightScanned = (uint32_t)(rs1 - (t_v + pos1));
+
+        // 2. Exact bidirectional N1 interaction count in hDiag bucket
+        uint32_t reach = pos2 + rightScanned + seed_len;
+        if (pos2 < st->max_reach[hDiag]) {
+            st->n1_backward++;
+            st->n1_bidir += 1ULL + (uint64_t)(1u - st->reach_owner_cnt[hDiag]);
+            st->reach_owner_cnt[hDiag] = 1u;
+            if (reach > st->max_reach[hDiag]) st->max_reach[hDiag] = reach;
+        } else {
+            st->max_reach[hDiag]       = reach;
+            st->reach_owner_cnt[hDiag] = 0u;
+        }
+
+        uint32_t r64 = pos2 + 64u;
+        if (pos2 < st->w64_reach[hDiag]) {
+            st->n1_w64_bidir += 1ULL + (uint64_t)(1u - st->w64_owner_cnt[hDiag]);
+            st->w64_owner_cnt[hDiag] = 1u;
+            if (r64 > st->w64_reach[hDiag]) st->w64_reach[hDiag] = r64;
+        } else {
+            st->w64_reach[hDiag]     = r64;
+            st->w64_owner_cnt[hDiag] = 0u;
+        }
+
+        uint32_t r128 = pos2 + 128u;
+        if (pos2 < st->w128_reach[hDiag]) {
+            st->n1_w128_bidir += 1ULL + (uint64_t)(1u - st->w128_owner_cnt[hDiag]);
+            st->w128_owner_cnt[hDiag] = 1u;
+            if (r128 > st->w128_reach[hDiag]) st->w128_reach[hDiag] = r128;
+        } else {
+            st->w128_reach[hDiag]     = r128;
+            st->w128_owner_cnt[hDiag] = 0u;
+        }
+
+        // 3. Unclipped left upper-bound & unclipped HSP yield (for P2 Corollary & N3 diag_tab dependency)
+        score need_left = hsp_s - rightScore;
+        uint32_t unclip_stop_l = (diag > 0) ? (uint32_t)diag : 0u; // pos2 >= 0 => p1 >= max(0, diag)
+        uint32_t unclip_max_left = pos1 - unclip_stop_l;
+        int unclip_pass_ub = 1;
+        if (need_left > 0) {
+            if (max_right >= 32u && unclip_max_left >= 64u && xdrop8_safe) {
+                int32_t ub_u = 0;
+                if (cli_stats_vnni64_ub_scalar(t_cls, pos1, q_cls, pos2, msub8, xDrop, max_3sub, &ub_u) &&
+                    ub_u < (int32_t)need_left) {
+                    unclip_pass_ub = 0;
+                }
+            } else if ((int64_t)unclip_max_left * (int64_t)max_sub < (int64_t)need_left) {
+                unclip_pass_ub = 0;
+            }
+        }
+        score unclip_lscore = 0;
+        uint32_t unclip_llen = 0;
+        int unclip_have_exact = 0;
+        if (unclip_pass_ub) {
+            st->unclipped_ub_cands++;
+            score lrun = 0;
+            const u8 *ls1 = t_v + pos1, *ls2 = q_v + pos2, *ls_stop = t_v + unclip_stop_l;
+            while (ls1 > ls_stop && lrun >= unclip_lscore - xDrop) {
+                lrun += sub[*--ls1][*--ls2];
+                if (lrun > unclip_lscore) {
+                    unclip_lscore = lrun;
+                    unclip_llen   = (uint32_t)((t_v + pos1) - ls1);
+                }
+            }
+            unclip_have_exact = 1;
+            score usim = unclip_lscore + rightScore;
+            if (usim >= hsp_s) {
+                int uok = 1;
+                if (hp->entropicHsp && usim >= hp->hspZeroThreshold && usim <= 3 * hsp_s) {
+                    uint32_t uhp1 = pos1 + rightLen, uhp2 = (uint32_t)((int32_t)uhp1 - diag);
+                    uint32_t uhln = unclip_llen + rightLen;
+                    double q = entropy((u8 *)(t_v + uhp1 - uhln), (u8 *)(q_v + uhp2 - uhln), (int)uhln);
+                    if ((score)(usim * q) < hsp_s) uok = 0;
+                }
+                if (uok) st->unclipped_would_be_hsps++;
+            }
+        }
+
+        // 4. Exact v5 diag_tab state machine + N2 + N3
+        uint32_t oldDiagEnd = st->shadow_diag_end[hDiag];
+        if (oldDiagEnd > pos2 - seed_len) {
+            st->skipped_by_diag++;
+            continue;
+        }
+        st->evaluated_hits++;
+
+        uint32_t extent = pos2 + rightScanned;
+        if (extent > oldDiagEnd) st->shadow_diag_end[hDiag] = extent;
+
+        int32_t  block2     = (int32_t)oldDiagEnd;
+        uint32_t stop_l_pos = (block2 + diag > 0) ? (uint32_t)(block2 + diag) : 0u;
+        uint32_t max_left   = pos1 - stop_l_pos;
+
+        if (need_left <= 0)         st->need_left_hist[0]++;
+        else if (need_left <= 500)  st->need_left_hist[1]++;
+        else if (need_left <= 1000) st->need_left_hist[2]++;
+        else if (need_left <= 1500) st->need_left_hist[3]++;
+        else                        st->need_left_hist[4]++;
+
+        if (need_left <= 0) {
+            st->right_ge_hsp++;
+        } else if (max_right >= 32u && max_left >= 64u) {
+            if (xdrop8_safe) {
+                int32_t vub = 0;
+                if (cli_stats_vnni64_ub_scalar(t_cls, pos1, q_cls, pos2, msub8, xDrop, max_3sub, &vub) &&
+                    vub < (int32_t)need_left) {
+                    st->vnni64_rejected++;
+                    continue;
+                }
+            }
+            st->exact_left_entered++;
+        } else {
+            if ((int64_t)max_left * (int64_t)max_sub < (int64_t)need_left) {
+                st->short_maxleft_rejected++;
+                continue;
+            }
+            st->exact_left_entered++;
+        }
+
+        // Exact clipped left scan up to stop_l_pos
+        score clip_lscore = 0, clrun = 0;
+        uint32_t clip_llen = 0, first_pass_sc = 0;
+        const u8 *cs1 = t_v + pos1, *cs2 = q_v + pos2, *cs_stop = t_v + stop_l_pos;
+        while (cs1 > cs_stop && clrun >= clip_lscore - xDrop) {
+            clrun += sub[*--cs1][*--cs2];
+            if (clrun > clip_lscore) {
+                clip_lscore = clrun;
+                clip_llen   = (uint32_t)((t_v + pos1) - cs1);
+                if (first_pass_sc == 0u && need_left > 0 && clip_lscore >= need_left) {
+                    first_pass_sc = clip_llen;
+                }
+            }
+        }
+        uint32_t lscanned = (uint32_t)((t_v + pos1) - cs1);
+        uint32_t simd_sc  = (first_pass_sc > 0u) ? first_pass_sc : lscanned;
+        if (need_left > 0 && max_right >= 32u && max_left >= 64u) {
+            if (simd_sc > 32u) st->exact_left_past32++;
+            if (simd_sc > 64u) st->exact_left_past64++;
+        }
+
+        score csim = clip_lscore + rightScore;
+        if (csim >= hsp_s) {
+            int cok = 1;
+            if (hp->entropicHsp && csim >= hp->hspZeroThreshold && csim <= 3 * hsp_s) {
+                uint32_t chp1 = pos1 + rightLen, chp2 = (uint32_t)((int32_t)chp1 - diag);
+                uint32_t chln = clip_llen + rightLen;
+                double q = entropy((u8 *)(t_v + chp1 - chln), (u8 *)(q_v + chp2 - chln), (int)chln);
+                if ((score)(csim * q) < hsp_s) cok = 0;
+            }
+            if (cok) {
+                st->emitted_hsps++;
+                if (!unclip_have_exact) {
+                    score lrun = 0;
+                    const u8 *ls1 = t_v + pos1, *ls2 = q_v + pos2, *ls_stop = t_v + unclip_stop_l;
+                    while (ls1 > ls_stop && lrun >= unclip_lscore - xDrop) {
+                        lrun += sub[*--ls1][*--ls2];
+                        if (lrun > unclip_lscore) {
+                            unclip_lscore = lrun;
+                            unclip_llen   = (uint32_t)((t_v + pos1) - ls1);
+                        }
+                    }
+                }
+                if (clip_llen != unclip_llen || clip_lscore != unclip_lscore) {
+                    st->emitted_hsps_clamped_by_diag++;
+                }
+            }
+        }
+    }
+}
+
+__attribute__((destructor))
+static void cli_stats_report_dtor(void) {
+    if (!g_cli_stats_on) return;
+    g_cli_stats_on = 0;
+    CliG0StatsTls tot;
+    memset(&tot, 0, sizeof(tot));
+    for (int t = 0; t < CLI_MAX_THREADS; t++) {
+        CliG0StatsTls *s = &g_cli_stats_tls[t];
+        tot.total_hits                   += s->total_hits;
+        tot.skipped_by_diag              += s->skipped_by_diag;
+        tot.evaluated_hits               += s->evaluated_hits;
+        tot.n1_bidir                     += s->n1_bidir;
+        tot.n1_backward                  += s->n1_backward;
+        tot.n1_w64_bidir                 += s->n1_w64_bidir;
+        tot.n1_w128_bidir                += s->n1_w128_bidir;
+        tot.right_ge_hsp                 += s->right_ge_hsp;
+        tot.vnni64_rejected              += s->vnni64_rejected;
+        tot.short_maxleft_rejected       += s->short_maxleft_rejected;
+        tot.exact_left_entered           += s->exact_left_entered;
+        tot.exact_left_past32            += s->exact_left_past32;
+        tot.exact_left_past64            += s->exact_left_past64;
+        tot.unclipped_ub_cands           += s->unclipped_ub_cands;
+        tot.emitted_hsps                 += s->emitted_hsps;
+        tot.emitted_hsps_clamped_by_diag += s->emitted_hsps_clamped_by_diag;
+        tot.unclipped_would_be_hsps      += s->unclipped_would_be_hsps;
+        for (int b = 0; b < 5; b++) tot.need_left_hist[b] += s->need_left_hist[b];
+        free(s->shadow_diag_end); s->shadow_diag_end = NULL;
+        free(s->max_reach);       s->max_reach       = NULL;
+        free(s->reach_owner_cnt); s->reach_owner_cnt = NULL;
+        free(s->w64_reach);       s->w64_reach       = NULL;
+        free(s->w64_owner_cnt);   s->w64_owner_cnt   = NULL;
+        free(s->w128_reach);      s->w128_reach      = NULL;
+        free(s->w128_owner_cnt);  s->w128_owner_cnt  = NULL;
+        s->epoch = 0;
+    }
+    double denom = (tot.total_hits > 0ULL) ? (double)tot.total_hits : 1.0;
+    double evald = (tot.evaluated_hits > 0ULL) ? (double)tot.evaluated_hits : 1.0;
+    double hspd  = (tot.emitted_hsps > 0ULL) ? (double)tot.emitted_hsps : 1.0;
+    double uhspd = (tot.unclipped_would_be_hsps > 0ULL) ? (double)tot.unclipped_would_be_hsps : 1.0;
+    uint64_t n2_num = tot.right_ge_hsp + tot.exact_left_entered;
+    uint64_t diag_suppressed = (tot.unclipped_would_be_hsps >= tot.emitted_hsps)
+                               ? (tot.unclipped_would_be_hsps - tot.emitted_hsps) : 0ULL;
+    fprintf(stderr,
+        "[M::rabbitlastz_g0_stats] {"
+        "\"total_hits\":%llu,"
+        "\"skipped_by_diag\":%llu,"
+        "\"evaluated_hits\":%llu,"
+        "\"N1_interact_bidir\":%llu,\"N1_rate\":%.8f,"
+        "\"N1_interact_backward\":%llu,\"N1_backward_rate\":%.8f,"
+        "\"N1_w64_bidir\":%llu,\"N1_w64_rate\":%.8f,"
+        "\"N1_w128_bidir\":%llu,\"N1_w128_rate\":%.8f,"
+        "\"N2_cand_hits\":%llu,\"N2_rate_of_total\":%.8f,\"N2_rate_of_eval\":%.8f,"
+        "\"right_ge_hsp\":%llu,\"vnni64_rejected\":%llu,\"short_maxleft_rejected\":%llu,"
+        "\"exact_left_entered\":%llu,\"exact_left_past32\":%llu,\"exact_left_past64\":%llu,"
+        "\"unclipped_ub_cands\":%llu,\"unclipped_ub_rate\":%.8f,"
+        "\"N3_emitted_hsps\":%llu,\"N3_rate\":%.10f,"
+        "\"N3_clamped_by_diag\":%llu,\"N3_clamped_frac_of_hsps\":%.8f,"
+        "\"unclipped_would_be_hsps\":%llu,\"diag_suppressed_hsps\":%llu,\"N3_diag_dedup_frac\":%.8f,"
+        "\"need_left_hist\":[%llu,%llu,%llu,%llu,%llu]"
+        "}\n",
+        (unsigned long long)tot.total_hits,
+        (unsigned long long)tot.skipped_by_diag,
+        (unsigned long long)tot.evaluated_hits,
+        (unsigned long long)tot.n1_bidir, (double)tot.n1_bidir / denom,
+        (unsigned long long)tot.n1_backward, (double)tot.n1_backward / denom,
+        (unsigned long long)tot.n1_w64_bidir, (double)tot.n1_w64_bidir / denom,
+        (unsigned long long)tot.n1_w128_bidir, (double)tot.n1_w128_bidir / denom,
+        (unsigned long long)n2_num, (double)n2_num / denom, (double)n2_num / evald,
+        (unsigned long long)tot.right_ge_hsp,
+        (unsigned long long)tot.vnni64_rejected,
+        (unsigned long long)tot.short_maxleft_rejected,
+        (unsigned long long)tot.exact_left_entered,
+        (unsigned long long)tot.exact_left_past32,
+        (unsigned long long)tot.exact_left_past64,
+        (unsigned long long)tot.unclipped_ub_cands, (double)tot.unclipped_ub_cands / denom,
+        (unsigned long long)tot.emitted_hsps, (double)tot.emitted_hsps / denom,
+        (unsigned long long)tot.emitted_hsps_clamped_by_diag, (double)tot.emitted_hsps_clamped_by_diag / hspd,
+        (unsigned long long)tot.unclipped_would_be_hsps,
+        (unsigned long long)diag_suppressed, (double)diag_suppressed / uhspd,
+        (unsigned long long)tot.need_left_hist[0],
+        (unsigned long long)tot.need_left_hist[1],
+        (unsigned long long)tot.need_left_hist[2],
+        (unsigned long long)tot.need_left_hist[3],
+        (unsigned long long)tot.need_left_hist[4]);
+}
+
 #if defined(__AVX512BW__) && defined(__AVX512VBMI__)
 static inline __m512i cli_load_tcls64_4b(
     const u8 * restrict t_cls4, uint32_t p,
@@ -3593,6 +4001,10 @@ static inline void cli_flush_stream_hits(
     if (n_hits == 0u) return;
     const int prof = g_cli_prof_on;
     if (__builtin_expect(prof, 0)) g_prof_raw_hits += n_hits;
+    if (__builtin_expect(g_cli_stats_on, 0)) {
+        cli_stats_observe_hits(0, ctx->cur_epoch, ctx->seed_len, hp, ctx->max_sub, ctx->xdrop8_safe, ctx->msub8,
+                               t_v, t_cls, t_len, q_v, q_cls, q_len, st_base, ctx->stream_hits, n_hits);
+    }
     if (t_cls != NULL) {
         const int has_sent = (ctx->t_has_sent | ctx->q_has_sent);
         uint32_t cur_h = 0;
@@ -5429,6 +5841,10 @@ static void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
                                 sub_sorted = ha;
                             }
                         }
+                        if (__builtin_expect(g_cli_stats_on, 0)) {
+                            cli_stats_observe_hits(tid, ctx->cur_epoch, seed_len, sh->hp, ctx->max_sub, ctx->xdrop8_safe, ctx->msub8,
+                                                   sh->t_v, sh->t_cls, sh->t_len, q_v, sh->q_cls, q_len, p2_base, sub_sorted, b_len);
+                        }
                         uint32_t cur_h = 0;
                         while (cur_h < b_len) {
                             uint32_t nc = cli_run_xdrop_batch_leaf(
@@ -5564,6 +5980,10 @@ static void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
 
             // Pass B: L1-resident chronological diag_tab state machine (ZERO random t_cls loads for 99.85% of hits!)
             if (tot_in > 0u) {
+                if (__builtin_expect(g_cli_stats_on, 0)) {
+                    cli_stats_observe_hits(tid, ctx->cur_epoch, seed_len, sh->hp, ctx->max_sub, ctx->xdrop8_safe, ctx->msub8,
+                                           sh->t_v, sh->t_cls, sh->t_len, q_v, sh->q_cls, q_len, p2_base, sorted, tot_in);
+                }
                 uint64_t * restrict diag_tab = ctx->diag_tab;
                 const uint32_t ep = ctx->cur_epoch;
                 const uint16_t * restrict xres = sh->w_xres[tid];
@@ -5606,6 +6026,10 @@ static void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
         } else
 #endif
         if (tot_in > 0u && !sub_xdrop_done) {
+            if (__builtin_expect(g_cli_stats_on, 0)) {
+                cli_stats_observe_hits(tid, ctx->cur_epoch, seed_len, sh->hp, ctx->max_sub, ctx->xdrop8_safe, ctx->msub8,
+                                       sh->t_v, sh->t_cls, sh->t_len, q_v, sh->q_cls, q_len, p2_base, sorted, tot_in);
+            }
             uint32_t cur_h = 0;
             while (cur_h < tot_in) {
                 uint32_t nc = cli_run_xdrop_batch_leaf(
@@ -6154,6 +6578,11 @@ static inline void cli_process_single_hit(
     uint32_t pos1, uint32_t pos2,
     hitprocinfo *hp
 ) {
+    if (__builtin_expect(g_cli_stats_on, 0)) {
+        CliPackedHit one = { 0u, pos1 };
+        cli_stats_observe_hits(0, ctx->cur_epoch, ctx->seed_len, hp, ctx->max_sub, ctx->xdrop8_safe, ctx->msub8,
+                               t_v, t_cls, t_len, q_v, q_cls, q_len, pos2, &one, 1u);
+    }
     if (t_cls != NULL) {
         CliPackedHit ph = { 0u, pos1 };
         uint32_t cur = 0;
@@ -6518,6 +6947,10 @@ static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *
             uint32_t max_key = ((tile_end - pos2_base) << 4) | 15u;
             CliPackedHit *sorted = cli_radix_sort_hits(ctx->hits_a, ctx->hits_b, n_hits, max_key);
 
+            if (__builtin_expect(g_cli_stats_on, 0)) {
+                cli_stats_observe_hits(0, ctx->cur_epoch, ctx->seed_len, hp, ctx->max_sub, ctx->xdrop8_safe, ctx->msub8,
+                                       target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, pos2_base, sorted, n_hits);
+            }
             if (t_cls != NULL) {
                 const int has_sent = (ctx->t_has_sent | ctx->q_has_sent);
                 uint32_t cur_h = 0;
@@ -6816,6 +7249,7 @@ void fast_lastz_cli_search_strand(seq *target, seq *query, control *p, void *hit
 
 void fast_lastz_cli_cleanup(void) {
     cli_prof_report_dtor();
+    cli_stats_report_dtor();
     FastCliEngine *ctx = &g_cli;
     ctx->batch_active_slot = -1;
     cli_destroy_mt_pool(ctx);
