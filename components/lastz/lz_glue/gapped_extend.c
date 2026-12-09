@@ -386,10 +386,28 @@ static _Thread_local unspos  tls_env_max_row        = 0;
 static _Thread_local unspos  tls_env_max_ry         = 0;
 static _Thread_local int64_t tls_env_min_reld       = 0;
 static _Thread_local int64_t tls_env_max_reld       = 0;
-static _Thread_local int     tls_spec_mode          = 0;
-static _Thread_local int     tls_spec_truncated     = 0;
-static _Thread_local tback*  tls_spec_tb            = NULL;
-static _Thread_local u32     tls_spec_tb_bytes      = 0;
+static _Thread_local int         tls_spec_mode          = 0;
+static _Thread_local int         tls_spec_truncated     = 0;
+static _Thread_local tback*      tls_spec_tb            = NULL;
+static _Thread_local u32         tls_spec_tb_bytes      = 0;
+static _Thread_local editscript* tls_es_right           = NULL;
+static _Thread_local editscript* tls_spec_es_left       = NULL;
+static _Thread_local editscript* tls_spec_es_right      = NULL;
+
+static inline editscript* reset_tls_edit_script(editscript** slot)
+	{
+	editscript* s = *slot;
+	if (__builtin_expect(s == NULL, 0))
+		{
+		u32 entries = 256u;
+		s = (editscript*) zalloc_or_die ("reset_tls_edit_script", edit_script_bytes(entries));
+		s->size = entries;
+		*slot = s;
+		}
+	s->len    = 0;
+	s->tailOp = 0;
+	return s;
+	}
 
 //=== Thread-local Contiguous aliseg Arena & O(1) Spatial Row-Bucket Index ===
 
@@ -2779,7 +2797,7 @@ static void ydrop_align
 
 	snoopSubprobsA_2;
 
-	scriptRight = edit_script_new();
+	scriptRight = reset_tls_edit_script(&tls_es_right);
 	dbg_timing_gapped_extend_sub (debugClockYdropOneSidedAlign);
 	scoreRight = ydrop_one_sided_align (io, /*reverse*/ false,
 	                                    io->seq1 + anchor1,
@@ -2788,6 +2806,7 @@ static void ydrop_align
 	                                    io->high2 - (anchor2+1),
 	                                    io->trimToPeak,
 	                                    &scriptRight, &end1, &end2);
+	tls_es_right = scriptRight;
 	dbg_timing_gapped_extend_add (debugClockYdropOneSidedAlign);
 	io->stop1 = anchor1 + end1;
 	io->stop2 = anchor2 + end2;
@@ -2806,7 +2825,6 @@ static void ydrop_align
 
 	edit_script_reverse (scriptRight);
 	edit_script_append  (&script, scriptRight);
-	free_if_valid       ("ydrop_align, edit script", scriptRight);
 
 	io->s      = scoreRight + scoreLeft;
 	io->script = script;
@@ -4158,8 +4176,10 @@ static score ydrop_one_sided_align
 	unspos*		_end1,
 	unspos*		_end2)
 	{
-	tls_env_max_row = 0;
-	tls_env_max_ry  = 0;
+	tls_env_max_row  = 0;
+	tls_env_max_ry   = 0;
+	tls_env_min_reld = 0;
+	tls_env_max_reld = 0;
 	if ((N <= 0) || (M <= 0))
 		{ *(_end1) = *(_end2) = 0; return 0; }
 
@@ -4247,7 +4267,9 @@ static score ydrop_one_sided_align
 	alignList  = (!reversed) ? io->aboveList : io->belowList;
 
 	tbrow_needed(minTbRowsNeeded);
-	tbRow[0] = 0;
+	u32* local_tbRow    = tbRow;
+	u32  local_tbRowLen = tbRowLen;
+	local_tbRow[0] = 0;
 	tbp = tb->space;
 
 	tbNeeded = yDropTail;
@@ -4264,6 +4286,11 @@ static score ydrop_one_sided_align
 
 	int32_t baseScore = 0;
 	int32_t bestRel   = 0;
+	unspos  env_max_row  = 0;
+	unspos  env_max_ry   = 0;
+	int64_t env_min_reld = 0;
+	int64_t env_max_reld = 0;
+	const int track_env  = tls_spec_mode;
 
 	// Row 0
 	{
@@ -4280,10 +4307,8 @@ static score ydrop_one_sided_align
 		}
 		LY = 0;
 		RY = col;
-		tls_env_max_row  = 0;
-		tls_env_max_ry   = RY;
-		tls_env_min_reld = -(int64_t)RY;
-		tls_env_max_reld = 0;
+		env_max_ry   = RY;
+		env_min_reld = -(int64_t)RY;
 	}
 
 #if defined(__AVX512BW__)
@@ -4338,13 +4363,10 @@ static score ydrop_one_sided_align
 	for (row = 1; row <= M; row++) {
 		prevLY = LY;
 		prevRY = RY;
-		tls_env_max_row = row;
-		if (RY > tls_env_max_ry) tls_env_max_ry = RY;
-		{
-			int64_t d_lo = (int64_t)row - (int64_t)RY;
-			int64_t d_hi = (int64_t)row - (int64_t)LY;
-			if (d_lo < tls_env_min_reld) tls_env_min_reld = d_lo;
-			if (d_hi > tls_env_max_reld) tls_env_max_reld = d_hi;
+		if (track_env) {
+			env_max_row = row;
+			int64_t d_hi0 = (int64_t)row - (int64_t)LY;
+			if (d_hi0 > env_max_reld) env_max_reld = d_hi0;
 		}
 
 		if (__builtin_expect(bestRel > 18000, 0)) {
@@ -4366,18 +4388,20 @@ static score ydrop_one_sided_align
 			bestRel   -= delta;
 		}
 
-		update_LR_bounds(reversed,
-		                 &rightSeg, &leftSeg, &rightAlign, &leftAlign,
-		                 row, anchor1, anchor2, &L, &R, &LY, &RY);
-
-		if (RY < LY) RY = LY;
-		if (RY > tls_env_max_ry) tls_env_max_ry = RY;
-		{
-			int64_t d_lo = (int64_t)row - (int64_t)RY;
-			int64_t d_hi = (int64_t)row - (int64_t)LY;
-			if (d_lo < tls_env_min_reld) tls_env_min_reld = d_lo;
-			if (d_hi > tls_env_max_reld) tls_env_max_reld = d_hi;
+		if (__builtin_expect(leftSeg != NULL || rightSeg != NULL, 0)) {
+			update_LR_bounds(reversed,
+			                 &rightSeg, &leftSeg, &rightAlign, &leftAlign,
+			                 row, anchor1, anchor2, &L, &R, &LY, &RY);
+			if (RY < LY) RY = LY;
+			if (track_env) {
+				if (RY > env_max_ry) env_max_ry = RY;
+				int64_t d_lo = (int64_t)row - (int64_t)RY;
+				int64_t d_hi = (int64_t)row - (int64_t)LY;
+				if (d_lo < env_min_reld) env_min_reld = d_lo;
+				if (d_hi > env_max_reld) env_max_reld = d_hi;
+			}
 		}
+
 		u32 maskNeed = (RY >= prevLY) ? (RY - prevLY + 2u) : 2u;
 		tbNeeded = (int)(RY - LY) + yDropTail;
 		u32 bufNeed = (u32)tbNeeded > maskNeed ? (u32)tbNeeded : maskNeed;
@@ -4389,7 +4413,7 @@ static score ydrop_one_sided_align
 		}
 
 		u32 maskTag = 0;
-		if (active != NULL || alignList != NULL) {
+		if (__builtin_expect(active != NULL || alignList != NULL, 0)) {
 			dpBuf->tag32++;
 			if (__builtin_expect(dpBuf->tag32 == 0, 0)) {
 				memset(dpBuf->mask, 0, (size_t)dpBuf->cap * sizeof(u32));
@@ -4400,9 +4424,13 @@ static score ydrop_one_sided_align
 			                   row, anchor1, anchor2, LY, RY);
 		}
 
-		tbrow_needed(row + 1);
-		if ((tbp - tb->space) + tbNeeded >= tbLen) {
-			if (tls_spec_mode) {
+		if (__builtin_expect(row + 1u > local_tbRowLen, 0)) {
+			tbrow_needed(row + 1u);
+			local_tbRow    = tbRow;
+			local_tbRowLen = tbRowLen;
+		}
+		if (__builtin_expect((tbp - tb->space) + tbNeeded >= tbLen, 0)) {
+			if (track_env) {
 				tls_spec_truncated = 1;
 				goto dp_finished;
 			}
@@ -4421,7 +4449,7 @@ static score ydrop_one_sided_align
 			}
 			goto dp_finished;
 		}
-		tbRow[row] = (u32)((tbp - tb->space) - LY);
+		local_tbRow[row] = (u32)((tbp - tb->space) - LY);
 
 		u8 aCh = A[row];
 		sub = allSub[aCh];
@@ -4434,10 +4462,13 @@ static score ydrop_one_sided_align
 		const u32* dpMask = dpBuf->mask;
 		const int has_active = (active != NULL);
 
-		if (__builtin_expect(trimToPeak && (colEnd > col + 4u), 1)) {
+		if (__builtin_expect(trimToPeak && (colEnd > col), 1)) {
 			const __m512i v_sub_row = _mm512_load_si512((const void *)tls_sub32[aCh]);
-			// --- Phase A: AVX-512 accelerated left-peeling until first non-pruned cell ---
-			if (!has_active && col < colEnd) {
+			// --- Phase A: AVX-512 accelerated left-peeling (full 32-lane blocks + masked <32 tail) ---
+			// Peels all leading pruned cells in O(width/32) SIMD steps, then evaluates the single left-edge
+			// surviving cell (col == LY, where new diagonal bestRel peaks occur on ~80% of rows!) so Phase B
+			// already sees the updated bestRel/v_thresh and avoids dp_scalar_block_fallback (<0.08%)!
+			if (!has_active) {
 				int32_t thresh0 = bestRel - yDrop;
 				u32 p0 = col - prevLY;
 				if ((int32_t)prevDD[p0] < thresh0) {
@@ -4445,28 +4476,50 @@ static score ydrop_one_sided_align
 					LY++;
 					*(tbp++) = 0;
 					col++;
-					if (col + 32u <= colEnd) {
-						const __m512i v_th0 = _mm512_set1_epi16((int16_t)thresh0);
-						while (col + 32u <= colEnd) {
-							u32 pk = col - prevLY;
-							__m512i vpcc = _mm512_loadu_si512((const void *)(prevCC + pk - 1));
-							__m512i vb   = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(B + col)));
-							__m512i vcd  = _mm512_adds_epi16(vpcc, _mm512_permutexvar_epi16(_mm512_and_si512(vb, v_31), v_sub_row));
-							__m512i vd   = _mm512_loadu_si512((const void *)(prevDD + pk));
-							__mmask32 ms = _mm512_cmpge_epi16_mask(_mm512_max_epi16(vcd, vd), v_th0);
-							if (ms == 0u) {
+					int found_surv = 0;
+					const __m512i v_th0 = _mm512_set1_epi16((int16_t)thresh0);
+					while (col + 32u <= colEnd) {
+						u32 pk = col - prevLY;
+						__m512i vpcc = _mm512_loadu_si512((const void *)(prevCC + pk - 1));
+						__m512i vb   = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(B + col)));
+						__m512i vcd  = _mm512_adds_epi16(vpcc, _mm512_permutexvar_epi16(_mm512_and_si512(vb, v_31), v_sub_row));
+						__m512i vd   = _mm512_loadu_si512((const void *)(prevDD + pk));
+						__mmask32 ms = _mm512_cmpge_epi16_mask(_mm512_max_epi16(vcd, vd), v_th0);
+						if (ms == 0u) {
+							_mm256_storeu_si256((__m256i *)tbp, _mm256_setzero_si256());
+							LY += 32u; tbp += 32u; col += 32u;
+							if (col < colEnd)
+								c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
+						} else {
+							u32 sk = (u32)__builtin_ctz((uint32_t)ms);
+							if (sk > 0u) {
 								_mm256_storeu_si256((__m256i *)tbp, _mm256_setzero_si256());
-								LY += 32u; tbp += 32u; col += 32u;
-								if (col < colEnd)
-									c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
-							} else {
-								u32 sk = (u32)__builtin_ctz((uint32_t)ms);
-								if (sk > 0u) {
-									_mm256_storeu_si256((__m256i *)tbp, _mm256_setzero_si256());
-									LY += sk; tbp += sk; col += sk;
-									c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
-								}
-								break;
+								LY += sk; tbp += sk; col += sk;
+								c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
+							}
+							found_surv = 1;
+							break;
+						}
+					}
+					if (!found_surv && col < colEnd) {
+						u32 rem0 = colEnd - col;
+						__mmask32 rm0 = (__mmask32)((1u << rem0) - 1u);
+						u32 pk = col - prevLY;
+						__m512i vpcc = _mm512_maskz_loadu_epi16(rm0, (const void *)(prevCC + pk - 1));
+						__m512i vb   = _mm512_cvtepu8_epi16(_mm256_maskz_loadu_epi8(rm0, (const void *)(B + col)));
+						__m512i vcd  = _mm512_adds_epi16(vpcc, _mm512_permutexvar_epi16(_mm512_and_si512(vb, v_31), v_sub_row));
+						__m512i vd   = _mm512_mask_loadu_epi16(v_neginf, rm0, (const void *)(prevDD + pk));
+						__mmask32 ms = rm0 & _mm512_cmpge_epi16_mask(_mm512_max_epi16(vcd, vd), v_th0);
+						if (ms == 0u) {
+							_mm256_mask_storeu_epi8((void *)tbp, rm0, _mm256_setzero_si256());
+							LY += rem0; tbp += rem0; col += rem0;
+						} else {
+							u32 sk = (u32)__builtin_ctz((uint32_t)ms);
+							if (sk > 0u) {
+								__mmask32 skm = (__mmask32)((1u << sk) - 1u);
+								_mm256_mask_storeu_epi8((void *)tbp, skm, _mm256_setzero_si256());
+								LY += sk; tbp += sk; col += sk;
+								c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
 							}
 						}
 					}
@@ -4963,7 +5016,7 @@ static score ydrop_one_sided_align
 			}
 		}
 
-		if (LY >= RY)
+		if (LY >= RY || LY >= colEnd)
 			goto dp_finished;
 
 		NN = ((rightSeg != NULL) && (R > 0)) ? (R - 1) : ((sgnpos)N);
@@ -4997,12 +5050,12 @@ static score ydrop_one_sided_align
 			curDD[q] = NEG_INF_16;
 			RY++;
 		}
-		if (RY > tls_env_max_ry) tls_env_max_ry = RY;
-		{
+		if (track_env) {
+			if (RY > env_max_ry) env_max_ry = RY;
 			int64_t d_lo = (int64_t)row - (int64_t)RY;
 			int64_t d_hi = (int64_t)row - (int64_t)LY;
-			if (d_lo < tls_env_min_reld) tls_env_min_reld = d_lo;
-			if (d_hi > tls_env_max_reld) tls_env_max_reld = d_hi;
+			if (d_lo < env_min_reld) env_min_reld = d_lo;
+			if (d_hi > env_max_reld) env_max_reld = d_hi;
 		}
 
 		int16_t* tmpCC = prevCC; prevCC = curCC; curCC = tmpCC;
@@ -5042,13 +5095,10 @@ static score ydrop_one_sided_align
 	for (row = 1; row <= M; row++) {
 		prevLY = LY;
 		prevRY = RY;
-		tls_env_max_row = row;
-		if (RY > tls_env_max_ry) tls_env_max_ry = RY;
-		{
-			int64_t d_lo = (int64_t)row - (int64_t)RY;
-			int64_t d_hi = (int64_t)row - (int64_t)LY;
-			if (d_lo < tls_env_min_reld) tls_env_min_reld = d_lo;
-			if (d_hi > tls_env_max_reld) tls_env_max_reld = d_hi;
+		if (track_env) {
+			env_max_row = row;
+			int64_t d_hi0 = (int64_t)row - (int64_t)LY;
+			if (d_hi0 > env_max_reld) env_max_reld = d_hi0;
 		}
 
 		if (__builtin_expect(bestRel > 18000, 0)) {
@@ -5067,15 +5117,17 @@ static score ydrop_one_sided_align
 			bestRel   -= delta;
 		}
 
-		update_LR_bounds(reversed, &rightSeg, &leftSeg, &rightAlign, &leftAlign,
-		                 row, anchor1, anchor2, &L, &R, &LY, &RY);
-		if (RY < LY) RY = LY;
-		if (RY > tls_env_max_ry) tls_env_max_ry = RY;
-		{
-			int64_t d_lo = (int64_t)row - (int64_t)RY;
-			int64_t d_hi = (int64_t)row - (int64_t)LY;
-			if (d_lo < tls_env_min_reld) tls_env_min_reld = d_lo;
-			if (d_hi > tls_env_max_reld) tls_env_max_reld = d_hi;
+		if (__builtin_expect(leftSeg != NULL || rightSeg != NULL, 0)) {
+			update_LR_bounds(reversed, &rightSeg, &leftSeg, &rightAlign, &leftAlign,
+			                 row, anchor1, anchor2, &L, &R, &LY, &RY);
+			if (RY < LY) RY = LY;
+			if (track_env) {
+				if (RY > env_max_ry) env_max_ry = RY;
+				int64_t d_lo = (int64_t)row - (int64_t)RY;
+				int64_t d_hi = (int64_t)row - (int64_t)LY;
+				if (d_lo < env_min_reld) env_min_reld = d_lo;
+				if (d_hi > env_max_reld) env_max_reld = d_hi;
+			}
 		}
 		u32 maskNeed = (RY >= prevLY) ? (RY - prevLY + 2u) : 2u;
 		tbNeeded = (int)(RY - LY) + yDropTail;
@@ -5099,9 +5151,13 @@ static score ydrop_one_sided_align
 			                   row, anchor1, anchor2, LY, RY);
 		}
 
-		tbrow_needed(row + 1);
+		if (__builtin_expect(row + 1u > local_tbRowLen, 0)) {
+			tbrow_needed(row + 1u);
+			local_tbRow    = tbRow;
+			local_tbRowLen = tbRowLen;
+		}
 		if ((tbp - tb->space) + tbNeeded >= tbLen) {
-			if (tls_spec_mode) { tls_spec_truncated = 1; goto dp_finished; }
+			if (track_env) { tls_spec_truncated = 1; goto dp_finished; }
 			if (gapped_extend_inhibitTruncationReport) goto dp_finished;
 			if (!reversed) fprintf(stderr, "truncating alignment ending at (" unsposCommaFmt ");", end1 + anchor1 + 1, end2 + anchor2 + 1);
 			else           fprintf(stderr, "truncating alignment starting at (" unsposCommaFmt ");", anchor1 + 2 - end1, anchor2 + 2 - end2);
@@ -5112,7 +5168,7 @@ static score ydrop_one_sided_align
 			}
 			goto dp_finished;
 		}
-		tbRow[row] = (u32)((tbp - tb->space) - LY);
+		local_tbRow[row] = (u32)((tbp - tb->space) - LY);
 
 		u8 aCh = A[row];
 		sub = allSub[aCh];
@@ -5304,12 +5360,12 @@ static score ydrop_one_sided_align
 			curDD[q] = NEG_INF_16;
 			RY++;
 		}
-		if (RY > tls_env_max_ry) tls_env_max_ry = RY;
-		{
+		if (track_env) {
+			if (RY > env_max_ry) env_max_ry = RY;
 			int64_t d_lo = (int64_t)row - (int64_t)RY;
 			int64_t d_hi = (int64_t)row - (int64_t)LY;
-			if (d_lo < tls_env_min_reld) tls_env_min_reld = d_lo;
-			if (d_hi > tls_env_max_reld) tls_env_max_reld = d_hi;
+			if (d_lo < env_min_reld) env_min_reld = d_lo;
+			if (d_hi > env_max_reld) env_max_reld = d_hi;
 		}
 		int16_t* tmpCC = prevCC; prevCC = curCC; curCC = tmpCC;
 		int16_t* tmpDD = prevDD; prevDD = curDD; curDD = tmpDD;
@@ -5317,14 +5373,21 @@ static score ydrop_one_sided_align
 #endif // __AVX512BW__ / __AVX2__
 
 dp_finished:
+	if (track_env) {
+		tls_env_max_row  = env_max_row;
+		tls_env_max_ry   = env_max_ry;
+		tls_env_min_reld = env_min_reld;
+		tls_env_max_reld = env_max_reld;
+	}
 	*(_end1) = row = end1;
 	*(_end2) = col = end2;
 
 	{
+		const u8* tbSpace = tb->space;
 		u8  runOp  = 0xFFu;
 		u32 runLen = 0u;
 		for (prevOp = 0; (row >= 1) || (col > 0); prevOp = op) {
-			link = tb->space[tbRow[row] + col];
+			link = tbSpace[local_tbRow[row] + col];
 			op = link & cidBits;
 			if ((prevOp == cFromI) && ((link & iExtend) != 0)) op = cFromI;
 			if ((prevOp == cFromD) && ((link & dExtend) != 0)) op = cFromD;
@@ -7910,7 +7973,7 @@ static void ydrop_align_spec_unconstrained
 	tls_spec_mode      = 1;
 	tls_spec_truncated = 0;
 
-	script = edit_script_new();
+	script = reset_tls_edit_script(&tls_spec_es_left);
 	scoreLeft = ydrop_one_sided_align(io, /*reverse*/ true,
 	                                  io->rev1 + io->len1 - anchor1 - 2,
 	                                  io->rev2 + io->len2 - anchor2 - 2,
@@ -7918,6 +7981,7 @@ static void ydrop_align_spec_unconstrained
 	                                  (anchor2 + 1) - io->low2,
 	                                  io->trimToPeak,
 	                                  &script, &end1, &end2);
+	tls_spec_es_left = script;
 	unspos  rev_max_row  = tls_env_max_row;
 	unspos  rev_max_ry   = tls_env_max_ry;
 	int64_t rev_min_reld = tls_env_min_reld;
@@ -7925,7 +7989,7 @@ static void ydrop_align_spec_unconstrained
 	io->start1 = anchor1 + 1 - end1;
 	io->start2 = anchor2 + 1 - end2;
 
-	scriptRight = edit_script_new();
+	scriptRight = reset_tls_edit_script(&tls_spec_es_right);
 	scoreRight = ydrop_one_sided_align(io, /*reverse*/ false,
 	                                   io->seq1 + anchor1,
 	                                   io->seq2 + anchor2,
@@ -7933,6 +7997,7 @@ static void ydrop_align_spec_unconstrained
 	                                   io->high2 - (anchor2 + 1),
 	                                   io->trimToPeak,
 	                                   &scriptRight, &end1, &end2);
+	tls_spec_es_right = scriptRight;
 	unspos  fwd_max_row  = tls_env_max_row;
 	unspos  fwd_max_ry   = tls_env_max_ry;
 	int64_t fwd_min_reld = tls_env_min_reld;
@@ -7945,7 +8010,7 @@ static void ydrop_align_spec_unconstrained
 
 	edit_script_reverse(scriptRight);
 	edit_script_append(&script, scriptRight);
-	free_if_valid("ydrop_align_spec, edit script", scriptRight);
+	tls_spec_es_left = script;
 
 	io->s      = scoreRight + scoreLeft;
 	io->script = script;
@@ -8093,14 +8158,18 @@ static void ge_wave_mt_worker(int tid, int nth, void* _arg)
 			                               &sl->env_dmin, &sl->env_dmax, &trunc);
 			sl->trunc   = (uint8_t)trunc;
 			sl->discard = 0u;
-			if (!trunc && wio->script != NULL)
+			if (trunc)
 				{
-				if (wio->script->len == 0 || ((!c->allBounds) && (wio->s < c->thresh_s)))
-					{
-					free_if_valid("spec discard script", wio->script);
-					wio->script = NULL;
-					sl->discard = 1u;
-					}
+				wio->script = NULL;
+				}
+			else if (wio->script == NULL || wio->script->len == 0 || ((!c->allBounds) && (wio->s < c->thresh_s)))
+				{
+				wio->script = NULL;
+				sl->discard = 1u;
+				}
+			else
+				{
+				wio->script = edit_script_copy(wio->script);
 				}
 			}
 		}

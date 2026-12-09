@@ -110,7 +110,7 @@ pgo: deps red consolidated chal
 	$(MAKE) -C $(LASTZ_DIR) clean
 	$(MAKE) -C $(PAFFY_DIR) clean
 	$(MAKE) -C $(ENGINE_DIR) clean
-	$(MAKE) dropin EXTRA_CFLAGS="-fprofile-generate=$(PGO_DIR)" EXTRA_CXXFLAGS="-fprofile-generate=$(PGO_DIR)" EXTRA_LDFLAGS="-fprofile-generate=$(PGO_DIR)"
+	$(MAKE) dropin EXTRA_CFLAGS="-fprofile-generate=$(PGO_DIR) -fprofile-update=atomic" EXTRA_CXXFLAGS="-fprofile-generate=$(PGO_DIR) -fprofile-update=atomic" EXTRA_LDFLAGS="-fprofile-generate=$(PGO_DIR)"
 	python3 tests/test_cactus_dropin_lastz.py
 	RC_ENABLE_SMT=1 RC_WORKERS_PER_SOCKET=2 python3 tests/test_engine_progressive.py
 	if [ -f "$$HOME/workspace/rabbit-cactus-fixtures/v6_microbench/READY" ]; then \
