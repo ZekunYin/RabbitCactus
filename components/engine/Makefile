@@ -83,10 +83,10 @@ librc_engine.a: $(OBJS)
 	rm -f $@
 	ar rcs $@ $(OBJS)
 
-rabbit-cactus: rc_cactus_main.o librc_engine.a
+rabbit-cactus: rc_cactus_main.o $(STATIC_LIBS)
 	$(CXX) $(CXXFLAGS) rc_cactus_main.o -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp $(EXTRA_LDFLAGS)
 
-rabbit-cactus-mpi: rc_cactus_mpi_main.o $(MPI_OBJS) librc_engine.a
+rabbit-cactus-mpi: rc_cactus_mpi_main.o $(MPI_OBJS) $(STATIC_LIBS)
 	$(MPICXX) $(CXXFLAGS) rc_cactus_mpi_main.o $(MPI_OBJS) -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp
 
 rabbit-cactus-hal2maf-mpi: cactus_hal2maf_mpi_main.o rc_mpi_transport.o

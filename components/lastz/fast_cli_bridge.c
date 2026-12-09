@@ -3480,26 +3480,32 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
 #endif
 
     uint32_t n_cand = 0;
-    uint32_t h = *cur_h;
+    const CliPackedHit *hp        = sorted + (*cur_h);
+    const CliPackedHit *hend      = sorted + n_hits;
+    const CliPackedHit *hend_pf28 = (n_hits > 28u) ? (sorted + (n_hits - 28u)) : sorted;
+    const CliPackedHit *hend_pf8  = (n_hits > 8u)  ? (sorted + (n_hits - 8u))  : sorted;
 
-    for (; h < n_hits; h++) {
+    for (; hp < hend; hp++) {
         // Each thread's diag_tab shard is <= 14.2 KiB (permanently L1d-resident); use 2-level L2 (_MM_HINT_T1, 32-entry
         // SuperQueue) + L1d (_MM_HINT_T0, 12 LFBs) prefetch exclusively for 47.7 MiB t_cls4 random accesses!
-        if (__builtin_expect(h + 28u < n_hits, 1)) {
-            uint32_t np1_28  = sorted[h + 28u].pos1;
-            uint32_t noff_28 = (np1_28 >= 64u ? np1_28 - 64u : 0u) >> 1;
+        if (__builtin_expect(hp < hend_pf28, 1)) {
+            int32_t  s28     = (int32_t)(hp[28].pos1 >> 1) - 32;
+            uint32_t noff_28 = (uint32_t)(s28 > 0 ? s28 : 0);
             _mm_prefetch((const char *)(t_cls + noff_28),       _MM_HINT_T1);
             _mm_prefetch((const char *)(t_cls + noff_28 + 48u), _MM_HINT_T1);
-        }
-        if (__builtin_expect(h + 8u < n_hits, 1)) {
-            uint32_t np1_8  = sorted[h + 8u].pos1;
-            uint32_t noff_8 = (np1_8 >= 64u ? np1_8 - 64u : 0u) >> 1;
-            _mm_prefetch((const char *)(t_cls + noff_8),       _MM_HINT_T0);
-            _mm_prefetch((const char *)(t_cls + noff_8 + 48u), _MM_HINT_T0);
+            int32_t  s8      = (int32_t)(hp[8].pos1 >> 1) - 32;
+            uint32_t noff_8  = (uint32_t)(s8 > 0 ? s8 : 0);
+            _mm_prefetch((const char *)(t_cls + noff_8),        _MM_HINT_T0);
+            _mm_prefetch((const char *)(t_cls + noff_8 + 48u),  _MM_HINT_T0);
+        } else if (hp < hend_pf8) {
+            int32_t  s8      = (int32_t)(hp[8].pos1 >> 1) - 32;
+            uint32_t noff_8  = (uint32_t)(s8 > 0 ? s8 : 0);
+            _mm_prefetch((const char *)(t_cls + noff_8),        _MM_HINT_T0);
+            _mm_prefetch((const char *)(t_cls + noff_8 + 48u),  _MM_HINT_T0);
         }
 
-        uint32_t pos1 = sorted[h].pos1;
-        uint32_t pos2 = pos2_base + (sorted[h].key >> 4);
+        uint32_t pos1 = hp->pos1;
+        uint32_t pos2 = pos2_base + (hp->key >> 4);
         int32_t  diag = (int32_t)pos1 - (int32_t)pos2;
         uint32_t hDiag = ((uint32_t)diag) & CLI_DIAG_HASH_MASK;
 
@@ -3600,7 +3606,7 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
                     score runScore = rightScore + rel0;
                     while (sc < max_right && runScore >= rightScore - xDrop) {
                         int16_t sv = msub64[cli_tcls4_scalar(t_cls, pos1 + sc) | q_cls[pos2 + sc]];
-                        if (__builtin_expect(sv > 16384, 0)) goto sentinel_fallback;
+                        if (__builtin_expect(has_sentinel, 0) && __builtin_expect(sv > 16384, 0)) goto sentinel_fallback;
                         runScore += sv;
                         sc++;
                         if (runScore > rightScore) rightScore = runScore;
@@ -3628,7 +3634,7 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
                     v_peven, v_podd, v_rev16_32,
                     v_sub8, v_ones_u8, v_neg128, v_zero, v_xdrop32, max_3sub,
                     &vnni_ub, &vl64_pre, &vnni_ok);
-                if (__builtin_expect(vnni_dropped && vnni_ub < (int32_t)need_left, 1)) {
+                if (vnni_dropped && vnni_ub < (int32_t)need_left) {
                     continue;
                 }
             }
@@ -3664,7 +3670,7 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
             v_lm0 = _mm512_max_epi16(v_lm0, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_lm0));
 
             __mmask32 ldr0 = _mm512_cmplt_epi16_mask(v_lp0, _mm512_subs_epi16(v_lm0, v_xdrop16));
-            if (__builtin_expect(ldr0 != 0u, 1)) {
+            if (ldr0 != 0u) {
                 int lk0 = __builtin_ctz((uint32_t)ldr0);
                 __m512i v_lmb = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)lk0), v_lm0);
                 score leftScore = (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_lmb), 0);
@@ -3697,7 +3703,7 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
             v_lm1 = _mm512_max_epi16(v_lm1, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_lm1));
 
             __mmask32 ldr1 = _mm512_cmplt_epi16_mask(v_lp1, _mm512_subs_epi16(v_lm1, v_xdrop16));
-            if (__builtin_expect(ldr1 != 0u, 1)) {
+            if (ldr1 != 0u) {
                 int lk1 = __builtin_ctz((uint32_t)ldr1);
                 __m512i v_lmb1 = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)lk1), v_lm1);
                 leftScore += (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_lmb1), 0);
@@ -3752,7 +3758,7 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
                 score runS = leftScore + lrel;
                 while (sc < max_left && runS >= leftScore - xDrop) {
                     int16_t sv = msub64[cli_tcls4_scalar(t_cls, pos1 - 1u - sc) | q_cls[pos2 - 1u - sc]];
-                    if (__builtin_expect(sv > 16384, 0)) goto sentinel_fallback;
+                    if (__builtin_expect(has_sentinel, 0) && __builtin_expect(sv > 16384, 0)) goto sentinel_fallback;
                     runS += sv;
                     sc++;
                     if (runS > leftScore) {
@@ -3827,10 +3833,12 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
         }
 
     sentinel_fallback:
-        if (!cli_sentinel_hit_exact(diag_tab, ep, t_v, q_v, raw_sub,
-                                    pos1, pos2, diag, hDiag, entry, oldDiagEnd,
-                                    stop_l_pos, stop_r_pos, xDrop, hsp_s)) {
-            continue;
+        if (has_sentinel) {
+            if (!cli_sentinel_hit_exact(diag_tab, ep, t_v, q_v, raw_sub,
+                                        pos1, pos2, diag, hDiag, entry, oldDiagEnd,
+                                        stop_l_pos, stop_r_pos, xDrop, hsp_s)) {
+                continue;
+            }
         }
 
     emit_cand:
@@ -3838,21 +3846,45 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
         cand_buf[n_cand].pos2       = pos2;
         cand_buf[n_cand].stop_l_pos = stop_l_pos;
         cand_buf[n_cand].stop_r_pos = stop_r_pos;
-        cand_buf[n_cand].hit_idx    = h;
+        cand_buf[n_cand].hit_idx    = (uint32_t)(hp - sorted);
         n_cand++;
         if (__builtin_expect(n_cand == CLI_HSP_CAND_BATCH, 0)) {
-            h++;
+            hp++;
             break;
         }
     next_hit:;
     }
 
-    *cur_h = h;
+    *cur_h = (uint32_t)(hp - sorted);
     return n_cand;
 }
-#endif
 
-static __attribute__((noinline)) uint32_t cli_run_xdrop_batch_leaf(
+static __attribute__((hot, noinline, flatten)) uint32_t cli_run_xdrop_batch_hot_avx512(
+    uint64_t * restrict diag_tab,
+    const CliPackedHit * restrict sorted,
+    uint32_t n_hits,
+    uint32_t * restrict cur_h,
+    const u8 * restrict t_cls,
+    const u8 * restrict q_cls,
+    uint32_t ep,
+    uint32_t seed_len,
+    score xDrop,
+    score hsp_s,
+    int32_t max_sub,
+    const int16_t * restrict msub64,
+    const int8_t  * restrict msub8,
+    uint32_t t_len,
+    uint32_t q_len,
+    uint32_t pos2_base,
+    CliHspCand * restrict cand_buf
+) {
+    return cli_run_xdrop_batch_leaf_avx512(
+        diag_tab, ep, seed_len, xDrop, hsp_s, max_sub, 1, 0,
+        msub64, msub8, NULL, NULL, t_cls, t_len, NULL, q_cls, q_len,
+        pos2_base, sorted, n_hits, cur_h, cand_buf);
+}
+
+static __attribute__((cold, noinline)) uint32_t cli_run_xdrop_batch_slow_avx512(
     uint64_t * restrict diag_tab,
     uint32_t ep,
     uint32_t seed_len,
@@ -3871,18 +3903,31 @@ static __attribute__((noinline)) uint32_t cli_run_xdrop_batch_leaf(
     uint32_t * restrict cur_h,
     CliHspCand * restrict cand_buf
 ) {
-#if defined(__AVX512BW__)
-    if (__builtin_expect(!has_sentinel && xdrop8_safe, 1)) {
-        return cli_run_xdrop_batch_leaf_avx512(
-            diag_tab, ep, seed_len, xDrop, hsp_s, max_sub, 1, 0,
-            msub64, msub8, raw_sub, t_v, t_cls, t_len, q_v, q_cls, q_len,
-            pos2_base, sorted, n_hits, cur_h, cand_buf);
-    }
     return cli_run_xdrop_batch_leaf_avx512(
         diag_tab, ep, seed_len, xDrop, hsp_s, max_sub, xdrop8_safe, has_sentinel,
         msub64, msub8, raw_sub, t_v, t_cls, t_len, q_v, q_cls, q_len,
         pos2_base, sorted, n_hits, cur_h, cand_buf);
-#else // AVX2 + BMI2 16-lane Kogge-Stone int16 X-drop batch kernel
+}
+#else
+static __attribute__((hot, noinline)) uint32_t cli_run_xdrop_batch_avx2(
+    uint64_t * restrict diag_tab,
+    uint32_t ep,
+    uint32_t seed_len,
+    score xDrop,
+    score hsp_s,
+    int32_t max_sub,
+    int xdrop8_safe,
+    int has_sentinel,
+    const int16_t * restrict msub64,
+    const int8_t  * restrict msub8,
+    const scorerow * restrict raw_sub,
+    const u8 * restrict t_v, const u8 * restrict t_cls, uint32_t t_len,
+    const u8 * restrict q_v, const u8 * restrict q_cls, uint32_t q_len,
+    uint32_t pos2_base,
+    const CliPackedHit * restrict sorted, uint32_t n_hits,
+    uint32_t * restrict cur_h,
+    CliHspCand * restrict cand_buf
+) {
     (void)xdrop8_safe; (void)msub8;
     const __m256i v_zero     = _mm256_setzero_si256();
     const __m256i v_xdrop16  = _mm256_set1_epi16((int16_t)xDrop);
@@ -4003,6 +4048,44 @@ static __attribute__((noinline)) uint32_t cli_run_xdrop_batch_leaf(
     }
     *cur_h = h;
     return n_cand;
+}
+#endif
+
+static inline uint32_t cli_run_xdrop_batch_leaf(
+    uint64_t * restrict diag_tab,
+    uint32_t ep,
+    uint32_t seed_len,
+    score xDrop,
+    score hsp_s,
+    int32_t max_sub,
+    int xdrop8_safe,
+    int has_sentinel,
+    const int16_t * restrict msub64,
+    const int8_t  * restrict msub8,
+    const scorerow * restrict raw_sub,
+    const u8 * restrict t_v, const u8 * restrict t_cls, uint32_t t_len,
+    const u8 * restrict q_v, const u8 * restrict q_cls, uint32_t q_len,
+    uint32_t pos2_base,
+    const CliPackedHit * restrict sorted, uint32_t n_hits,
+    uint32_t * restrict cur_h,
+    CliHspCand * restrict cand_buf
+) {
+#if defined(__AVX512BW__)
+    if (__builtin_expect(!has_sentinel && xdrop8_safe, 1)) {
+        return cli_run_xdrop_batch_hot_avx512(
+            diag_tab, sorted, n_hits, cur_h, t_cls, q_cls,
+            ep, seed_len, xDrop, hsp_s, max_sub,
+            msub64, msub8, t_len, q_len, pos2_base, cand_buf);
+    }
+    return cli_run_xdrop_batch_slow_avx512(
+        diag_tab, ep, seed_len, xDrop, hsp_s, max_sub, xdrop8_safe, has_sentinel,
+        msub64, msub8, raw_sub, t_v, t_cls, t_len, q_v, q_cls, q_len,
+        pos2_base, sorted, n_hits, cur_h, cand_buf);
+#else
+    return cli_run_xdrop_batch_avx2(
+        diag_tab, ep, seed_len, xDrop, hsp_s, max_sub, xdrop8_safe, has_sentinel,
+        msub64, msub8, raw_sub, t_v, t_cls, t_len, q_v, q_cls, q_len,
+        pos2_base, sorted, n_hits, cur_h, cand_buf);
 #endif
 }
 
@@ -5297,7 +5380,7 @@ typedef struct {
     MtCsrShared *sh;
 } MtCsrWorkerArg;
 
-static void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
+static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShared *sh) {
     FastCliEngine *ctx = sh->ctx;
 
     const uint32_t nth        = (uint32_t)sh->nth;

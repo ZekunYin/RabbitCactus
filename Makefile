@@ -113,10 +113,18 @@ pgo: deps red consolidated chal
 	$(MAKE) dropin EXTRA_CFLAGS="-fprofile-generate=$(PGO_DIR)" EXTRA_CXXFLAGS="-fprofile-generate=$(PGO_DIR)" EXTRA_LDFLAGS="-fprofile-generate=$(PGO_DIR)"
 	python3 tests/test_cactus_dropin_lastz.py
 	RC_ENABLE_SMT=1 RC_WORKERS_PER_SOCKET=2 python3 tests/test_engine_progressive.py
+	if [ -f "$$HOME/workspace/rabbit-cactus-fixtures/v6_microbench/READY" ]; then \
+		FIX="$$HOME/workspace/rabbit-cactus-fixtures/v6_microbench"; \
+		PGO_ARGS="--format=paf:wfmash --step=48 --ambiguous=iupac,100,100 --ydrop=4000 --hspthresh=2200 --gappedthresh=2400 --queryhspbest=300000 -t 2"; \
+		RABBITLASTZ_SHM_CACHE=0 bin/rabbitlastz "$$FIX/galGal6_0.fa[multiple][nameparse=darkspace]" "$$FIX/cotJap2_0.fa[nameparse=darkspace]" $$PGO_ARGS > /dev/null; \
+		RABBITLASTZ_SHM_CACHE=0 bin/rabbitlastz "$$FIX/aquChr2_3.fa[multiple][nameparse=darkspace]" "$$FIX/Anc3_5.fa[nameparse=darkspace]" $$PGO_ARGS > /dev/null; \
+		RABBITLASTZ_SHM_CACHE=0 bin/rabbitlastz "$$FIX/aquChr2_3.fa[multiple][nameparse=darkspace]" "$$FIX/galGal6_0_trim_queries.fa[nameparse=darkspace]" $$PGO_ARGS > /dev/null; \
+		RABBITLASTZ_SHM_CACHE=0 bin/rabbitlastz "$$FIX/galGal6_9.fa[multiple][nameparse=darkspace]" --self $$PGO_ARGS > /dev/null; \
+	fi
 	$(MAKE) -C $(LASTZ_DIR) clean
 	$(MAKE) -C $(PAFFY_DIR) clean
 	$(MAKE) -C $(ENGINE_DIR) clean
-	$(MAKE) dropin EXTRA_CFLAGS="-fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile" EXTRA_CXXFLAGS="-fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile" EXTRA_LDFLAGS="-fprofile-use=$(PGO_DIR) -fprofile-correction"
+	$(MAKE) dropin EXTRA_CFLAGS="-fprofile-use=$(PGO_DIR) -fprofile-correction -fno-reorder-blocks-and-partition -Wno-missing-profile" EXTRA_CXXFLAGS="-fprofile-use=$(PGO_DIR) -fprofile-correction -fno-reorder-blocks-and-partition -Wno-missing-profile" EXTRA_LDFLAGS="-fprofile-use=$(PGO_DIR) -fprofile-correction -fno-reorder-blocks-and-partition"
 	rm -rf "$(PGO_DIR)"
 
 test: dropin
