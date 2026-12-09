@@ -7416,14 +7416,27 @@ static void cli_compute_pool_topology(MtCsrShared *sh) {
     sh->n_ordered_cpus = tot;
     sh->n_phys_in_pool = np > 0 ? np : sh->pool_nth;
 
-    if (((cli_get_p16_flags() & 24) != 0) && tot >= sh->pool_nth) {
-        for (int t = 1; t < sh->pool_nth; t++) {
+    const int p16_fl = cli_get_p16_flags();
+    // In standalone rabbitlastz (g_pool_has_cpuset == 0), pin ALL threads tid=0..pool_nth-1 1-to-1
+    // physical-core-first; inside multi-process companion pools (g_pool_has_cpuset == 1, where parent
+    // OpenMP paffy/CAF threads share the socket), keep half-socket pool affinity unless bit 4 (16) or
+    // bit 5 (32) is set so spin-barriers never suffer OS timeslice convoy stalls!
+    const int want_pin = g_pool_has_cpuset ? (((p16_fl & 48) != 0) && tot >= 2)
+                                           : (((p16_fl & 24) != 0) && tot >= sh->pool_nth);
+    if (want_pin) {
+        cpu_set_t one0;
+        CPU_ZERO(&one0);
+        CPU_SET(sh->ordered_cpus[0], &one0);
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(one0), &one0);
+
+        const int n_pin = (tot < sh->pool_nth) ? tot : sh->pool_nth;
+        for (int t = 1; t < n_pin; t++) {
             cpu_set_t one;
             CPU_ZERO(&one);
             CPU_SET(sh->ordered_cpus[t], &one);
             (void)pthread_setaffinity_np(sh->ths[t], sizeof(one), &one);
         }
-        sh->pinned_1to1 = 1;
+        sh->pinned_1to1 = (tot >= sh->pool_nth) ? 1 : 0;
     } else {
         sh->pinned_1to1 = 0;
     }
