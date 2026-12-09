@@ -197,6 +197,21 @@ def main():
         # Case 4: --notransition & --step=2
         verify_case("04_notrans_step2_paf", [f"{t1}[multiple]", str(q1), "--step=2", "--notransition", "--ambiguous=iupac,100,100", "--ydrop=3500", "--format=paf:wfmash"])
 
+        # Case 5: >65536 MT stress (non-power-of-two threads 1, 4, 12 + --self + softmasking + 65536 collisions)
+        bt5 = list(rand_dna(rng, 220_000))
+        bq5 = list(rand_dna(rng, 140_000))
+        for off_q in (500, 16350, 49100, 65500, 98250, 131000):
+            seg5 = rand_dna(rng, 300)
+            pos_t = (off_q + 2000) % 140_000
+            bt5[pos_t : pos_t + 300] = list(seg5)
+            bt5[pos_t + 65536 : pos_t + 65536 + 300] = list(mutate(seg5, rng, 0.02))
+            bq5[off_q : off_q + 300] = list(mutate(seg5, rng, 0.03))
+        t5, q5 = tmp / "c5_t.fa", tmp / "c5_q.fa"
+        write_fa([("t5", "".join(bt5))], t5)
+        write_fa([("q5", "".join(bq5))], q5)
+        verify_case("05_mt_long_query_paf", [f"{t5}[multiple]", str(q5)] + std_paf, thread_list=(1, 4, 12))
+        verify_case("05_mt_long_self_paf", [str(t5), "--self"] + std_paf, thread_list=(1, 4, 12))
+
         print("=== ALL P2 L3 SHADOW & EDGE-CASE TESTS PASSED (0 DIFFS) ===")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

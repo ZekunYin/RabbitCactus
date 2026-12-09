@@ -130,6 +130,9 @@ all: librc_lastz.a rabbitlastz rabbitlastz-fill dropin bench_1core
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
+fast_cli_bridge.o: fast_cli_bridge.c p2_tiled_search.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
 lz_glue/lastz_lib.o: lz_glue/lastz.c
 	$(CC) $(CFLAGS) -DRABBITLASTZ_LIB_MODE -c $< -o $@
 
@@ -155,13 +158,21 @@ install: rabbitlastz rabbitlastz-fill
 	install -d "$(DESTDIR)$(BINDIR)"
 	install -m 0755 rabbitlastz rabbitlastz-fill "$(DESTDIR)$(BINDIR)/"
 
+tests/test_p2_inproc_lib: tests/test_p2_inproc_lib.c librc_lastz.a
+	$(CC) $(CFLAGS) $< librc_lastz.a -o $@ $(LDFLAGS)
+
+p2_test: tests/test_p2_inproc_lib rabbitlastz dropin
+	./tests/test_p2_inproc_lib
+	python3 tests/test_p2_shadow_and_edge.py
+
 test: rabbitlastz rabbitlastz-fill dropin
 	python3 tests/run_regression.py
 
 clean:
 	rm -f *.o lz_glue/*.o third_party/libdeflate/lib/*.o third_party/libdeflate/lib/x86/*.o \
 	      librc_lastz.a bench_1core rabbitlastz rabbitlastz-fill alnfill_fast fast_lastz \
+	      tests/test_p2_inproc_lib \
 	      *.profraw *.profdata *.gcda *.gcno
 	rm -rf dropin
 
-.PHONY: all dropin install test clean
+.PHONY: all dropin install test p2_test clean
