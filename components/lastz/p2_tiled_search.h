@@ -58,6 +58,11 @@ typedef struct {
 } P2WcStaging;
 
 typedef struct {
+    CliPackedHit slot[16][144][8];
+    uint8_t      cnt [16][144];
+} P2CsrWc;
+
+typedef struct {
     uint64_t        *grid;
     uint32_t         grid_words_cap;
     uint32_t        *prev_drop_ub;
@@ -92,12 +97,31 @@ typedef struct {
     uint32_t         w_rcap     [CLI_MAX_THREADS];
     P2HspVec         w_hsps     [CLI_MAX_THREADS];
 
+    // CSR-fed private-L2 per-worker grid, shared partition drop_ub, and replay buffer
+    uint64_t        *w_priv_grid   [CLI_MAX_THREADS];
+    uint32_t         w_priv_gcap   [CLI_MAX_THREADS];
+    uint32_t        *w_priv_drop_ub[CLI_MAX_THREADS];
+    uint32_t         w_priv_ucap   [CLI_MAX_THREADS];
+    P2ReplayVec      w_replay      [CLI_MAX_THREADS];
+    CliPackedHit    *w_tg_hits     [CLI_MAX_THREADS];
+    uint32_t         w_tg_cap      [CLI_MAX_THREADS];
+
+    // CSR dynamic-partitioned outbox [producer][sb<16][part<144] & shared partition drop_ub
+    uint32_t        *part_drop_ub;
+    void            *csr_wc        [CLI_MAX_THREADS];
+    void            *csr_outbox    [CLI_MAX_THREADS];
+    uint32_t         csr_part_cnt  [CLI_MAX_THREADS][144];
+    uint32_t         part_order    [144];
+    uint32_t         active_parts;
+
     // Global commit buffer
     P2HspRec        *merge_buf;
     uint32_t         merge_cap;
 
     _Atomic uint32_t next_task_1a __attribute__((aligned(64)));
     _Atomic uint32_t next_task_1b __attribute__((aligned(64)));
+    _Atomic uint32_t next_part    __attribute__((aligned(64)));
+    _Atomic uint32_t part_ready   __attribute__((aligned(64)));
     CliSpinBarrier   bar          __attribute__((aligned(64)));
 } P2MtState;
 
@@ -184,6 +208,7 @@ static void p2_free_mt_state(FastCliEngine *ctx) {
     if (!mt) return;
     free(mt->grid);
     free(mt->prev_drop_ub);
+    free(mt->part_drop_ub);
     free(mt->q_pk32);
     free(mt->q_ry_off);
     free(mt->merge_buf);
@@ -198,6 +223,16 @@ static void p2_free_mt_state(FastCliEngine *ctx) {
         free(mt->w_ra[t]);
         free(mt->w_rb[t]);
         free(mt->w_hsps[t].data);
+        free(mt->w_priv_grid[t]);
+        free(mt->w_priv_drop_ub[t]);
+        free(mt->w_replay[t].data);
+        free(mt->w_tg_hits[t]);
+        free(mt->csr_wc[t]);
+        if (mt->csr_outbox[t]) {
+            MtHitVec *row = (MtHitVec *)mt->csr_outbox[t];
+            for (int p = 0; p < 2304; p++) free(row[p].data);
+            free(row);
+        }
         for (int o = 0; o < CLI_MAX_THREADS; o++) {
             free(mt->outbox[t][o].data);
         }
@@ -212,7 +247,11 @@ static P2MtState *p2_ensure_mt_state(FastCliEngine *ctx, int nth) {
         mt = (P2MtState *)cli_alloc64(sizeof(P2MtState));
         memset(mt, 0, sizeof(P2MtState));
         mt->prev_drop_ub = (uint32_t *)cli_alloc64(CLI_DIAG_HASH_SIZE * sizeof(uint32_t));
+        mt->part_drop_ub = (uint32_t *)cli_alloc64(CLI_DIAG_HASH_SIZE * sizeof(uint32_t));
         ctx->p2_mt = mt;
+    }
+    if (!mt->part_drop_ub) {
+        mt->part_drop_ub = (uint32_t *)cli_alloc64(CLI_DIAG_HASH_SIZE * sizeof(uint32_t));
     }
     if (mt->q_ry_cap < ctx->ry_buckets + 16u) {
         free(mt->q_ry_off);
@@ -237,6 +276,14 @@ static P2MtState *p2_ensure_mt_state(FastCliEngine *ctx, int nth) {
         if (!mt->w_ag_next32[t]) {
             mt->w_ag_ncap[t]   = 4096u;
             mt->w_ag_next32[t] = (uint32_t *)cli_alloc64((size_t)mt->w_ag_ncap[t] * sizeof(uint32_t));
+        }
+        if (!mt->csr_wc[t]) {
+            mt->csr_wc[t] = cli_alloc64(sizeof(P2CsrWc));
+            memset(mt->csr_wc[t], 0, sizeof(P2CsrWc));
+        }
+        if (!mt->csr_outbox[t]) {
+            mt->csr_outbox[t] = cli_alloc64(2304u * sizeof(MtHitVec));
+            memset(mt->csr_outbox[t], 0, 2304u * sizeof(MtHitVec));
         }
     }
     return mt;
@@ -498,6 +545,60 @@ static int p2_cmp_hsp_ord(const void *pa, const void *pb) {
     return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 
+static __attribute__((noinline)) void p2_sort_hsp_ord(P2HspRec * restrict a, uint32_t n) {
+    if (n <= 1u) return;
+    if (n <= 32u) {
+        for (uint32_t i = 1u; i < n; i++) {
+            P2HspRec x = a[i];
+            uint32_t j = i;
+            while (j > 0u && a[j - 1u].ord > x.ord) {
+                a[j] = a[j - 1u];
+                j--;
+            }
+            a[j] = x;
+        }
+        return;
+    }
+    struct { uint32_t lo, hi; } stk[64];
+    int sp = 0;
+    stk[sp].lo = 0u; stk[sp].hi = n - 1u; sp++;
+    while (sp > 0) {
+        sp--;
+        uint32_t lo = stk[sp].lo, hi = stk[sp].hi;
+        while (hi - lo > 24u) {
+            uint32_t mid = lo + ((hi - lo) >> 1);
+            if (a[mid].ord < a[lo].ord)  { P2HspRec t = a[lo]; a[lo] = a[mid]; a[mid] = t; }
+            if (a[hi].ord  < a[lo].ord)  { P2HspRec t = a[lo]; a[lo] = a[hi];  a[hi]  = t; }
+            if (a[hi].ord  < a[mid].ord) { P2HspRec t = a[mid]; a[mid] = a[hi]; a[hi] = t; }
+            uint64_t piv = a[mid].ord;
+            uint32_t i = lo, j = hi;
+            for (;;) {
+                while (a[i].ord < piv) i++;
+                while (a[j].ord > piv) j--;
+                if (i >= j) break;
+                P2HspRec t = a[i]; a[i] = a[j]; a[j] = t;
+                i++; j--;
+            }
+            if (j - lo < hi - j) {
+                if (j + 1u < hi) { stk[sp].lo = j + 1u; stk[sp].hi = hi; sp++; }
+                hi = j;
+            } else {
+                if (lo < j) { stk[sp].lo = lo; stk[sp].hi = j; sp++; }
+                lo = j + 1u;
+            }
+        }
+        for (uint32_t i = lo + 1u; i <= hi; i++) {
+            P2HspRec x = a[i];
+            uint32_t j = i;
+            while (j > lo && a[j - 1u].ord > x.ord) {
+                a[j] = a[j - 1u];
+                j--;
+            }
+            a[j] = x;
+        }
+    }
+}
+
 // Fast fused 11-bit LSD radix sort on `key` ascending, followed by descending `pos1` tie-fix on duplicate keys.
 static __attribute__((noinline)) P2ReplayRec *p2_sort_replay_ord(
     P2ReplayRec * restrict a,
@@ -505,7 +606,7 @@ static __attribute__((noinline)) P2ReplayRec *p2_sort_replay_ord(
     uint32_t n,
     uint32_t max_key
 ) {
-    if (n <= 32u) {
+    if (n <= 64u) {
         for (uint32_t i = 1u; i < n; i++) {
             P2ReplayRec x = a[i];
             uint64_t ox = ((uint64_t)x.key << 32) | (uint64_t)(0xFFFFFFFFu - x.pos1);
@@ -517,6 +618,49 @@ static __attribute__((noinline)) P2ReplayRec *p2_sort_replay_ord(
                 j--;
             }
             a[j] = x;
+        }
+        return a;
+    }
+
+    if (__builtin_expect(max_key < (1u << 20), 1)) {
+        uint32_t cnt0[1024];
+        uint32_t cnt1[1024];
+        memset(cnt0, 0, sizeof(cnt0));
+        memset(cnt1, 0, sizeof(cnt1));
+        for (uint32_t i = 0u; i < n; i++) {
+            uint32_t k = a[i].key;
+            cnt0[k & 0x3FFu]++;
+            cnt1[(k >> 10) & 0x3FFu]++;
+        }
+        uint32_t s0 = 0u, s1 = 0u;
+        for (uint32_t i = 0u; i < 1024u; i++) {
+            uint32_t c0 = cnt0[i]; cnt0[i] = s0; s0 += c0;
+            uint32_t c1 = cnt1[i]; cnt1[i] = s1; s1 += c1;
+        }
+        for (uint32_t i = 0u; i < n; i++) {
+            b[cnt0[a[i].key & 0x3FFu]++] = a[i];
+        }
+        for (uint32_t i = 0u; i < n; i++) {
+            a[cnt1[(b[i].key >> 10) & 0x3FFu]++] = b[i];
+        }
+        for (uint32_t i = 0u; i + 1u < n; ) {
+            if (__builtin_expect(a[i].key == a[i + 1u].key, 0)) {
+                uint32_t k = a[i].key;
+                uint32_t j = i + 2u;
+                while (j < n && a[j].key == k) j++;
+                for (uint32_t p = i + 1u; p < j; p++) {
+                    P2ReplayRec x = a[p];
+                    uint32_t q = p;
+                    while (q > i && a[q - 1u].pos1 < x.pos1) {
+                        a[q] = a[q - 1u];
+                        q--;
+                    }
+                    a[q] = x;
+                }
+                i = j;
+            } else {
+                i++;
+            }
         }
         return a;
     }
@@ -588,14 +732,23 @@ static __attribute__((noinline)) P2ReplayRec *p2_sort_replay_ord(
 // Grid stores 2 bits per (hDiag, bin) packed 32 bins per uint64_t:
 //   bits [0..31]  = seen1 (at least 1 hit in bin)
 //   bits [32..63] = seen2 (at least 2 hits in bin)
+static inline void p2_grid_mark_sh(uint64_t * restrict grid, uint32_t grid_shift, uint32_t stride_words, uint32_t hDiag, uint32_t bin) {
+    uint32_t w   = bin >> 5;
+    uint32_t bit = bin & 31u;
+    size_t row   = (grid_shift < 32u) ? ((size_t)hDiag << grid_shift) : ((size_t)hDiag * stride_words);
+    uint64_t *cell = &grid[row + w];
+    uint64_t m1 = 1ULL << bit;
+    uint64_t v  = *cell;
+    *cell = v | m1 | ((v & m1) << 32);
+}
+
 static inline void p2_grid_mark(uint64_t * restrict grid, uint32_t stride_words, uint32_t hDiag, uint32_t bin) {
     uint32_t w   = bin >> 5;
     uint32_t bit = bin & 31u;
     uint64_t *cell = &grid[(size_t)hDiag * stride_words + w];
     uint64_t m1 = 1ULL << bit;
     uint64_t v  = *cell;
-    if (v & m1) *cell = v | (m1 << 32);
-    else        *cell = v | m1;
+    *cell = v | m1 | ((v & m1) << 32);
 }
 
 static inline void p2_grid_mark_atomic(uint64_t * restrict grid, uint32_t stride_words, uint32_t hDiag, uint32_t bin) {
@@ -612,23 +765,32 @@ static inline void p2_grid_mark_atomic(uint64_t * restrict grid, uint32_t stride
     }
 }
 
+static inline int p2_grid_has_neighbor_fast(
+    const uint64_t * restrict row, uint32_t b, uint32_t n_bins
+) {
+    uint32_t w   = b >> 5;
+    uint32_t sub = b & 31u;
+    uint64_t w0  = row[w];
+    if (__builtin_expect((sub - 1u) < 30u, 1)) {
+        return (w0 & ((1ULL << (32u + sub)) | (5ULL << (sub - 1u)))) != 0ULL;
+    }
+    if ((w0 >> (sub + 32u)) & 1ULL) return 1;
+    if (sub == 0u) {
+        if ((w0 & 2ULL) != 0ULL) return 1;
+        if (b > 0u && ((row[w - 1u] >> 31) & 1ULL)) return 1;
+    } else {
+        if (((w0 >> 30) & 1ULL) != 0ULL) return 1;
+        if (b + 1u < n_bins && (row[w + 1u] & 1ULL)) return 1;
+    }
+    return 0;
+}
+
 static inline int p2_grid_has_neighbor(
     const uint64_t * restrict grid, uint32_t stride_words,
     uint32_t hDiag, uint32_t b, uint32_t n_bins
 ) {
     const uint64_t *row = &grid[(size_t)hDiag * stride_words];
-    uint64_t w0 = row[b >> 5];
-    uint32_t bit0 = b & 31u;
-    if ((w0 >> (bit0 + 32u)) & 1ULL) return 1; // >= 2 hits in bin b
-    if (b > 0u) {
-        uint32_t bm1 = b - 1u;
-        if ((row[bm1 >> 5] >> (bm1 & 31u)) & 1ULL) return 1;
-    }
-    if (b + 1u < n_bins) {
-        uint32_t bp1 = b + 1u;
-        if ((row[bp1 >> 5] >> (bp1 & 31u)) & 1ULL) return 1;
-    }
-    return 0;
+    return p2_grid_has_neighbor_fast(row, b, n_bins);
 }
 
 static inline int p2_grid_bin_seen1(
@@ -645,7 +807,7 @@ static inline int p2_grid_bin_seen2(
     return (int)((grid[(size_t)hDiag * stride_words + (b >> 5)] >> ((b & 31u) + 32u)) & 1ULL);
 }
 
-static inline void p2_eval_unclipped_hit_st(
+static __attribute__((noinline)) void p2_eval_unclipped_hit_st(
     const FastCliEngine *ctx,
     const u8 *t_v, const u8 *t_cls, uint32_t t_len,
     const u8 *q_v, const u8 *q_cls, uint32_t q_len,
@@ -729,15 +891,16 @@ static inline void p2_eval_unclipped_hit_st(
 }
 
 #if defined(__AVX512BW__) && defined(__AVX512VBMI__)
-static inline __attribute__((always_inline)) void p2_eval_unclipped_avx512(
+static inline __attribute__((always_inline)) void p2_eval_unclipped_avx512_preloaded(
     const FastCliEngine * restrict ctx,
-    const u8 * restrict t_v, const u8 * restrict t_cls, uint32_t t_len,
-    const u8 * restrict q_v, const u8 * restrict q_cls, uint32_t q_len,
+    const u8 * restrict t_cls, uint32_t t_len,
+    const u8 * restrict q_cls, uint32_t q_len,
     uint32_t pos1, uint32_t pos2,
-    const hitprocinfo * restrict hp,
+    uint32_t p1_odd, uint32_t max_r, uint32_t unclip_max_l,
     score xDrop, score hsp_s, int32_t max_sub,
-    int xdrop8_safe, int has_sentinel,
+    int xdrop8_safe,
     const int16_t * restrict msub64,
+    __m512i v_even, __m512i v_odd, __m256i vr8,
     __m512i v_sub_lo, __m512i v_sub_hi,
     __m512i v_idx_c02, __m512i v_idx_c1, __m512i v_rev32,
     __m512i v_nib_0f, __m512i v_nib_38, __m512i v_zero,
@@ -746,31 +909,17 @@ static inline __attribute__((always_inline)) void p2_eval_unclipped_avx512(
     __m512i v_rev16_32, __m512i v_sub8, __m512i v_neg128, __m512i v_xdrop32,
     __m512i v_w1, __m512i v_w2, __m512i v_w3, __m512i v_w4,
 #endif
+    int defer_right_vm, int pre_vr, score pre_need_lb, int32_t pre_lscore64, int32_t pre_lrel64,
     uint32_t * restrict out_right_scanned,
     int      * restrict out_is_cand
 ) {
-    const int32_t diag     = (int32_t)pos1 - (int32_t)pos2;
-    const int64_t rlim     = (int64_t)q_len + (int64_t)diag;
-    const uint32_t stop_r  = ((int64_t)t_len <= rlim) ? t_len : (uint32_t)rlim;
-    const uint32_t max_r   = stop_r - pos1;
-    const uint32_t unclip_stop_l = (diag > 0) ? (uint32_t)diag : 0u;
-    const uint32_t unclip_max_l  = pos1 - unclip_stop_l;
-
-    if (__builtin_expect((max_r >= 32u) & (unclip_max_l >= 64u) & (!has_sentinel) & (t_cls != NULL), 1)) {
-        const uint32_t p1_odd = pos1 & 1u;
-        __m512i vraw96  = _mm512_loadu_si512((const void *)(t_cls + ((pos1 - 64u) >> 1)));
-        __m512i v_even  = _mm512_slli_epi16(_mm512_and_si512(vraw96, v_nib_0f), 3);
-        __m512i v_odd   = _mm512_and_si512(_mm512_srli_epi16(vraw96, 1), v_nib_38);
-        __m512i v_rperm = _mm512_load_si512((const void *)g_tcls4_rperm_tab[p1_odd]);
-        __m256i vr_t    = _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, v_rperm, v_odd));
-
+    (void)ctx; (void)t_len; (void)q_len;
         score rightScore = 0;
         uint32_t rightScanned = 0u;
         int32_t rel0 = 0;
         int r_done32 = 0;
 
         {
-            __m256i vr8 = _mm256_or_si256(vr_t, _mm256_loadu_si256((const __m256i *)(q_cls + pos2)));
             __m512i v_p = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vr8), v_sub_hi);
             v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 2));
             v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 4));
@@ -778,12 +927,15 @@ static inline __attribute__((always_inline)) void p2_eval_unclipped_avx512(
             v_p = _mm512_adds_epi16(v_p, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_p));
             v_p = _mm512_adds_epi16(v_p, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_p));
 
-            uint32_t pos_mask     = (uint32_t)_mm512_cmpgt_epi16_mask(v_p, v_zero);
-            uint32_t drop0        = (uint32_t)_mm512_cmplt_epi16_mask(v_p, v_neg_xdrop16);
-            uint32_t pre_pos_mask = (~pos_mask) & (pos_mask - 1u);
-            uint32_t early_drop0  = drop0 & pre_pos_mask;
+            uint32_t early_drop0 = 0u;
+            if (defer_right_vm) {
+                uint32_t pos_mask     = (uint32_t)_mm512_cmpgt_epi16_mask(v_p, v_zero);
+                uint32_t drop0        = (uint32_t)_mm512_cmplt_epi16_mask(v_p, v_neg_xdrop16);
+                uint32_t pre_pos_mask = (~pos_mask) & (pos_mask - 1u);
+                early_drop0           = drop0 & pre_pos_mask;
+            }
 
-            if (__builtin_expect(early_drop0 != 0u, 1)) {
+            if (defer_right_vm && __builtin_expect(early_drop0 != 0u, 1)) {
                 rightScanned = (uint32_t)__builtin_ctz(early_drop0) + 1u;
                 rightScore   = 0;
                 r_done32     = 1;
@@ -869,6 +1021,13 @@ static inline __attribute__((always_inline)) void p2_eval_unclipped_avx512(
         __m256i vl0_8, vl1_8;
 #if defined(__AVX512VNNI__)
         if (__builtin_expect(xdrop8_safe != 0, 1)) {
+            if (pre_vr == 2) {
+                if (__builtin_expect((score)pre_lscore64 >= need_left, 0)) { *out_is_cand = 1; return; }
+                leftScore = (score)pre_lscore64;
+                lrel      = pre_lrel64;
+                goto p2_left_past_64;
+            }
+            if (pre_vr == 1 && need_left == pre_need_lb) { *out_is_cand = 1; return; }
             __m512i vl64_pre = v_zero;
             int32_t lscore64 = 0, lrel64 = 0;
 #if defined(RC_DEBUG_VERIFY_LEFT_UB) && RC_DEBUG_VERIFY_LEFT_UB
@@ -1016,6 +1175,55 @@ static inline __attribute__((always_inline)) void p2_eval_unclipped_avx512(
             }
         }
         *out_is_cand = 0;
+        return;
+}
+
+static inline __attribute__((always_inline)) void p2_eval_unclipped_avx512(
+    const FastCliEngine * restrict ctx,
+    const u8 * restrict t_v, const u8 * restrict t_cls, uint32_t t_len,
+    const u8 * restrict q_v, const u8 * restrict q_cls, uint32_t q_len,
+    uint32_t pos1, uint32_t pos2,
+    const hitprocinfo * restrict hp,
+    score xDrop, score hsp_s, int32_t max_sub,
+    int xdrop8_safe, int has_sentinel,
+    const int16_t * restrict msub64,
+    __m512i v_sub_lo, __m512i v_sub_hi,
+    __m512i v_idx_c02, __m512i v_idx_c1, __m512i v_rev32,
+    __m512i v_nib_0f, __m512i v_nib_38, __m512i v_zero,
+    __m512i v_xdrop16, __m512i v_neg_xdrop16,
+#if defined(__AVX512VNNI__)
+    __m512i v_rev16_32, __m512i v_sub8, __m512i v_neg128, __m512i v_xdrop32,
+    __m512i v_w1, __m512i v_w2, __m512i v_w3, __m512i v_w4,
+#endif
+    uint32_t * restrict out_right_scanned,
+    int      * restrict out_is_cand
+) {
+    const int32_t diag     = (int32_t)pos1 - (int32_t)pos2;
+    const int64_t rlim     = (int64_t)q_len + (int64_t)diag;
+    const uint32_t stop_r  = ((int64_t)t_len <= rlim) ? t_len : (uint32_t)rlim;
+    const uint32_t max_r   = stop_r - pos1;
+    const uint32_t unclip_stop_l = (diag > 0) ? (uint32_t)diag : 0u;
+    const uint32_t unclip_max_l  = pos1 - unclip_stop_l;
+
+    if (__builtin_expect((max_r >= 32u) & (unclip_max_l >= 64u) & (!has_sentinel) & (t_cls != NULL), 1)) {
+        const uint32_t p1_odd = pos1 & 1u;
+        __m512i vraw96  = _mm512_loadu_si512((const void *)(t_cls + ((pos1 - 64u) >> 1)));
+        __m512i v_even  = _mm512_slli_epi16(_mm512_and_si512(vraw96, v_nib_0f), 3);
+        __m512i v_odd   = _mm512_and_si512(_mm512_srli_epi16(vraw96, 1), v_nib_38);
+        __m512i v_rperm = _mm512_load_si512((const void *)g_tcls4_rperm_tab[p1_odd]);
+        __m256i vr_t    = _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, v_rperm, v_odd));
+        __m256i vr8     = _mm256_or_si256(vr_t, _mm256_loadu_si256((const __m256i *)(q_cls + pos2)));
+        p2_eval_unclipped_avx512_preloaded(
+            ctx, t_cls, t_len, q_cls, q_len, pos1, pos2,
+            p1_odd, max_r, unclip_max_l, xDrop, hsp_s, max_sub, xdrop8_safe, msub64,
+            v_even, v_odd, vr8,
+            v_sub_lo, v_sub_hi, v_idx_c02, v_idx_c1, v_rev32,
+            v_nib_0f, v_nib_38, v_zero, v_xdrop16, v_neg_xdrop16,
+#if defined(__AVX512VNNI__)
+            v_rev16_32, v_sub8, v_neg128, v_xdrop32, v_w1, v_w2, v_w3, v_w4,
+#endif
+            0, -1, 0, 0, 0,
+            out_right_scanned, out_is_cand);
         return;
     }
 
@@ -2526,7 +2734,7 @@ static void p2_mt_worker(int tid, int nth, void *varg) {
                     }
                 }
                 if (tot_hsps > 1u) {
-                    qsort(mt->merge_buf, tot_hsps, sizeof(P2HspRec), p2_cmp_hsp_ord);
+                    p2_sort_hsp_ord(mt->merge_buf, tot_hsps);
                 }
                 if (job->out_hsps_opt != NULL) {
                     for (uint32_t k = 0u; k < tot_hsps; k++) {
@@ -2552,6 +2760,1278 @@ static void p2_mt_worker(int tid, int nth, void *varg) {
     }
 }
 
+static inline uint32_t p2_cfg_csr_sb_shift(uint32_t max_bits) {
+    const char *e = getenv("RC_P2_Q_SUPER");
+    if (e && e[0]) {
+        long v = atol(e);
+        if (v >= 16384L) {
+            uint32_t b = 14u;
+            while ((1UL << (b + 1u)) <= (unsigned long)v && b < max_bits) b++;
+            return b;
+        }
+    }
+    return (16u <= max_bits) ? 16u : max_bits; // 65,536 bp default (16 strips per 1 Mbp super-tile)
+}
+
+static inline uint32_t p2_cfg_csr_w_shift(void) {
+    const char *e = getenv("RC_P2_W");
+    if (e && e[0]) {
+        int v = atoi(e);
+        if (v == 32)  return 5u;
+        if (v == 64)  return 6u;
+        if (v == 128) return 7u;
+    }
+    return 6u; // W = 64 bp default
+}
+
+typedef struct {
+    FastCliEngine      *ctx;
+    MtCsrShared        *sh;
+    P2MtState          *mt;
+    const u8           *t_v;
+    const u8           *t_cls;
+    uint32_t            t_len;
+    const u8           *q_v;
+    const u8           *q_cls;
+    uint32_t            q_len;
+    hitprocinfo        *hp;
+    int                 self_mode;
+    int                 has_sentinel;
+    uint64_t            opp_sum;
+    const seqpartition *q_sp;
+    P2HspVec           *out_hsps_opt;
+    uint32_t            ep;
+    int                 use_lpt;
+    uint32_t            tile_span;
+    uint32_t            sb_shift;
+    uint32_t            w_shift;
+    uint32_t            tg_shift;
+    uint32_t            n_tg;
+} P2CsrMtJobArg;
+
+typedef struct {
+    const FastCliEngine *ctx;
+    const u8            *t_v;
+    const u8            *q_v;
+    const hitprocinfo   *hp;
+    const uint64_t      *my_grid;
+    P2ReplayVec         *out_replay;
+    uint32_t             grid_words;
+    uint32_t             hd_beg;
+    uint32_t             sb_p2_base;
+    uint32_t             w_shift;
+    uint32_t             w_size;
+    uint32_t             n_bins;
+} P2BatchCtx;
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_LLVM_COMPILER)
+#define P2_NO_PGO_UNROLL __attribute__((optimize("no-peel-loops,no-unroll-loops,no-tracer")))
+#else
+#define P2_NO_PGO_UNROLL
+#endif
+
+static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_eval_tg_batch_leaf(
+    const P2BatchCtx * restrict bctx,
+    const u8 * restrict t_cls, uint32_t t_len,
+    const u8 * restrict q_cls, uint32_t q_len,
+    int has_sentinel,
+    const CliPackedHit * restrict hits, uint32_t n_hits
+) {
+    const FastCliEngine * restrict ctx = bctx->ctx;
+    const hitprocinfo   * restrict hp  = bctx->hp;
+    const uint32_t seed_len   = ctx->seed_len;
+    const score xDrop         = hp->xDrop;
+    const score hsp_s         = hp->hspThreshold.s;
+    const int32_t max_sub     = ctx->max_sub;
+    const int xdrop8_safe     = ctx->xdrop8_safe;
+    const int16_t * restrict msub64 = ctx->msub64;
+    const uint32_t sb_p2_base = bctx->sb_p2_base;
+    const uint32_t w_shift    = bctx->w_shift;
+    const uint32_t w_size     = bctx->w_size;
+    const uint32_t n_bins     = bctx->n_bins;
+    const uint32_t hd_beg     = bctx->hd_beg;
+    const uint32_t grid_words = bctx->grid_words;
+    const uint64_t * restrict my_grid = bctx->my_grid;
+
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+    static const int16_t idx_c02_arr[32] __attribute__((aligned(64))) = {
+         0, 0, 0, 0, 0, 0, 0, 0,  7, 7, 7, 7, 7, 7, 7, 7,
+         0, 0, 0, 0, 0, 0, 0, 0, 23,23,23,23,23,23,23,23};
+    static const int16_t idx_c1_arr[32] __attribute__((aligned(64))) = {
+         0, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0,
+        15,15,15,15,15,15,15,15, 15,15,15,15,15,15,15,15};
+    static const int16_t rev32_idx_arr[32] __attribute__((aligned(64))) = {
+        31,30,29,28,27,26,25,24, 23,22,21,20,19,18,17,16,
+        15,14,13,12,11,10, 9, 8,  7, 6, 5, 4, 3, 2, 1, 0};
+
+    const __m512i v_sub_lo      = _mm512_load_si512((const void *)(msub64 +  0));
+    const __m512i v_sub_hi      = _mm512_load_si512((const void *)(msub64 + 32));
+    const __m512i v_idx_c02     = _mm512_load_si512((const void *)idx_c02_arr);
+    const __m512i v_idx_c1      = _mm512_load_si512((const void *)idx_c1_arr);
+    const __m512i v_rev32       = _mm512_load_si512((const void *)rev32_idx_arr);
+    const __m512i v_nib_0f      = _mm512_set1_epi8(0x0F);
+    const __m512i v_nib_38      = _mm512_set1_epi8(0x38);
+    const __m512i v_zero        = _mm512_setzero_si512();
+    const __m512i v_xdrop16     = _mm512_set1_epi16((int16_t)xDrop);
+    const __m512i v_neg_xdrop16 = _mm512_set1_epi16((int16_t)(-xDrop));
+#if defined(__AVX512VNNI__)
+    static const int32_t rev16_32_arr[16] __attribute__((aligned(64))) = {
+        15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0};
+    const __m512i v_rev16_32 = _mm512_load_si512((const void *)rev16_32_arr);
+    const __m512i v_sub8     = _mm512_load_si512((const void *)ctx->msub8);
+    const __m512i v_neg128   = _mm512_set1_epi8((char)-128);
+    const __m512i v_xdrop32  = _mm512_set1_epi32((int32_t)xDrop);
+    __m512i v_w1             = _mm512_set1_epi32(0x01000000);
+    __m512i v_w2             = _mm512_set1_epi32(0x01010000);
+    __m512i v_w3             = _mm512_set1_epi32(0x01010100);
+    __m512i v_w4             = _mm512_set1_epi32(0x01010101);
+#if defined(__GNUC__)
+    __asm__("" : "+v"(v_w1), "+v"(v_w2), "+v"(v_w3), "+v"(v_w4));
+#endif
+#if defined(__AVX512VL__)
+    const __m256i v_neg128_256  = _mm512_castsi512_si256(v_neg128);
+    const __m256i v_xdrop32_256 = _mm512_castsi512_si256(v_xdrop32);
+    const __m256i v_zero_256    = _mm512_castsi512_si256(v_zero);
+    const __m256i v_idx3_256    = _mm256_set1_epi32(3);
+    __m256i v_rw1_256           = _mm256_set1_epi32(0x00000001);
+    __m256i v_rw2_256           = _mm256_set1_epi32(0x00000101);
+    __m256i v_rw3_256           = _mm256_set1_epi32(0x00010101);
+    __m256i v_rw4_256           = _mm256_set1_epi32(0x01010101);
+#if defined(__GNUC__)
+    __asm__("" : "+v"(v_rw1_256), "+v"(v_rw2_256), "+v"(v_rw3_256), "+v"(v_rw4_256));
+#endif
+#endif
+#endif
+
+    P2ReplayVec * const out_rep = bctx->out_replay;
+    P2ReplayRec *rep_d = out_rep->data;
+    uint32_t     rep_n = out_rep->len;
+    uint32_t     rep_c = out_rep->cap;
+
+    if (__builtin_expect(!has_sentinel && xdrop8_safe == 2 && t_cls != NULL, 1)) {
+        const uint32_t n_pf28 = (n_hits > 28u) ? (n_hits - 28u) : 0u;
+        const uint32_t n_pf12 = (n_hits > 12u) ? (n_hits - 12u) : 0u;
+        const uint32_t gsh    = ((grid_words & (grid_words - 1u)) == 0u) ? (uint32_t)__builtin_ctz(grid_words) : 0xFFu;
+        const uint32_t n_bins_m2 = (n_bins >= 2u) ? (n_bins - 2u) : 0u;
+        const int allow_vnni_r   = (w_size >= 32u + seed_len);
+        const int defer_right_vm = 0;
+        for (uint32_t i = 0u; i < n_hits; i++) {
+            if (__builtin_expect(i < n_pf28, 1)) {
+                int32_t  s28     = (int32_t)(hits[i + 28u].pos1 >> 1) - 32;
+                uint32_t noff_28 = (uint32_t)(s28 > 0 ? s28 : 0);
+                _mm_prefetch((const char *)(t_cls + noff_28),       _MM_HINT_T1);
+                _mm_prefetch((const char *)(t_cls + noff_28 + 48u), _MM_HINT_T1);
+                int32_t  s12     = (int32_t)(hits[i + 12u].pos1 >> 1) - 32;
+                uint32_t noff_12 = (uint32_t)(s12 > 0 ? s12 : 0);
+                _mm_prefetch((const char *)(t_cls + noff_12),        _MM_HINT_T0);
+                _mm_prefetch((const char *)(t_cls + noff_12 + 48u),  _MM_HINT_T0);
+            } else if (i < n_pf12) {
+                int32_t  s12     = (int32_t)(hits[i + 12u].pos1 >> 1) - 32;
+                uint32_t noff_12 = (uint32_t)(s12 > 0 ? s12 : 0);
+                _mm_prefetch((const char *)(t_cls + noff_12),        _MM_HINT_T0);
+                _mm_prefetch((const char *)(t_cls + noff_12 + 48u),  _MM_HINT_T0);
+            }
+
+            uint32_t pos1 = hits[i].pos1;
+            uint32_t key  = hits[i].key;
+            uint32_t rel2 = key >> 4;
+            uint32_t pos2 = sb_p2_base + rel2;
+            uint32_t b    = rel2 >> w_shift;
+            uint32_t hd   = ((uint32_t)((int32_t)pos1 - (int32_t)pos2)) & CLI_DIAG_HASH_MASK;
+            uint32_t lhd  = hd - hd_beg;
+            const uint64_t *row = (gsh < 32u) ? (my_grid + ((size_t)lhd << gsh))
+                                              : (my_grid + (size_t)lhd * grid_words);
+            int is_nbr = ((b - 1u) >= n_bins_m2) || p2_grid_has_neighbor_fast(row, b, n_bins);
+
+            const int32_t  diag          = (int32_t)pos1 - (int32_t)pos2;
+            const int64_t  rlim          = (int64_t)q_len + (int64_t)diag;
+            const uint32_t stop_r        = ((int64_t)t_len <= rlim) ? t_len : (uint32_t)rlim;
+            const uint32_t max_r         = stop_r - pos1;
+            const uint32_t unclip_stop_l = (diag > 0) ? (uint32_t)diag : 0u;
+            const uint32_t unclip_max_l  = pos1 - unclip_stop_l;
+
+            uint32_t rscan = 0u;
+            int is_cand = 0;
+
+            if (__builtin_expect((max_r >= 32u) & (unclip_max_l >= 64u), 1)) {
+                const uint32_t p1_odd = pos1 & 1u;
+                __m512i vraw96  = _mm512_loadu_si512((const void *)(t_cls + ((pos1 - 64u) >> 1)));
+                __m512i v_even  = _mm512_slli_epi16(_mm512_and_si512(vraw96, v_nib_0f), 3);
+                __m512i v_odd   = _mm512_and_si512(_mm512_srli_epi16(vraw96, 1), v_nib_38);
+                __m512i v_rperm = _mm512_load_si512((const void *)g_tcls4_rperm_tab[p1_odd]);
+                __m256i vr_t    = _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, v_rperm, v_odd));
+                __m256i vr8     = _mm256_or_si256(vr_t, _mm256_loadu_si256((const __m256i *)(q_cls + pos2)));
+                int pre_vr = -1;
+                score pre_need_lb = 0;
+                int32_t pre_lscore64 = 0, pre_lrel64 = 0;
+
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                if (__builtin_expect(!is_nbr && allow_vnni_r, 1)) {
+                    __m256i vs8_r = _mm512_castsi512_si256(
+                        _mm512_permutexvar_epi8(_mm512_castsi256_si512(vr8), v_sub8));
+                    uint32_t hs32     = (uint32_t)_mm256_cmpeq_epi8_mask(vs8_r, v_neg128_256);
+#ifdef __BMI__
+                    uint32_t u_stop_r = _tzcnt_u32(hs32);
+#else
+                    uint32_t u_stop_r = hs32 ? (uint32_t)__builtin_ctz(hs32) : 32u;
+#endif
+                    uint32_t zmask_r  = (uint32_t)(((1ULL << u_stop_r) - 1ULL) & 0xFFFFFFFFULL);
+                    uint32_t hd_bit_r = (1u << (u_stop_r >> 2)) & 0xFFu;
+                    vs8_r = _mm256_maskz_mov_epi8((__mmask32)zmask_r, vs8_r);
+
+                    __m256i p1 = _mm256_dpbusd_epi32(v_zero_256, v_rw1_256, vs8_r);
+                    __m256i p2 = _mm256_dpbusd_epi32(v_zero_256, v_rw2_256, vs8_r);
+                    __m256i p3 = _mm256_dpbusd_epi32(v_zero_256, v_rw3_256, vs8_r);
+                    __m256i s  = _mm256_dpbusd_epi32(v_zero_256, v_rw4_256, vs8_r);
+                    s = _mm256_add_epi32(s, _mm256_bslli_epi128(s, 4));
+                    s = _mm256_add_epi32(s, _mm256_bslli_epi128(s, 8));
+                    s = _mm256_mask_add_epi32(s, (__mmask8)0xF0u, s, _mm256_permutexvar_epi32(v_idx3_256, s));
+                    __m256i s_prev = _mm256_alignr_epi32(s, v_zero_256, 7);
+                    __m256i m01 = _mm256_max_epi32(_mm256_add_epi32(s_prev, p1), _mm256_add_epi32(s_prev, p2));
+                    __m256i m23 = _mm256_max_epi32(_mm256_add_epi32(s_prev, p3), s);
+                    __m256i m   = _mm256_max_epi32(v_zero_256, _mm256_max_epi32(m01, m23));
+                    m = _mm256_max_epi32(m, _mm256_alignr_epi32(m, v_zero_256, 7));
+                    m = _mm256_max_epi32(m, _mm256_alignr_epi32(m, v_zero_256, 6));
+                    m = _mm256_max_epi32(m, _mm256_alignr_epi32(m, v_zero_256, 4));
+                    uint32_t drc_r = (uint32_t)_mm256_cmplt_epi32_mask(s, _mm256_sub_epi32(m, v_xdrop32_256)) | hd_bit_r;
+                    if (__builtin_expect(drc_r != 0u, 1)) {
+                        uint32_t sb_r = (uint32_t)__builtin_ctz(drc_r);
+                        int32_t  rub  = _mm_cvtsi128_si32(_mm256_castsi256_si128(
+                            _mm256_permutexvar_epi32(_mm256_set1_epi32((int32_t)sb_r), m)));
+                        score need_lb = hsp_s - (score)rub;
+                        if (__builtin_expect(need_lb > 0, 1)) {
+                            __m512i vl64_pre = v_zero;
+                            int vr = cli_vnni_left64_exact4_from_eo(
+                                v_even, v_odd, p1_odd, q_cls, pos2,
+                                v_rev16_32, v_sub8, v_neg128, v_zero, v_xdrop32,
+                                v_w1, v_w2, v_w3, v_w4, 1, max_sub, need_lb,
+                                &pre_lscore64, &pre_lrel64, &vl64_pre);
+                            if (__builtin_expect(vr == 0, 1)) continue;
+                            pre_vr      = vr;
+                            pre_need_lb = need_lb;
+                        }
+                    }
+                }
+#endif
+                p2_eval_unclipped_avx512_preloaded(
+                    ctx, t_cls, t_len, q_cls, q_len, pos1, pos2,
+                    p1_odd, max_r, unclip_max_l, xDrop, hsp_s, max_sub, 2, msub64,
+                    v_even, v_odd, vr8,
+                    v_sub_lo, v_sub_hi, v_idx_c02, v_idx_c1, v_rev32,
+                    v_nib_0f, v_nib_38, v_zero, v_xdrop16, v_neg_xdrop16,
+#if defined(__AVX512VNNI__)
+                    v_rev16_32, v_sub8, v_neg128, v_xdrop32, v_w1, v_w2, v_w3, v_w4,
+#endif
+                    defer_right_vm, pre_vr, pre_need_lb, pre_lscore64, pre_lrel64,
+                    &rscan, &is_cand);
+            } else {
+                score rscore_tmp = 0;
+                p2_eval_unclipped_hit_st(ctx, bctx->t_v, t_cls, t_len, bctx->q_v, q_cls, q_len,
+                                         pos1, pos2, hp, &rscan, &rscore_tmp, &is_cand);
+            }
+
+            if (__builtin_expect(is_cand || (rscan + seed_len > w_size) || is_nbr, 0)) {
+                if (__builtin_expect(rep_n >= rep_c, 0)) {
+                    uint32_t nc = rep_c ? rep_c * 2u : 4096u;
+                    rep_d = (P2ReplayRec *)realloc(rep_d, (size_t)nc * sizeof(P2ReplayRec));
+                    if (!rep_d) { perror("realloc P2ReplayVec leaf"); exit(1); }
+                    rep_c = nc;
+                }
+                rep_d[rep_n].key           = key;
+                rep_d[rep_n].pos1          = pos1;
+                rep_d[rep_n].right_scanned = rscan;
+                rep_d[rep_n].is_cand       = (uint8_t)is_cand;
+                rep_n++;
+            }
+        }
+        out_rep->data = rep_d;
+        out_rep->len  = rep_n;
+        out_rep->cap  = rep_c;
+        return;
+    }
+#endif
+
+    for (uint32_t i = 0u; i < n_hits; i++) {
+        uint32_t pos1 = hits[i].pos1;
+        uint32_t key  = hits[i].key;
+        uint32_t rel2 = key >> 4;
+        uint32_t pos2 = sb_p2_base + rel2;
+        uint32_t b    = rel2 >> w_shift;
+        uint32_t rscan = 0u;
+        score rscore_tmp = 0;
+        int is_cand = 0;
+
+        p2_eval_unclipped_hit_st(ctx, bctx->t_v, t_cls, t_len, bctx->q_v, q_cls, q_len,
+                                 pos1, pos2, hp, &rscan, &rscore_tmp, &is_cand);
+
+        uint32_t hd = ((uint32_t)((int32_t)pos1 - (int32_t)pos2)) & CLI_DIAG_HASH_MASK;
+        uint32_t lhd = hd - hd_beg;
+        if (is_cand || (rscan + seed_len > w_size) || (b == 0u) || (b + 1u >= n_bins) ||
+            p2_grid_has_neighbor(my_grid, grid_words, lhd, b, n_bins)) {
+            P2ReplayRec rec;
+            rec.key           = key;
+            rec.pos1          = pos1;
+            rec.right_scanned = rscan;
+            rec.is_cand       = (uint8_t)is_cand;
+            p2_replayvec_push(bctx->out_replay, rec);
+        }
+    }
+    (void)max_sub; (void)xdrop8_safe; (void)has_sentinel; (void)msub64;
+}
+
+static inline void p2_push_part_wc(
+    MtHitVec * restrict row_out,
+    CliPackedHit (* restrict wc_sb)[8],
+    uint8_t * restrict wc_cnt,
+    uint32_t ow,
+    uint32_t key,
+    uint32_t pos1
+) {
+    uint8_t c = wc_cnt[ow];
+    wc_sb[ow][c].key  = key;
+    wc_sb[ow][c].pos1 = pos1;
+    c++;
+    if (__builtin_expect(c == 8u, 0)) {
+        MtHitVec *v = &row_out[ow];
+        if (__builtin_expect(v->len + 8u > v->cap, 0)) {
+            mt_hitvec_grow_sb64(v);
+        }
+#if defined(__AVX512F__)
+        __m512i vl0 = _mm512_load_si512((const void *)wc_sb[ow]);
+        _mm512_stream_si512((void *)(v->data + v->len), vl0);
+#elif defined(__AVX2__)
+        __m256i vl0 = _mm256_load_si256((const __m256i *)wc_sb[ow]);
+        __m256i vl1 = _mm256_load_si256((const __m256i *)(wc_sb[ow] + 4));
+        _mm256_stream_si256((__m256i *)(v->data + v->len), vl0);
+        _mm256_stream_si256((__m256i *)(v->data + v->len + 4), vl1);
+#else
+        memcpy(v->data + v->len, wc_sb[ow], 8u * sizeof(CliPackedHit));
+#endif
+        v->len += 8u;
+        c = 0u;
+    }
+    wc_cnt[ow] = c;
+}
+
+static inline void p2_flush_part_wc(
+    MtHitVec (* restrict out_sb)[144],
+    P2CsrWc * restrict wc,
+    uint32_t n_sb,
+    uint32_t n_parts
+) {
+    for (uint32_t sb = 0u; sb < n_sb; sb++) {
+        for (uint32_t ow = 0u; ow < n_parts; ow++) {
+            uint8_t c = wc->cnt[sb][ow];
+            if (c > 0u) {
+                MtHitVec *v = &out_sb[sb][ow];
+                if (__builtin_expect(v->len + (uint32_t)c > v->cap, 0)) {
+                    mt_hitvec_grow_sb64(v);
+                }
+                memcpy(v->data + v->len, wc->slot[sb][ow], (size_t)c * sizeof(CliPackedHit));
+                v->len += (uint32_t)c;
+                wc->cnt[sb][ow] = 0u;
+            }
+        }
+    }
+    _mm_sfence();
+}
+
+static inline uint32_t p2_cfg_csr_parts(int nth) {
+    const char *e = getenv("RC_P2_PARTS");
+    if (e && e[0]) {
+        int v = atoi(e);
+        if (v >= 1 && v <= 144) return (uint32_t)v;
+    }
+    uint32_t np = (nth > 0) ? (uint32_t)(nth * 3) : 64u;
+    if (np > 144u) np = 144u;
+    return np;
+}
+
+static inline uint32_t p2_hd_to_part(uint32_t hd, uint32_t n_parts) {
+    return ((hd >> 3) * n_parts) >> 13;
+}
+
+static inline uint32_t p2_part_hd_beg(uint32_t part_id, uint32_t n_parts) {
+    if (part_id == 0u) return 0u;
+    if (part_id >= n_parts) return 65536u;
+    uint32_t q = ((part_id << 13) + n_parts - 1u) / n_parts;
+    return q << 3;
+}
+
+static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int tid, int nth, void *varg) {
+    const P2CsrMtJobArg *job = (const P2CsrMtJobArg *)varg;
+    FastCliEngine *ctx       = job->ctx;
+    MtCsrShared *sh          = job->sh;
+    P2MtState *mt            = job->mt;
+
+    const uint32_t seed_len   = ctx->seed_len;
+    const uint32_t ag_bits    = ctx->ag_bits;
+    const uint32_t ry_buckets = ctx->ry_buckets;
+    const uint32_t ag_mask    = (1u << ag_bits) - 1u;
+    const uint32_t with_trans = ctx->with_trans;
+    const uint64_t * restrict bm   = ctx->csr_bm;
+    const uint32_t * restrict rnk  = ctx->csr_rank;
+    const uint32_t * restrict coff = ctx->csr_off;
+    const uint32_t * restrict parr = ctx->pos_arr;
+    const uint16_t * restrict r2b  = ctx->rank_to_ag_bit;
+    const uint32_t csr_words  = ctx->csr_words;
+    const uint32_t csr_groups = ctx->csr_groups;
+
+    const u8 *t_v        = job->t_v;
+    const u8 *t_cls      = job->t_cls;
+    const uint32_t t_len = job->t_len;
+    const u8 *q_v        = job->q_v;
+    const u8 *q_cls      = job->q_cls;
+    const uint32_t q_len = job->q_len;
+    const uint32_t tile_span = job->tile_span;
+    const uint32_t sb_shift  = job->sb_shift;
+    const uint32_t sb_bp     = 1u << sb_shift;
+    const uint32_t sb_mask   = sb_bp - 1u;
+    const uint32_t w_shift   = job->w_shift;
+    const uint32_t w_size    = 1u << w_shift;
+    const uint32_t grid_words = ((sb_bp >> w_shift) + 31u) >> 5;
+    const uint32_t tg_shift  = job->tg_shift;
+    const uint32_t n_tg      = job->n_tg;
+
+    const int self_mode      = job->self_mode;
+    const uint64_t opp_sum   = job->opp_sum;
+    const seqpartition *q_sp = job->q_sp;
+
+    const uint32_t n_parts    = p2_cfg_csr_parts(nth);
+    const uint32_t max_hd_cnt = (((8192u + n_parts - 1u) / n_parts) + 1u) << 3;
+
+    const uint32_t need_gwords = max_hd_cnt * grid_words;
+    if (need_gwords > mt->w_priv_gcap[tid]) {
+        free(mt->w_priv_grid[tid]);
+        mt->w_priv_grid[tid] = (uint64_t *)cli_alloc64((size_t)need_gwords * sizeof(uint64_t));
+        mt->w_priv_gcap[tid] = need_gwords;
+    }
+    uint64_t * restrict my_grid = mt->w_priv_grid[tid];
+    memset(my_grid, 0, (size_t)max_hd_cnt * grid_words * sizeof(uint64_t));
+
+    const int use_flat_ag   = (ag_bits >= 6u && ag_bits <= 12u);
+    const int use_brless_13 = use_flat_ag && (with_trans == 1u && ag_bits == 12u);
+    uint32_t ag_off[4097] __attribute__((aligned(64)));
+    const uint32_t x0 = r2b[0],  x1 = r2b[1],  x2 = r2b[2],  x3  = r2b[3];
+    const uint32_t x4 = r2b[4],  x5 = r2b[5],  x6 = r2b[6],  x7  = r2b[7];
+    const uint32_t x8 = r2b[8],  x9 = r2b[9],  x10 = r2b[10], x11 = r2b[11];
+
+    P2CsrWc * restrict my_wc = (P2CsrWc *)mt->csr_wc[tid];
+    MtHitVec (* restrict my_out_sb)[144] = (MtHitVec (*)[144])mt->csr_outbox[tid];
+
+    for (uint32_t st_beg = seed_len - 1u; st_beg < q_len; ) {
+        uint32_t st_end  = (st_beg + tile_span < q_len) ? (st_beg + tile_span) : q_len;
+        uint32_t span    = st_end - st_beg;
+        uint32_t p2_base = st_beg + 1u;
+        uint32_t n_sb    = ((span - 1u) >> sb_shift) + 1u;
+        if (n_sb > 16u) n_sb = 16u;
+
+        if (tid == 0) {
+            atomic_store_explicit(&sh->next_ry, 0u, memory_order_relaxed);
+            atomic_store_explicit(&mt->next_part, 0u, memory_order_relaxed);
+            atomic_store_explicit(&mt->part_ready, 0u, memory_order_relaxed);
+        }
+        mt->w_hsps[tid].len = 0u;
+        for (uint32_t sb = 0u; sb < n_sb; sb++) {
+            for (uint32_t p = 0u; p < n_parts; p++) my_out_sb[sb][p].len = 0u;
+        }
+
+        uint32_t c_beg = st_beg + (uint32_t)(((uint64_t)(uint32_t)tid * span) / (uint64_t)(uint32_t)nth);
+        uint32_t c_end = st_beg + (uint32_t)(((uint64_t)(uint32_t)(tid + 1) * span) / (uint64_t)(uint32_t)nth);
+        if (c_beg < c_end) {
+            uint32_t need_q = (c_end - c_beg) + 64u;
+            if (need_q > sh->w_qcap[tid]) {
+                uint32_t nc = sh->w_qcap[tid] ? sh->w_qcap[tid] * 2u : 16384u;
+                while (nc < need_q) nc *= 2u;
+                free(sh->w_qpack[tid]);
+                free(sh->w_qpk32[tid]);
+                sh->w_qpack[tid] = (uint64_t *)cli_alloc64((size_t)nc * sizeof(uint64_t));
+                sh->w_qpk32[tid] = (uint32_t *)cli_alloc64((size_t)nc * sizeof(uint32_t));
+                sh->w_qcap [tid] = nc;
+            }
+            uint32_t n_q = cli_extract_seeds_range(ctx, q_v, c_beg, c_end, p2_base, 1u,
+                                                   sh->w_qpack[tid], sh->w_ry_cur[tid]);
+            if (n_q > 0u) {
+                cli_scatter_pk32(sh->w_qpack[tid], n_q, ry_buckets, ag_bits,
+                                 sh->w_ry_off[tid], sh->w_ry_cur[tid], sh->w_qpk32[tid]);
+            } else {
+                memset(sh->w_ry_off[tid], 0, (size_t)(ry_buckets + 1u) * sizeof(uint32_t));
+            }
+        } else {
+            memset(sh->w_ry_off[tid], 0, (size_t)(ry_buckets + 1u) * sizeof(uint32_t));
+        }
+
+        cli_spin_barrier_wait(&mt->bar);
+
+        // Stage 1b: Dynamic 16-RY-bucket O(1) L1d flat-AG CSR join -> WC -> csr_outbox[tid][sb][p]
+        for (;;) {
+            uint32_t ry0 = atomic_fetch_add_explicit(&sh->next_ry, 16u, memory_order_relaxed);
+            if (ry0 >= ry_buckets) break;
+            uint32_t ry1 = (ry0 + 16u < ry_buckets) ? (ry0 + 16u) : ry_buckets;
+
+            for (uint32_t ry = ry0; ry < ry1; ry++) {
+                uint32_t _ry_sh = ry << ag_bits;
+                uint32_t w0 = _ry_sh >> 6;
+                if (ag_bits >= 6u) {
+                    uint32_t w1 = (ry + 1u) << (ag_bits - 6u);
+                    uint32_t g1 = (w1 < csr_words) ? rnk[w1] : csr_groups;
+                    if (rnk[w0] == g1) continue;
+                }
+                uint32_t any_q = 0u;
+                for (int c = 0; c < nth; c++) {
+                    if (sh->w_ry_off[c][ry] != sh->w_ry_off[c][ry + 1u]) { any_q = 1u; break; }
+                }
+                if (!any_q) continue;
+
+                if (use_flat_ag) {
+                    const uint32_t nw = 1u << (ag_bits - 6u);
+                    uint32_t g_cur = rnk[w0];
+                    for (uint32_t w = 0u; w < nw; w++) {
+                        uint64_t word = bm[w0 + w];
+                        uint32_t * restrict dst = &ag_off[w << 6];
+                        if (word == ~0ULL) {
+                            memcpy(dst, &coff[g_cur], 64u * sizeof(uint32_t));
+                            g_cur += 64u;
+                        } else if (word == 0ULL) {
+                            uint32_t cur_p = coff[g_cur];
+                            for (uint32_t b = 0u; b < 64u; b++) dst[b] = cur_p;
+                        } else {
+                            for (uint32_t b = 0u; b < 64u; b++) {
+                                dst[b] = coff[g_cur];
+                                g_cur += (uint32_t)((word >> b) & 1ULL);
+                            }
+                        }
+                    }
+                    ag_off[1u << ag_bits] = coff[g_cur];
+                }
+
+                if (self_mode == 0) {
+                    if (use_brless_13) {
+                        typedef struct { uint32_t b, e, kr; } P2ProbeTriple;
+                        for (int c = 0; c < nth; c++) {
+                            uint32_t qb = sh->w_ry_off[c][ry], qe = sh->w_ry_off[c][ry + 1u];
+                            if (qb == qe) continue;
+                            const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
+                            for (uint32_t qi = qb; qi < qe; qi++) {
+                                uint32_t qpk     = qpk_arr[qi];
+                                uint32_t _qag    = qpk & ag_mask;
+                                uint32_t _rel    = qpk >> ag_bits;
+                                uint32_t _p2     = p2_base + _rel;
+                                uint32_t _sb_ix  = _rel >> sb_shift;
+                                uint32_t _kbase  = (_rel & sb_mask) << 4;
+                                MtHitVec *my_out = my_out_sb[_sb_ix];
+                                CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+
+                                P2ProbeTriple pr[15];
+                                uint32_t np = 0u;
+#define P2_GATHER_OFF16(slot_expr, rk_val) do { \
+    uint32_t _sl = (slot_expr); \
+    uint32_t _rb = ag_off[_sl], _re = ag_off[_sl + 1u]; \
+    pr[np].b = _rb; pr[np].e = _re; pr[np].kr = _kbase | (rk_val); \
+    np += (_rb < _re); \
+} while (0)
+                                P2_GATHER_OFF16(_qag,       0u);
+                                P2_GATHER_OFF16(_qag ^ x0,  1u);
+                                P2_GATHER_OFF16(_qag ^ x1,  2u);
+                                P2_GATHER_OFF16(_qag ^ x2,  3u);
+                                P2_GATHER_OFF16(_qag ^ x3,  4u);
+                                P2_GATHER_OFF16(_qag ^ x4,  5u);
+                                P2_GATHER_OFF16(_qag ^ x5,  6u);
+                                P2_GATHER_OFF16(_qag ^ x6,  7u);
+                                P2_GATHER_OFF16(_qag ^ x7,  8u);
+                                P2_GATHER_OFF16(_qag ^ x8,  9u);
+                                P2_GATHER_OFF16(_qag ^ x9,  10u);
+                                P2_GATHER_OFF16(_qag ^ x10, 11u);
+                                P2_GATHER_OFF16(_qag ^ x11, 12u);
+#undef P2_GATHER_OFF16
+                                pr[np].b = 0u; pr[np + 1u].b = 0u;
+                                for (uint32_t p = 0u; p < np; p++) {
+                                    _mm_prefetch((const char *)(parr + pr[p + 2u].b), _MM_HINT_T0);
+                                    uint32_t _b = pr[p].b, _e = pr[p].e, _kr = pr[p].kr;
+#if defined(__GNUC__) && !defined(__clang__)
+                                    #pragma GCC unroll 1
+#endif
+                                    for (uint32_t _x = _b; _x < _e; _x++) {
+                                        uint32_t _p1 = parr[_x];
+                                        uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                        uint32_t _ow = p2_hd_to_part(_hd, n_parts);
+                                        p2_push_part_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
+                                    }
+                                }
+                            }
+                        }
+                    } else if (use_flat_ag) {
+                        for (int c = 0; c < nth; c++) {
+                            uint32_t qb = sh->w_ry_off[c][ry], qe = sh->w_ry_off[c][ry + 1u];
+                            if (qb == qe) continue;
+                            const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
+                            for (uint32_t qi = qb; qi < qe; qi++) {
+                                uint32_t qpk     = qpk_arr[qi];
+                                uint32_t _qag    = qpk & ag_mask;
+                                uint32_t _rel    = qpk >> ag_bits;
+                                uint32_t _p2     = p2_base + _rel;
+                                uint32_t _sb_ix  = _rel >> sb_shift;
+                                uint32_t _kbase  = (_rel & sb_mask) << 4;
+                                MtHitVec *my_out = my_out_sb[_sb_ix];
+                                CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+                                uint32_t r0b = ag_off[_qag], r0e = ag_off[_qag + 1u];
+#if defined(__GNUC__) && !defined(__clang__)
+                                #pragma GCC unroll 1
+#endif
+                                for (uint32_t _x = r0b; _x < r0e; _x++) {
+                                    uint32_t _p1 = parr[_x];
+                                    uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                    uint32_t _ow = p2_hd_to_part(_hd, n_parts);
+                                    p2_push_part_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
+                                }
+                                if (with_trans == 1u) {
+                                    for (uint32_t _r = 0u; _r < ag_bits; _r++) {
+                                        uint32_t _sl = _qag ^ (uint32_t)r2b[_r];
+                                        uint32_t rtb = ag_off[_sl], rte = ag_off[_sl + 1u];
+                                        uint32_t _kr = _kbase | (_r + 1u);
+#if defined(__GNUC__) && !defined(__clang__)
+                                        #pragma GCC unroll 1
+#endif
+                                        for (uint32_t _x = rtb; _x < rte; _x++) {
+                                            uint32_t _p1 = parr[_x];
+                                            uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                            uint32_t _ow = p2_hd_to_part(_hd, n_parts);
+                                            p2_push_part_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (int c = 0; c < nth; c++) {
+                            uint32_t qb = sh->w_ry_off[c][ry], qe = sh->w_ry_off[c][ry + 1u];
+                            if (qb == qe) continue;
+                            const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
+                            for (uint32_t qi = qb; qi < qe; qi++) {
+                                uint32_t qpk     = qpk_arr[qi];
+                                uint32_t _qag    = qpk & ag_mask;
+                                uint32_t _rel    = qpk >> ag_bits;
+                                uint32_t _p2     = p2_base + _rel;
+                                uint32_t _sb_ix  = _rel >> sb_shift;
+                                uint32_t _kbase  = (_rel & sb_mask) << 4;
+                                MtHitVec *my_out = my_out_sb[_sb_ix];
+                                CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+                                uint32_t _k0     = _ry_sh | _qag;
+                                if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) {
+                                    uint32_t _g = cli_csr_gid(bm, rnk, _k0);
+                                    uint32_t _b = coff[_g], _e = coff[_g + 1u];
+#if defined(__GNUC__) && !defined(__clang__)
+                                    #pragma GCC unroll 1
+#endif
+                                    for (uint32_t _x = _b; _x < _e; _x++) {
+                                        uint32_t _p1 = parr[_x];
+                                        uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                        uint32_t _ow = p2_hd_to_part(_hd, n_parts);
+                                        p2_push_part_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
+                                    }
+                                }
+                                if (with_trans == 1u) {
+                                    for (uint32_t _r = 0u; _r < ag_bits; _r++) {
+                                        uint32_t _kt = _ry_sh | (_qag ^ (uint32_t)r2b[_r]);
+                                        if ((bm[_kt >> 6] >> (_kt & 63u)) & 1ULL) {
+                                            uint32_t _g  = cli_csr_gid(bm, rnk, _kt);
+                                            uint32_t _b  = coff[_g], _e = coff[_g + 1u];
+                                            uint32_t _kr = _kbase | (_r + 1u);
+        #if defined(__GNUC__) && !defined(__clang__)
+                                    #pragma GCC unroll 1
+#endif
+                                    for (uint32_t _x = _b; _x < _e; _x++) {
+                                                uint32_t _p1 = parr[_x];
+                                                uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                                uint32_t _ow = p2_hd_to_part(_hd, n_parts);
+                                                p2_push_part_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    uint32_t part_ix = 0u;
+                    if (use_brless_13) {
+                        typedef struct { uint32_t b, e, kr; } P2ProbeTriple;
+                        for (int c = 0; c < nth; c++) {
+                            uint32_t qb = sh->w_ry_off[c][ry], qe = sh->w_ry_off[c][ry + 1u];
+                            if (qb == qe) continue;
+                            const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
+                            for (uint32_t qi = qb; qi < qe; qi++) {
+                                uint32_t qpk     = qpk_arr[qi];
+                                uint32_t _qag    = qpk & ag_mask;
+                                uint32_t _rel    = qpk >> ag_bits;
+                                uint32_t _p2     = p2_base + _rel;
+                                uint32_t _sb_ix  = _rel >> sb_shift;
+                                uint32_t _kbase  = (_rel & sb_mask) << 4;
+                                MtHitVec *my_out = my_out_sb[_sb_ix];
+                                CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+                                uint32_t _lim1   = cli_self_lim1(_p2, self_mode, opp_sum, seed_len, q_sp, &part_ix);
+
+                                P2ProbeTriple pr[15];
+                                uint32_t np = 0u;
+#define P2_GATHER_SELF16(slot_expr, rk_val) do { \
+    uint32_t _sl = (slot_expr); \
+    uint32_t _rb = ag_off[_sl], _re = ag_off[_sl + 1u]; \
+    pr[np].b = _rb; pr[np].e = _re; pr[np].kr = _kbase | (rk_val); \
+    np += (_rb < _re); \
+} while (0)
+                                P2_GATHER_SELF16(_qag,       0u);
+                                P2_GATHER_SELF16(_qag ^ x0,  1u);
+                                P2_GATHER_SELF16(_qag ^ x1,  2u);
+                                P2_GATHER_SELF16(_qag ^ x2,  3u);
+                                P2_GATHER_SELF16(_qag ^ x3,  4u);
+                                P2_GATHER_SELF16(_qag ^ x4,  5u);
+                                P2_GATHER_SELF16(_qag ^ x5,  6u);
+                                P2_GATHER_SELF16(_qag ^ x6,  7u);
+                                P2_GATHER_SELF16(_qag ^ x7,  8u);
+                                P2_GATHER_SELF16(_qag ^ x8,  9u);
+                                P2_GATHER_SELF16(_qag ^ x9,  10u);
+                                P2_GATHER_SELF16(_qag ^ x10, 11u);
+                                P2_GATHER_SELF16(_qag ^ x11, 12u);
+#undef P2_GATHER_SELF16
+                                pr[np].b = 0u; pr[np + 1u].b = 0u;
+                                for (uint32_t p = 0u; p < np; p++) {
+                                    _mm_prefetch((const char *)(parr + pr[p + 2u].b), _MM_HINT_T0);
+                                    uint32_t _b = pr[p].b, _e = pr[p].e, _kr = pr[p].kr;
+                                    uint32_t _s = cli_csr_first_lt(parr, _b, _e, _lim1);
+#if defined(__GNUC__) && !defined(__clang__)
+                                    #pragma GCC unroll 1
+#endif
+                                    for (uint32_t _x = _s; _x < _e; _x++) {
+                                        uint32_t _p1 = parr[_x];
+                                        uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                        uint32_t _ow = p2_hd_to_part(_hd, n_parts);
+                                        p2_push_part_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
+                                    }
+                                }
+                            }
+                        }
+                    } else if (use_flat_ag) {
+                        for (int c = 0; c < nth; c++) {
+                            uint32_t qb = sh->w_ry_off[c][ry], qe = sh->w_ry_off[c][ry + 1u];
+                            if (qb == qe) continue;
+                            const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
+                            for (uint32_t qi = qb; qi < qe; qi++) {
+                                uint32_t qpk     = qpk_arr[qi];
+                                uint32_t _qag    = qpk & ag_mask;
+                                uint32_t _rel    = qpk >> ag_bits;
+                                uint32_t _p2     = p2_base + _rel;
+                                uint32_t _sb_ix  = _rel >> sb_shift;
+                                uint32_t _kbase  = (_rel & sb_mask) << 4;
+                                MtHitVec *my_out = my_out_sb[_sb_ix];
+                                CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+                                uint32_t _lim1   = cli_self_lim1(_p2, self_mode, opp_sum, seed_len, q_sp, &part_ix);
+                                uint32_t r0b = ag_off[_qag], r0e = ag_off[_qag + 1u];
+                                if (r0b < r0e) {
+                                    uint32_t _s = cli_csr_first_lt(parr, r0b, r0e, _lim1);
+#if defined(__GNUC__) && !defined(__clang__)
+                                    #pragma GCC unroll 1
+#endif
+                                    for (uint32_t _x = _s; _x < r0e; _x++) {
+                                        uint32_t _p1 = parr[_x];
+                                        uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                        uint32_t _ow = p2_hd_to_part(_hd, n_parts);
+                                        p2_push_part_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
+                                    }
+                                }
+                                if (with_trans == 1u) {
+                                    for (uint32_t _r = 0u; _r < ag_bits; _r++) {
+                                        uint32_t _sl = _qag ^ (uint32_t)r2b[_r];
+                                        uint32_t rtb = ag_off[_sl], rte = ag_off[_sl + 1u];
+                                        if (rtb < rte) {
+                                            uint32_t _s  = cli_csr_first_lt(parr, rtb, rte, _lim1);
+                                            uint32_t _kr = _kbase | (_r + 1u);
+#if defined(__GNUC__) && !defined(__clang__)
+                                            #pragma GCC unroll 1
+#endif
+                                            for (uint32_t _x = _s; _x < rte; _x++) {
+                                                uint32_t _p1 = parr[_x];
+                                                uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                                uint32_t _ow = p2_hd_to_part(_hd, n_parts);
+                                                p2_push_part_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (int c = 0; c < nth; c++) {
+                            uint32_t qb = sh->w_ry_off[c][ry], qe = sh->w_ry_off[c][ry + 1u];
+                            if (qb == qe) continue;
+                            const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
+                            for (uint32_t qi = qb; qi < qe; qi++) {
+                                uint32_t qpk     = qpk_arr[qi];
+                                uint32_t _qag    = qpk & ag_mask;
+                                uint32_t _rel    = qpk >> ag_bits;
+                                uint32_t _p2     = p2_base + _rel;
+                                uint32_t _sb_ix  = _rel >> sb_shift;
+                                uint32_t _kbase  = (_rel & sb_mask) << 4;
+                                MtHitVec *my_out = my_out_sb[_sb_ix];
+                                CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+                                uint32_t _lim1   = cli_self_lim1(_p2, self_mode, opp_sum, seed_len, q_sp, &part_ix);
+                                uint32_t _k0     = _ry_sh | _qag;
+                                if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) {
+                                    uint32_t _g = cli_csr_gid(bm, rnk, _k0);
+                                    uint32_t _b = coff[_g], _e = coff[_g + 1u];
+                                    uint32_t _s = cli_csr_first_lt(parr, _b, _e, _lim1);
+#if defined(__GNUC__) && !defined(__clang__)
+                                    #pragma GCC unroll 1
+#endif
+                                    for (uint32_t _x = _s; _x < _e; _x++) {
+                                        uint32_t _p1 = parr[_x];
+                                        uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                        uint32_t _ow = p2_hd_to_part(_hd, n_parts);
+                                        p2_push_part_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
+                                    }
+                                }
+                                if (with_trans == 1u) {
+                                    for (uint32_t _r = 0u; _r < ag_bits; _r++) {
+                                        uint32_t _kt = _ry_sh | (_qag ^ (uint32_t)r2b[_r]);
+                                        if ((bm[_kt >> 6] >> (_kt & 63u)) & 1ULL) {
+                                            uint32_t _g  = cli_csr_gid(bm, rnk, _kt);
+                                            uint32_t _b  = coff[_g], _e = coff[_g + 1u];
+                                            uint32_t _s  = cli_csr_first_lt(parr, _b, _e, _lim1);
+                                            uint32_t _kr = _kbase | (_r + 1u);
+        #if defined(__GNUC__) && !defined(__clang__)
+                                    #pragma GCC unroll 1
+#endif
+                                    for (uint32_t _x = _s; _x < _e; _x++) {
+                                                uint32_t _p1 = parr[_x];
+                                                uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                                uint32_t _ow = p2_hd_to_part(_hd, n_parts);
+                                                p2_push_part_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p2_flush_part_wc(my_out_sb, my_wc, n_sb, n_parts);
+        if (job->use_lpt) {
+            for (uint32_t p = 0u; p < n_parts; p++) {
+                uint32_t s = 0u;
+                for (uint32_t sb = 0u; sb < n_sb; sb++) s += my_out_sb[sb][p].len;
+                mt->csr_part_cnt[tid][p] = s;
+            }
+        }
+
+        cli_spin_barrier_wait(&mt->bar);
+
+        if (job->use_lpt) {
+            if (tid == 0) {
+                uint64_t lpt[144];
+                uint32_t act = 0u;
+                for (uint32_t p = 0u; p < n_parts; p++) {
+                    uint32_t tot_p = 0u;
+                    for (int c = 0; c < nth; c++) tot_p += mt->csr_part_cnt[c][p];
+                    if (tot_p > 0u) {
+                        lpt[act++] = ((uint64_t)tot_p << 8) | (uint64_t)p;
+                    }
+                }
+                for (uint32_t a = 1u; a < act; a++) {
+                    uint64_t v = lpt[a];
+                    uint32_t b = a;
+                    while (b > 0u && lpt[b - 1u] < v) {
+                        lpt[b] = lpt[b - 1u];
+                        b--;
+                    }
+                    lpt[b] = v;
+                }
+                for (uint32_t a = 0u; a < act; a++) mt->part_order[a] = (uint32_t)(lpt[a] & 0xFFu);
+                mt->active_parts = act;
+                atomic_store_explicit(&mt->part_ready, 1u, memory_order_release);
+            } else {
+                while (atomic_load_explicit(&mt->part_ready, memory_order_acquire) == 0u) {
+#if defined(__x86_64__) || defined(__i386__)
+                    _mm_pause();
+#endif
+                }
+            }
+        }
+
+        // Stage 2: Dynamic partition stealing directly from csr_outbox[0..nth-1][sb][p] (ZERO copy!)
+        const uint32_t act_parts = job->use_lpt ? mt->active_parts : n_parts;
+        const uint32_t grid_shift = ((grid_words & (grid_words - 1u)) == 0u) ? (uint32_t)__builtin_ctz(grid_words) : 0xFFu;
+        P2ReplayVec *my_replay = &mt->w_replay[tid];
+        P2HspVec    *my_hsps   = &mt->w_hsps[tid];
+        for (;;) {
+            uint32_t oidx = atomic_fetch_add_explicit(&mt->next_part, 1u, memory_order_relaxed);
+            if (oidx >= act_parts) break;
+            uint32_t part_id = job->use_lpt ? mt->part_order[oidx] : oidx;
+
+            uint32_t hd_beg = p2_part_hd_beg(part_id, n_parts);
+            uint32_t hd_end = p2_part_hd_beg(part_id + 1u, n_parts);
+            uint32_t hd_cnt = hd_end - hd_beg;
+            uint32_t * restrict my_drop_ub = mt->part_drop_ub + hd_beg;
+
+            for (uint32_t sb = 0u; sb < n_sb; sb++) {
+                uint32_t sb_qs_beg = st_beg + (sb << sb_shift);
+                if (sb_qs_beg >= st_end) break;
+                uint32_t n_in = 0u;
+                for (int c = 0; c < nth; c++) {
+                    const MtHitVec (*c_sb)[144] = (const MtHitVec (*)[144])mt->csr_outbox[c];
+                    n_in += c_sb[sb][part_id].len;
+                }
+                if (n_in == 0u) continue;
+
+                uint32_t sb_qs_end = (sb_qs_beg + sb_bp < st_end) ? (sb_qs_beg + sb_bp) : st_end;
+                uint32_t sb_p2_base = sb_qs_beg + 1u;
+                uint32_t n_bins = ((sb_qs_end - sb_p2_base) >> w_shift) + 1u;
+
+                my_replay->len = 0u;
+                P2BatchCtx bctx;
+                bctx.ctx        = ctx;
+                bctx.t_v        = t_v;
+                bctx.q_v        = q_v;
+                bctx.hp         = job->hp;
+                bctx.my_grid    = my_grid;
+                bctx.out_replay = my_replay;
+                bctx.grid_words = grid_words;
+                bctx.hd_beg     = hd_beg;
+                bctx.sb_p2_base = sb_p2_base;
+                bctx.w_shift    = w_shift;
+                bctx.w_size     = w_size;
+                bctx.n_bins     = n_bins;
+
+                if (n_tg <= 1u) {
+                    for (int c = 0; c < nth; c++) {
+                        const MtHitVec (*c_sb)[144] = (const MtHitVec (*)[144])mt->csr_outbox[c];
+                        const CliPackedHit * restrict src = c_sb[sb][part_id].data;
+                        const uint32_t cl = c_sb[sb][part_id].len;
+                        for (uint32_t i = 0u; i < cl; i++) {
+                            uint32_t pos1 = src[i].pos1;
+                            uint32_t rel2 = src[i].key >> 4;
+                            uint32_t pos2 = sb_p2_base + rel2;
+                            uint32_t hd   = ((uint32_t)((int32_t)pos1 - (int32_t)pos2)) & CLI_DIAG_HASH_MASK;
+                            p2_grid_mark_sh(my_grid, grid_shift, grid_words,
+                                            hd - hd_beg, rel2 >> w_shift);
+                        }
+                    }
+                    for (int c = 0; c < nth; c++) {
+                        const MtHitVec (*c_sb)[144] = (const MtHitVec (*)[144])mt->csr_outbox[c];
+                        const CliPackedHit * restrict src = c_sb[sb][part_id].data;
+                        const uint32_t cl = c_sb[sb][part_id].len;
+                        if (cl > 0u) {
+                            p2_eval_tg_batch_leaf(&bctx, t_cls, t_len, q_cls, q_len, job->has_sentinel, src, cl);
+                        }
+                    }
+                } else {
+                    if (n_in > mt->w_tg_cap[tid]) {
+                        uint32_t nc = mt->w_tg_cap[tid] ? mt->w_tg_cap[tid] * 2u : 16384u;
+                        while (nc < n_in) nc *= 2u;
+                        free(mt->w_tg_hits[tid]);
+                        mt->w_tg_hits[tid] = (CliPackedHit *)cli_alloc64((size_t)nc * sizeof(CliPackedHit));
+                        mt->w_tg_cap[tid]  = nc;
+                    }
+                    CliPackedHit * restrict tg_hits = mt->w_tg_hits[tid];
+
+                    uint32_t tg_off[65];
+                    uint32_t tg_cur[64];
+                    memset(tg_off, 0, (size_t)(n_tg + 1u) * sizeof(uint32_t));
+
+                    for (int c = 0; c < nth; c++) {
+                        const MtHitVec (*c_sb)[144] = (const MtHitVec (*)[144])mt->csr_outbox[c];
+                        const CliPackedHit * restrict src = c_sb[sb][part_id].data;
+                        const uint32_t cl = c_sb[sb][part_id].len;
+                        for (uint32_t i = 0u; i < cl; i++) {
+                            uint32_t pos1 = src[i].pos1;
+                            uint32_t rel2 = src[i].key >> 4;
+                            uint32_t pos2 = sb_p2_base + rel2;
+                            uint32_t hd   = ((uint32_t)((int32_t)pos1 - (int32_t)pos2)) & CLI_DIAG_HASH_MASK;
+                            p2_grid_mark_sh(my_grid, grid_shift, grid_words,
+                                            hd - hd_beg, rel2 >> w_shift);
+                            tg_off[pos1 >> tg_shift]++;
+                        }
+                    }
+                    uint32_t gsum = 0u;
+                    for (uint32_t tg = 0u; tg < n_tg; tg++) {
+                        uint32_t cnt = tg_off[tg];
+                        tg_off[tg] = gsum;
+                        tg_cur[tg] = gsum;
+                        gsum += cnt;
+                    }
+                    tg_off[n_tg] = gsum;
+
+                    for (int c = 0; c < nth; c++) {
+                        const MtHitVec (*c_sb)[144] = (const MtHitVec (*)[144])mt->csr_outbox[c];
+                        const CliPackedHit * restrict src = c_sb[sb][part_id].data;
+                        const uint32_t cl = c_sb[sb][part_id].len;
+                        for (uint32_t i = 0u; i < cl; i++) {
+                            CliPackedHit h = src[i];
+                            tg_hits[tg_cur[h.pos1 >> tg_shift]++] = h;
+                        }
+                    }
+
+                    for (int32_t tg = (int32_t)n_tg - 1; tg >= 0; tg--) {
+                        uint32_t ib = tg_off[tg];
+                        uint32_t ie = tg_off[tg + 1];
+                        if (ib < ie) {
+                            p2_eval_tg_batch_leaf(&bctx, t_cls, t_len, q_cls, q_len, job->has_sentinel,
+                                                  tg_hits + ib, ie - ib);
+                        }
+                    }
+                }
+
+                if (my_replay->len > 0u) {
+                    uint32_t n_rep = my_replay->len;
+                    if (n_rep > mt->w_rcap[tid]) {
+                        uint32_t nc = mt->w_rcap[tid] ? mt->w_rcap[tid] * 2u : 4096u;
+                        while (nc < n_rep) nc *= 2u;
+                        free(mt->w_ra[tid]);
+                        free(mt->w_rb[tid]);
+                        mt->w_ra[tid]   = (P2ReplayRec *)cli_alloc64((size_t)nc * sizeof(P2ReplayRec));
+                        mt->w_rb[tid]   = (P2ReplayRec *)cli_alloc64((size_t)nc * sizeof(P2ReplayRec));
+                        mt->w_rcap[tid] = nc;
+                    }
+                    uint32_t max_key = ((sb_qs_end - sb_p2_base) << 4) | 15u;
+                    P2ReplayRec *sorted = p2_sort_replay_ord(my_replay->data, mt->w_rb[tid], n_rep, max_key);
+                    for (uint32_t r = 0u; r < n_rep; r++) {
+                        const P2ReplayRec rec = sorted[r];
+                        uint32_t pos1 = rec.pos1;
+                        uint32_t pos2 = sb_p2_base + (rec.key >> 4);
+                        int32_t  diag = (int32_t)pos1 - (int32_t)pos2;
+                        uint32_t hd   = ((uint32_t)diag) & CLI_DIAG_HASH_MASK;
+                        uint32_t lhd  = hd - hd_beg;
+                        const uint32_t ep = job->ep;
+
+                        uint64_t entry = ctx->diag_tab[hd];
+                        uint32_t oldDiagEnd = ((uint32_t)(entry >> 32) == ep) ? (uint32_t)entry : 0u;
+                        if (oldDiagEnd > pos2 - seed_len) continue;
+
+                        uint32_t extent = pos2 + rec.right_scanned;
+                        uint32_t newDiagEnd = (extent > oldDiagEnd) ? extent : oldDiagEnd;
+                        ctx->diag_tab[hd] = ((uint64_t)ep << 32) | (uint64_t)newDiagEnd;
+
+                        if (!rec.is_cand) continue;
+
+                        uint32_t cur_old = oldDiagEnd;
+                        int64_t  sl64    = (int64_t)cur_old + (int64_t)diag;
+                        uint32_t stop_l_cur = (sl64 > 0) ? (uint32_t)sl64 : 0u;
+                        uint32_t unclip_stop_l = (diag > 0) ? (uint32_t)diag : 0u;
+                        if (stop_l_cur < unclip_stop_l) stop_l_cur = unclip_stop_l;
+
+                        uint32_t max_l_cur = pos1 - stop_l_cur;
+                        const score xDrop  = job->hp->xDrop;
+                        const scorerow *raw_sub = job->hp->scoring->sub;
+                        const int use_cls  = (t_cls != NULL && q_cls != NULL && ctx->xdrop16_safe);
+                        const int has_sent = job->has_sentinel;
+                        score lrun = 0, lbest = 0;
+                        uint32_t lsc = 0u;
+                        if (use_cls) {
+                            const int16_t *msub64 = ctx->msub64;
+                            while (lsc < max_l_cur && lrun >= lbest - xDrop) {
+                                int16_t sv16 = msub64[cli_tcls4_scalar(t_cls, pos1 - 1u - lsc) | q_cls[pos2 - 1u - lsc]];
+                                score sv = (has_sent && sv16 > 16384) ? raw_sub[t_v[pos1 - 1u - lsc]][q_v[pos2 - 1u - lsc]] : (score)sv16;
+                                lrun += sv;
+                                lsc++;
+                                if (lrun > lbest) lbest = lrun;
+                            }
+                        } else {
+                            while (lsc < max_l_cur && lrun >= lbest - xDrop) {
+                                lrun += raw_sub[t_v[pos1 - 1u - lsc]][q_v[pos2 - 1u - lsc]];
+                                lsc++;
+                                if (lrun > lbest) lbest = lrun;
+                            }
+                        }
+
+                        uint32_t l_reach = pos2 - lsc;
+                        if (l_reach > cur_old) {
+                            if (l_reach <= my_drop_ub[lhd]) {
+                                uint32_t r_beg = (l_reach > w_size + 1u) ? (l_reach - w_size - 1u) : (seed_len - 1u);
+                                if (r_beg < seed_len - 1u) r_beg = seed_len - 1u;
+                                p2_reprobe_range_for_hdiag(ctx, NULL, t_v, t_cls, t_len, q_v, q_cls, q_len, job->hp,
+                                                           self_mode, opp_sum, q_sp,
+                                                           r_beg, sb_qs_beg, pos2, hd, &cur_old);
+                            }
+                            uint32_t min_p2 = (l_reach > w_size) ? (l_reach - w_size) : sb_p2_base;
+                            if (min_p2 < sb_p2_base) min_p2 = sb_p2_base;
+                            if (pos2 > sb_p2_base + w_size) {
+                                uint32_t max_p2 = pos2 - w_size;
+                                uint32_t b_lo = (min_p2 - sb_p2_base) >> w_shift;
+                                uint32_t b_hi = (max_p2 - sb_p2_base) >> w_shift;
+                                if (b_hi >= n_bins) b_hi = n_bins - 1u;
+                                for (uint32_t bc = b_lo; bc <= b_hi; bc++) {
+                                    if (p2_grid_bin_seen1(my_grid, grid_words, lhd, bc) &&
+                                        !p2_grid_bin_seen2(my_grid, grid_words, lhd, bc)) {
+                                        uint32_t rb = sb_qs_beg + (bc << w_shift);
+                                        uint32_t re = rb + w_size;
+                                        if (re > sb_qs_end) re = sb_qs_end;
+                                        p2_reprobe_range_for_hdiag(ctx, NULL, t_v, t_cls, t_len, q_v, q_cls, q_len, job->hp,
+                                                                   self_mode, opp_sum, q_sp,
+                                                                   rb, re, pos2, hd, &cur_old);
+                                    }
+                                }
+                            }
+                            if (cur_old > newDiagEnd) {
+                                ctx->diag_tab[hd] = ((uint64_t)ep << 32) | (uint64_t)cur_old;
+                            }
+                        }
+
+                        int64_t final_sl64 = (int64_t)cur_old + (int64_t)diag;
+                        uint32_t stop_l_pos = (final_sl64 > 0) ? (uint32_t)final_sl64 : 0u;
+                        int64_t final_rl64 = (int64_t)q_len + (int64_t)diag;
+                        uint32_t stop_r_pos = ((int64_t)t_len <= final_rl64) ? t_len : (uint32_t)final_rl64;
+
+                        uint32_t hp1, hp2, hln;
+                        score hsim;
+                        if (cli_eval_hsp_candidate(t_v, q_v, pos1, pos2, diag, stop_l_pos, stop_r_pos,
+                                                   job->hp, &hp1, &hp2, &hln, &hsim)) {
+                            uint64_t strip_ord = ((uint64_t)sb << 56) | ((uint64_t)rec.key << 32) | (uint64_t)(0xFFFFFFFFu - pos1);
+                            p2_hspvec_push(my_hsps, strip_ord, hp1, hp2, hln, hsim);
+                        }
+                    }
+                }
+
+                {
+                    uint32_t max_w = (n_bins - 1u) >> 5;
+                    for (uint32_t lhd = 0u; lhd < hd_cnt; lhd++) {
+                        uint64_t *row = &my_grid[(size_t)lhd * grid_words];
+                        for (int32_t w = (int32_t)max_w; w >= 0; w--) {
+                            uint32_t lo = (uint32_t)row[w];
+                            if (lo != 0u) {
+                                uint32_t b_hi = ((uint32_t)w << 5) + (31u - (uint32_t)__builtin_clz(lo));
+                                uint32_t ub   = sb_p2_base + ((b_hi + 2u) << w_shift);
+                                if (ub > my_drop_ub[lhd]) my_drop_ub[lhd] = ub;
+                                break;
+                            }
+                        }
+                    }
+                    memset(my_grid, 0, (size_t)hd_cnt * grid_words * sizeof(uint64_t));
+                }
+            }
+        }
+
+        cli_spin_barrier_wait(&mt->bar);
+
+        if (tid == 0) {
+            uint32_t tot_hsps = 0u;
+            for (int w = 0; w < nth; w++) tot_hsps += mt->w_hsps[w].len;
+            if (tot_hsps > 0u) {
+                if (tot_hsps > mt->merge_cap) {
+                    uint32_t nc = mt->merge_cap ? mt->merge_cap * 2u : 1024u;
+                    while (nc < tot_hsps) nc *= 2u;
+                    mt->merge_buf = (P2HspRec *)realloc(mt->merge_buf, (size_t)nc * sizeof(P2HspRec));
+                    if (!mt->merge_buf) { perror("realloc P2 csr merge_buf"); exit(1); }
+                    mt->merge_cap = nc;
+                }
+                uint32_t off = 0u;
+                for (int w = 0; w < nth; w++) {
+                    uint32_t wl = mt->w_hsps[w].len;
+                    if (wl > 0u) {
+                        memcpy(mt->merge_buf + off, mt->w_hsps[w].data, (size_t)wl * sizeof(P2HspRec));
+                        off += wl;
+                    }
+                }
+                if (tot_hsps > 1u) {
+                    p2_sort_hsp_ord(mt->merge_buf, tot_hsps);
+                }
+                if (job->out_hsps_opt != NULL) {
+                    for (uint32_t k = 0u; k < tot_hsps; k++) {
+                        P2HspRec h = mt->merge_buf[k];
+                        uint64_t glob_ord = ((uint64_t)h.hsp_pos2 << 32) | (uint64_t)k;
+                        p2_hspvec_push(job->out_hsps_opt, glob_ord, h.hsp_pos1, h.hsp_pos2, h.hsp_len, h.sim);
+                    }
+                } else {
+                    hitprocinfo *hp = job->hp;
+                    if (hp->anchors != NULL && *(hp->anchors) != NULL) {
+                        (*(hp->anchors))->haveScores = true;
+                    }
+                    for (uint32_t k = 0u; k < tot_hsps; k++) {
+                        P2HspRec h = mt->merge_buf[k];
+                        (*hp->reporter)(hp->reporterInfo, h.hsp_pos1, h.hsp_pos2, h.hsp_len, h.sim);
+                    }
+                }
+            }
+        }
+        cli_spin_barrier_wait(&mt->bar);
+
+        st_beg = st_end;
+    }
+}
+
+static void p2_search_csr_mt(
+    FastCliEngine *ctx,
+    const u8 *t_v, const u8 *t_cls, uint32_t t_len,
+    const u8 *q_v, const u8 *q_cls, uint32_t q_len,
+    hitprocinfo *hp,
+    int nth,
+    int self_mode, uint64_t opp_sum, const seqpartition *q_sp,
+    P2HspVec *out_hsps_opt
+) {
+    if (nth > CLI_MAX_THREADS) nth = CLI_MAX_THREADS;
+    uint32_t max_span_bits = (32u - ctx->ag_bits < 20u) ? (32u - ctx->ag_bits) : 20u;
+    uint32_t sb_shift      = p2_cfg_csr_sb_shift(max_span_bits);
+    uint32_t max_tile_bits = (sb_shift + 4u < max_span_bits) ? (sb_shift + 4u) : max_span_bits;
+    uint32_t span_bits     = (20u < max_tile_bits) ? 20u : max_tile_bits;
+    const char *span_e     = getenv("RC_P2_SPAN");
+    if (span_e && span_e[0]) {
+        long sv = atol(span_e);
+        if (sv >= 16384L) {
+            uint32_t b = 14u;
+            while ((1UL << (b + 1u)) <= (unsigned long)sv && b < max_tile_bits) b++;
+            span_bits = (b >= sb_shift) ? b : sb_shift;
+        }
+    }
+    uint32_t tile_span     = 1u << span_bits;
+    uint32_t w_shift       = p2_cfg_csr_w_shift();
+
+    uint32_t l3_tile_bp = cli_get_l3_tile_bases(t_len);
+    uint32_t tg_shift   = 19u;
+    uint32_t n_tg       = 1u;
+    if (l3_tile_bp > 0u && t_len > l3_tile_bp) {
+        while (tg_shift < 30u && (t_len >> tg_shift) >= 64u) tg_shift++;
+        n_tg = ((t_len - 1u) >> tg_shift) + 1u;
+    }
+
+    cli_reset_diag_hash(ctx);
+    MtCsrShared *sh = cli_ensure_mt_pool(ctx, nth);
+    P2MtState   *mt = p2_ensure_mt_state(ctx, nth);
+    memset(mt->part_drop_ub, 0, CLI_DIAG_HASH_SIZE * sizeof(uint32_t));
+    cli_spin_barrier_init(&mt->bar, (uint32_t)nth);
+
+    P2CsrMtJobArg job;
+    job.ctx          = ctx;
+    job.sh           = sh;
+    job.mt           = mt;
+    job.t_v          = t_v;
+    job.t_cls        = t_cls;
+    job.t_len        = t_len;
+    job.q_v          = q_v;
+    job.q_cls        = q_cls;
+    job.q_len        = q_len;
+    job.hp           = hp;
+    job.self_mode    = self_mode;
+    job.has_sentinel = (ctx->t_has_sent | ctx->q_has_sent);
+    job.opp_sum      = opp_sum;
+    job.q_sp         = q_sp;
+    job.out_hsps_opt = out_hsps_opt;
+    job.ep           = ctx->cur_epoch;
+    const char *lpt_e = getenv("RC_P2_LPT");
+    job.use_lpt      = (lpt_e && lpt_e[0] == '0') ? 0 : 1;
+    job.tile_span    = tile_span;
+    job.sb_shift     = sb_shift;
+    job.w_shift      = w_shift;
+    job.tg_shift     = tg_shift;
+    job.n_tg         = n_tg;
+
+    cli_pool_parallel_run(p2_csr_mt_worker, &job, nth);
+}
+
 static void p2_search_strand_mt(
     FastCliEngine *ctx,
     const u8 *t_v, const u8 *t_cls, uint32_t t_len,
@@ -2566,6 +4046,16 @@ static void p2_search_strand_mt(
         p2_search_strand_st(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, hp,
                             self_mode, opp_sum, q_sp, out_hsps_opt);
         return;
+    }
+    if (ctx->use_csr && ctx->csr_bm != NULL && t_cls != NULL && q_cls != NULL &&
+        ctx->n_t_seeds >= 4096u && (q_len - ctx->seed_len + 1u) >= 4096u &&
+        p2_cfg_q_super_bp() >= 16384u) {
+        const char *no_csr = getenv("RC_P2_NO_CSR");
+        if (!no_csr || no_csr[0] != '1') {
+            p2_search_csr_mt(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, hp,
+                             nth, self_mode, opp_sum, q_sp, out_hsps_opt);
+            return;
+        }
     }
     if (nth > CLI_MAX_THREADS) nth = CLI_MAX_THREADS;
 

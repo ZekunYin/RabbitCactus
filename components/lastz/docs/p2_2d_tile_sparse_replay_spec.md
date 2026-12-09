@@ -141,4 +141,13 @@ Consequently:
    - `+` strand completes all `Q_super` strips and commits all HSPs before `rev_comp_sequence(query)` and `-` strand execution with `cli_reset_diag_hash`.
 5. **`librc_lastz.a` & PGO**:
    - `p2_tiled_search.h` / `fast_cli_bridge.c` compile into both `rabbitlastz` and `librc_lastz.a` (`lz_inproc_*`), preserving `g_ext_shm_ptr`, `g_priv_thp_ptr`, `g_pool_cpuset`, `g_workers_per_sock`, and all `ISA=native`, `ISA=avx2`, `ISA=scalar` targets.
-   - Hot leaf functions carry `__attribute__((hot, noinline, flatten))` for PGO compatibility and zero `.cold` splitting.
+   - Hot leaf functions carry `__attribute__((hot, noinline))` plus GCC-guarded `no-peel-loops,no-unroll-loops,no-tracer` (`P2_NO_PGO_UNROLL`) so `--step=48` PGO training does not unroll/peel short `pos_arr` loops or emit `.cold` splits (`0` `.cold` `p2_*` symbols).
+
+---
+
+## 5. Production CSR-Fed `hDiag`-Partitioned MT Engine (`p2_search_csr_mt`)
+
+When `ctx->use_csr != 0`, `n_t_seeds >= 4096`, `q_len - seed_len + 1 >= 4096`, and `nth > 1`, `p2_search_strand_mt` dispatches to `p2_search_csr_mt` (`p2_tiled_search.h`):
+- **Super-tile & Strip Geometry**: `tile_span` defaults to `1 Mbp` (`span_bits = min(20, 32 - ag_bits)`), subdivided into `n_sb = 16` `Q_super` strips of `64 Kbp` (`sb_shift = 16`) with neighbor grid window `W = 64 bp` (`w_shift = 6`, `grid_words = 32` `uint64_t`s per `hDiag`).
+- **`hDiag` Partitioning & LPT Work-Stealing**: `65536` `hDiag` buckets are divided into `n_parts = min(144, nth * 3)` contiguous ranges (`108` partitions at `nth = 36` threads -> `~608` `hDiag`s / `~152 KiB` private `my_grid` per worker). Stage 1b dynamically steals `16` `RY` buckets per atomic step across the shared target CSR (`pos_arr`) and routes hits via a `16 x P x 8`-hit (`64B`-aligned `_mm512_stream_si512` NT) write-combiner `P2CsrWc` into `[tid][sb][part]`. Stage 2 steals partitions in Longest-Processing-Time-first (`LPT`) order by total hit count.
+- **Zero-Duplicate Pre-Screening & Sparse Replay**: `p2_eval_tg_batch_leaf` performs branchless `my_grid` neighbor check, `Step B` (`32`-bp `YMM` VNNI right upper bound + `64`-bp `ZMM` VNNI left exact4 filter), and forwards surviving `pre_vr` / `pre_lscore64` / `pre_lrel64` into `p2_eval_unclipped_avx512_preloaded` (`defer_right_vm = 0`) without re-running `cli_vnni_left64_exact4_from_eo`. Only interactive/long/candidate hits (`~10%`) enter `w_replay`, sorted by `1024`-bucket `10+10`-bit `p2_sort_replay_ord` (`n <= 64` insertion fallback) and committed in exact canonical `ord(h)` order.

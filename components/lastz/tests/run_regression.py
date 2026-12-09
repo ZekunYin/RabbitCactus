@@ -253,8 +253,13 @@ def main():
         cc = os.environ.get("CC", "")
         with tempfile.TemporaryDirectory(prefix="rlz_isa_build_") as bd:
             bdir = Path(bd)
+            repo_include = ROOT.parent.parent / "include"
             for isa in ("scalar", "avx2", "native"):
-                wdir = bdir / isa
+                isa_root = bdir / isa
+                wdir = isa_root / "components" / "lastz"
+                wdir.parent.mkdir(parents=True, exist_ok=True)
+                if repo_include.is_dir():
+                    (isa_root / "include").symlink_to(repo_include)
                 shutil.copytree(ROOT, wdir, ignore=shutil.ignore_patterns(".git", "*.o", "dropin", "rabbitlastz", "rabbitlastz-fill", "bench_1core"))
                 make_cmd = ["make", "-C", str(wdir), f"ISA={isa}", "-j", str(os.cpu_count() or 4), "rabbitlastz", "rabbitlastz-fill"]
                 if cc:
