@@ -50,4 +50,13 @@ void rcPafDataset_destruct(RcPafDataset *ds);
  */
 stPinchIterator *rcPinchIterator_constructFromDataset(const RcPafDataset *ds, bool sortByScoreDesc);
 
+/*
+ * If it was constructed via rcPinchIterator_constructFromDataset, outputs ds, optional order array,
+ * and current alignmentTrim, returning true; otherwise returns false.
+ */
+bool rcPinchIterator_getDataset(const stPinchIterator *it,
+                                const RcPafDataset **dsOut,
+                                const int64_t **orderOut,
+                                int64_t *trimOut);
+
 #endif /* RC_PAF_MEM_H_ */

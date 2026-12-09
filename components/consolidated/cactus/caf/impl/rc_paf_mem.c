@@ -515,17 +515,74 @@ static void rcMemPinchIter_destruct(RcMemPinchIterArg *arg) {
     free(arg);
 }
 
+static inline bool rcScoreIdx_lessDesc(const RcScoreIdx *x, const RcScoreIdx *y) {
+    if (x->score != y->score) return x->score > y->score;
+    return x->origIdx < y->origIdx;
+}
+
+static void rcScoreIdx_parallelSortRec(RcScoreIdx *arr, RcScoreIdx *scratch, int64_t l, int64_t r, int depth) {
+    int64_t n = r - l;
+    if (n <= 16384 || depth <= 0) {
+        qsort(arr + l, (size_t)n, sizeof(RcScoreIdx), rcScoreIdx_cmpDesc);
+        return;
+    }
+    int64_t m = l + n / 2;
+#if defined(_OPENMP)
+    #pragma omp task shared(arr, scratch) if(depth > 0)
+    rcScoreIdx_parallelSortRec(arr, scratch, l, m, depth - 1);
+    rcScoreIdx_parallelSortRec(arr, scratch, m, r, depth - 1);
+    #pragma omp taskwait
+#else
+    rcScoreIdx_parallelSortRec(arr, scratch, l, m, 0);
+    rcScoreIdx_parallelSortRec(arr, scratch, m, r, 0);
+#endif
+    int64_t i = l, j = m, k = l;
+    while (i < m && j < r) {
+        if (rcScoreIdx_lessDesc(&arr[i], &arr[j])) {
+            scratch[k++] = arr[i++];
+        } else {
+            scratch[k++] = arr[j++];
+        }
+    }
+    while (i < m) scratch[k++] = arr[i++];
+    while (j < r) scratch[k++] = arr[j++];
+    memcpy(arr + l, scratch + l, (size_t)n * sizeof(RcScoreIdx));
+}
+
 stPinchIterator *rcPinchIterator_constructFromDataset(const RcPafDataset *ds, bool sortByScoreDesc) {
     RcMemPinchIterArg *arg = st_calloc(1, sizeof(RcMemPinchIterArg));
     arg->ds = ds;
     if (sortByScoreDesc && ds->numRecs > 0) {
         RcScoreIdx *tmp = st_malloc((size_t)ds->numRecs * sizeof(RcScoreIdx));
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) if(ds->numRecs >= 16384)
+#endif
         for (int64_t i = 0; i < ds->numRecs; i++) {
             tmp[i].score = ds->recs[i].score;
             tmp[i].origIdx = i;
         }
+#if defined(_OPENMP)
+        if (ds->numRecs >= 32768 && omp_get_max_threads() > 1) {
+            RcScoreIdx *scratch = st_malloc((size_t)ds->numRecs * sizeof(RcScoreIdx));
+            int maxT = omp_get_max_threads();
+            int depth = 0;
+            while ((1 << depth) < maxT * 2 && depth < 10) depth++;
+            #pragma omp parallel
+            {
+                #pragma omp single nowait
+                rcScoreIdx_parallelSortRec(tmp, scratch, 0, ds->numRecs, depth);
+            }
+            free(scratch);
+        } else {
+            qsort(tmp, (size_t)ds->numRecs, sizeof(RcScoreIdx), rcScoreIdx_cmpDesc);
+        }
+#else
         qsort(tmp, (size_t)ds->numRecs, sizeof(RcScoreIdx), rcScoreIdx_cmpDesc);
+#endif
         arg->order = st_malloc((size_t)ds->numRecs * sizeof(int64_t));
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) if(ds->numRecs >= 16384)
+#endif
         for (int64_t i = 0; i < ds->numRecs; i++) {
             arg->order[i] = tmp[i].origIdx;
         }
@@ -538,4 +595,18 @@ stPinchIterator *rcPinchIterator_constructFromDataset(const RcPafDataset *ds, bo
     it->destructAlignmentArg = (void (*)(void *))rcMemPinchIter_destruct;
     it->startAlignmentStack = (void *(*)(void *))rcMemPinchIter_reset;
     return it;
+}
+
+bool rcPinchIterator_getDataset(const stPinchIterator *it,
+                                const RcPafDataset **dsOut,
+                                const int64_t **orderOut,
+                                int64_t *trimOut) {
+    if (it == NULL || it->getNextAlignment != (stPinch *(*)(void *, stPinch *))rcMemPinchIter_getNext) {
+        return false;
+    }
+    const RcMemPinchIterArg *arg = (const RcMemPinchIterArg *)it->alignmentArg;
+    if (dsOut) *dsOut = arg->ds;
+    if (orderOut) *orderOut = arg->order;
+    if (trimOut) *trimOut = it->alignmentTrim;
+    return true;
 }

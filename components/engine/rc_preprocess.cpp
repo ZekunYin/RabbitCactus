@@ -2,14 +2,18 @@
 #include "../../include/rc_core/rc_red_api.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <omp.h>
 #include <sstream>
 #include <stdexcept>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -26,7 +30,127 @@ struct RawFastaRecord {
     std::string seq;
 };
 
-static void readSingleFastaMaybeGz(const std::string &path, std::vector<RawFastaRecord> &records) {
+static bool endsWithIgnoreCase(const std::string &s, const char *suffix) {
+    size_t sl = std::strlen(suffix);
+    if (s.size() < sl) return false;
+    for (size_t i = 0; i < sl; ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[s.size() - sl + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void readSingleFastaUncompressedFast(const std::string &path,
+                                            std::vector<RawFastaRecord> &records,
+                                            int threads) {
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        throw std::runtime_error("Unable to open input FASTA file: " + path);
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        ::close(fd);
+        throw std::runtime_error("Unable to stat input FASTA file: " + path);
+    }
+    if (st.st_size == 0) {
+        ::close(fd);
+        return;
+    }
+    const size_t fsize = static_cast<size_t>(st.st_size);
+    void *mp = ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (mp == MAP_FAILED) {
+        throw std::runtime_error("mmap failed for FASTA file: " + path);
+    }
+    const char *buf = static_cast<const char *>(mp);
+    const char *end = buf + fsize;
+
+    struct Span {
+        size_t hdrStart, hdrEnd;
+        size_t bodyStart, bodyEnd;
+    };
+    std::vector<Span> spans;
+    const char *p = buf;
+    while (p < end) {
+        while (p < end && (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t')) ++p;
+        if (p >= end) break;
+        if (*p != '>') {
+            const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+            p = nl ? (nl + 1) : end;
+            continue;
+        }
+        size_t hs = static_cast<size_t>((p + 1) - buf);
+        const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+        size_t he = nl ? static_cast<size_t>(nl - buf) : fsize;
+        while (he > hs && (buf[he - 1] == '\r' || buf[he - 1] == '\n')) --he;
+        size_t bs = nl ? static_cast<size_t>((nl + 1) - buf) : fsize;
+        /* Find next '\n>' */
+        const char *q = buf + bs;
+        size_t be = fsize;
+        while (q < end) {
+            const char *gt = static_cast<const char *>(std::memchr(q, '>', static_cast<size_t>(end - q)));
+            if (!gt) break;
+            if (gt == buf || *(gt - 1) == '\n') {
+                be = static_cast<size_t>(gt - buf);
+                break;
+            }
+            q = gt + 1;
+        }
+        spans.push_back(Span{hs, he, bs, be});
+        p = buf + be;
+    }
+
+    const size_t baseIdx = records.size();
+    const size_t nNew = spans.size();
+    records.resize(baseIdx + nNew);
+    for (size_t i = 0; i < nNew; ++i) {
+        records[baseIdx + i].header.assign(buf + spans[i].hdrStart, spans[i].hdrEnd - spans[i].hdrStart);
+    }
+    const int useT = std::max(1, threads);
+    #pragma omp parallel for num_threads(useT) schedule(dynamic, 1) if(nNew >= 2 && useT > 1)
+    for (size_t i = 0; i < nNew; ++i) {
+        const char *bp = buf + spans[i].bodyStart;
+        const char *bend = buf + spans[i].bodyEnd;
+        const size_t rawLen = static_cast<size_t>(bend - bp);
+        std::string &out = records[baseIdx + i].seq;
+        out.resize(rawLen);
+        size_t w = 0;
+        const char *cur = bp;
+        while (cur < bend) {
+            const char *nl = static_cast<const char *>(std::memchr(cur, '\n', static_cast<size_t>(bend - cur)));
+            const char *le = nl ? nl : bend;
+            size_t len = static_cast<size_t>(le - cur);
+            while (len > 0 && (cur[len - 1] == '\r' || cur[len - 1] == ' ' || cur[len - 1] == '\t')) --len;
+            /* Fast check for leading/interior spaces rare in FASTA */
+            const char *sp = static_cast<const char *>(std::memchr(cur, ' ', len));
+            const char *tb = static_cast<const char *>(std::memchr(cur, '\t', len));
+            if (!sp && !tb) {
+                if (len > 0) {
+                    std::memcpy(&out[w], cur, len);
+                    w += len;
+                }
+            } else {
+                for (size_t k = 0; k < len; ++k) {
+                    unsigned char ch = static_cast<unsigned char>(cur[k]);
+                    if (!std::isspace(ch)) out[w++] = static_cast<char>(ch);
+                }
+            }
+            cur = nl ? (nl + 1) : bend;
+        }
+        out.resize(w);
+    }
+    ::munmap(mp, fsize);
+}
+
+static void readSingleFastaMaybeGz(const std::string &path,
+                                   std::vector<RawFastaRecord> &records,
+                                   int threads) {
+    if (!endsWithIgnoreCase(path, ".gz")) {
+        readSingleFastaUncompressedFast(path, records, threads);
+        return;
+    }
     gzFile gz = gzopen(path.c_str(), "rb");
     if (!gz) {
         throw std::runtime_error("Unable to open input FASTA file: " + path);
@@ -44,7 +168,6 @@ static void readSingleFastaMaybeGz(const std::string &path, std::vector<RawFasta
         if (!hasNewline && !gzeof(gz)) {
             continue;
         }
-        /* Strip trailing \r\n */
         while (!pendingLine.empty() && (pendingLine.back() == '\n' || pendingLine.back() == '\r')) {
             pendingLine.pop_back();
         }
@@ -73,7 +196,7 @@ static void readSingleFastaMaybeGz(const std::string &path, std::vector<RawFasta
     gzclose(gz);
 }
 
-static std::vector<RawFastaRecord> loadRawFastaOrDir(const std::string &path) {
+static std::vector<RawFastaRecord> loadRawFastaOrDir(const std::string &path, int threads) {
     std::vector<RawFastaRecord> recs;
     if (std::filesystem::is_directory(path)) {
         std::vector<std::string> entries;
@@ -84,10 +207,10 @@ static std::vector<RawFastaRecord> loadRawFastaOrDir(const std::string &path) {
         }
         std::sort(entries.begin(), entries.end());
         for (const auto &ep : entries) {
-            readSingleFastaMaybeGz(ep, recs);
+            readSingleFastaMaybeGz(ep, recs, threads);
         }
     } else {
-        readSingleFastaMaybeGz(path, recs);
+        readSingleFastaMaybeGz(path, recs, threads);
     }
     return recs;
 }
@@ -96,13 +219,30 @@ static bool isValidAssemblyHubChar(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == ':' || c == '.';
 }
 
+struct SanitizeLut {
+    uint8_t tbl[256];
+    constexpr SanitizeLut() : tbl{} {
+        const char *keep = "ACGTNacgtn";
+        for (int i = 0; keep[i]; ++i) tbl[static_cast<uint8_t>(keep[i])] = static_cast<uint8_t>(keep[i]);
+        const char *upIupac = "RYSWKMBDHVU";
+        for (int i = 0; upIupac[i]; ++i) tbl[static_cast<uint8_t>(upIupac[i])] = 'N';
+        const char *loIupac = "ryswkmbdhvu";
+        for (int i = 0; loIupac[i]; ++i) tbl[static_cast<uint8_t>(loIupac[i])] = 'n';
+    }
+};
+static constexpr SanitizeLut kSanitizeLut{};
+
 static void sanitizeRecordsInPlace(const std::string &eventName,
                                    const CactusConfig &config,
-                                   std::vector<RawFastaRecord> &recs) {
+                                   std::vector<RawFastaRecord> &recs,
+                                   int threads) {
     std::unordered_set<std::string> seen;
     const std::string idPrefix = "id=" + eventName + "|";
+    const size_t nRecs = recs.size();
+    std::vector<std::string> baseNames(nRecs);
 
-    for (auto &r : recs) {
+    for (size_t ri = 0; ri < nRecs; ++ri) {
+        auto &r = recs[ri];
         std::string h = r.header;
         if (config.cutHeadersActive) {
             if (!config.cutAfter.empty()) {
@@ -118,13 +258,11 @@ static void sanitizeRecordsInPlace(const std::string &eventName,
                 }
             }
         } else {
-            /* sanitize_fasta_header always takes first whitespace token */
             size_t ws = 0;
             while (ws < h.size() && !std::isspace(static_cast<unsigned char>(h[ws]))) ++ws;
             h.erase(ws);
         }
 
-        /* Strip existing id=...| prefix before uniqueness & character check */
         std::string baseName = h;
         if (baseName.rfind("id=", 0) == 0) {
             size_t bar = baseName.find('|');
@@ -152,33 +290,166 @@ static void sanitizeRecordsInPlace(const std::string &eventName,
         }
 
         r.header = idPrefix + baseName;
+        baseNames[ri] = std::move(baseName);
+    }
 
-        /* Match upstream `cactus_sanitizeFastaHeaders` base sanitization 100%:
-         *   - A,C,G,T,N / a,c,g,t,n : preserved verbatim
-         *   - IUPAC ambiguity codes {R,Y,S,W,K,M,B,D,H,V,U} -> 'N', lowercase -> 'n'
-         *   - Any other non-ACGTN character -> error */
-        for (size_t pos = 0; pos < r.seq.size(); ++pos) {
-            const char ch = r.seq[pos];
-            switch (ch) {
-                case 'A': case 'C': case 'G': case 'T': case 'N':
-                case 'a': case 'c': case 'g': case 't': case 'n':
-                    break;
-                case 'R': case 'Y': case 'S': case 'W': case 'K': case 'M':
-                case 'B': case 'D': case 'H': case 'V': case 'U':
-                    r.seq[pos] = 'N';
-                    break;
-                case 'r': case 'y': case 's': case 'w': case 'k': case 'm':
-                case 'b': case 'd': case 'h': case 'v': case 'u':
-                    r.seq[pos] = 'n';
-                    break;
-                default:
-                    throw std::runtime_error(
-                        std::string("Non-ACGTN (or IUPAC) character '") + ch +
-                        "' found at position " + std::to_string(pos) +
-                        " of FASTA sequence " + baseName + " in event " + eventName);
+    std::atomic<size_t> firstErrRec{nRecs};
+    std::vector<size_t> errPos(nRecs, 0);
+    std::vector<char> errChar(nRecs, 0);
+    const int useT = std::max(1, threads);
+    #pragma omp parallel for num_threads(useT) schedule(dynamic, 1) if(nRecs >= 2 && useT > 1)
+    for (size_t ri = 0; ri < nRecs; ++ri) {
+        if (firstErrRec.load(std::memory_order_relaxed) < ri) continue;
+        std::string &seq = recs[ri].seq;
+        uint8_t *p = reinterpret_cast<uint8_t *>(seq.data());
+        const size_t len = seq.size();
+        for (size_t pos = 0; pos < len; ++pos) {
+            uint8_t mapped = kSanitizeLut.tbl[p[pos]];
+            if (mapped == 0) {
+                errPos[ri] = pos;
+                errChar[ri] = static_cast<char>(p[pos]);
+                size_t curMin = firstErrRec.load(std::memory_order_relaxed);
+                while (ri < curMin && !firstErrRec.compare_exchange_weak(curMin, ri, std::memory_order_relaxed)) {}
+                break;
             }
+            p[pos] = mapped;
         }
     }
+    const size_t errIdx = firstErrRec.load();
+    if (errIdx < nRecs) {
+        throw std::runtime_error(
+            std::string("Non-ACGTN (or IUPAC) character '") + errChar[errIdx] +
+            "' found at position " + std::to_string(errPos[errIdx]) +
+            " of FASTA sequence " + baseNames[errIdx] + " in event " + eventName);
+    }
+}
+
+static uint64_t buildSeqStoreFromSanitizedRecords(const std::vector<RawFastaRecord> &recs,
+                                                  bool unmaskSoft,
+                                                  int threads,
+                                                  RcSeqStore *outStore) {
+    std::memset(outStore, 0, sizeof(*outStore));
+    const uint32_t nContigs = static_cast<uint32_t>(recs.size());
+    outStore->num_contigs = nContigs;
+    outStore->owns_buffers = 1;
+    if (nContigs == 0) return 0;
+
+    outStore->contigs = static_cast<RcContigMeta *>(
+        rc_aligned_calloc(nContigs, sizeof(RcContigMeta), RC_MEM_DDR_DEFAULT));
+    size_t arenaBytes = 0;
+    uint64_t totalBases = 0;
+    for (uint32_t c = 0; c < nContigs; ++c) {
+        outStore->contigs[c].name_offset = static_cast<uint32_t>(arenaBytes);
+        outStore->contigs[c].name_len    = static_cast<uint32_t>(recs[c].header.size());
+        outStore->contigs[c].base_offset = totalBases;
+        outStore->contigs[c].length      = recs[c].seq.size();
+        arenaBytes += recs[c].header.size() + 1u;
+        totalBases += recs[c].seq.size();
+    }
+    outStore->total_bases      = totalBases;
+    outStore->name_arena_bytes = arenaBytes;
+    outStore->name_arena       = static_cast<char *>(rc_aligned_alloc(arenaBytes, RC_MEM_DDR_DEFAULT));
+    for (uint32_t c = 0; c < nContigs; ++c) {
+        std::memcpy(outStore->name_arena + outStore->contigs[c].name_offset,
+                    recs[c].header.c_str(), recs[c].header.size() + 1u);
+    }
+
+    const size_t dnaBytes  = static_cast<size_t>((totalBases + 3ULL) / 4ULL) + RC_SENTINEL_PAD_BYTES;
+    const size_t maskWords = static_cast<size_t>((totalBases + 63ULL) / 64ULL) + 8u;
+    outStore->dna_2bit      = static_cast<uint8_t *>(rc_aligned_calloc(dnaBytes, 1, RC_MEM_HBM_HOT));
+    outStore->softmask_1bit = static_cast<uint64_t *>(rc_aligned_calloc(maskWords, sizeof(uint64_t), RC_MEM_HBM_HOT));
+    outStore->ambig_1bit    = static_cast<uint64_t *>(rc_aligned_calloc(maskWords, sizeof(uint64_t), RC_MEM_HBM_HOT));
+
+    const int useT = std::max(1, threads);
+    #pragma omp parallel for num_threads(useT) schedule(dynamic, 1) if(nContigs >= 2 && useT > 1)
+    for (uint32_t c = 0; c < nContigs; ++c) {
+        const uint64_t baseOff = outStore->contigs[c].base_offset;
+        const char *seq = recs[c].seq.data();
+        const size_t len = recs[c].seq.size();
+        uint64_t pos = baseOff;
+        size_t i = 0;
+
+        /* Edge prefix until pos is 64-base aligned */
+        while (i < len && (pos & 63ULL) != 0) {
+            unsigned char ch = static_cast<unsigned char>(seq[i]);
+            bool isLower = (ch >= 'a');
+            unsigned char up = isLower ? static_cast<unsigned char>(ch - 32) : ch;
+            uint8_t code = (up == 'C') ? 1u : ((up == 'G') ? 2u : ((up == 'T') ? 3u : 0u));
+            bool isAmb = (up == 'N');
+            if (code) {
+                __atomic_fetch_or(&outStore->dna_2bit[pos >> 2],
+                                  static_cast<uint8_t>(code << ((pos & 3ULL) * 2ULL)),
+                                  __ATOMIC_RELAXED);
+            }
+            if (isLower && !unmaskSoft) {
+                __atomic_fetch_or(&outStore->softmask_1bit[pos >> 6], 1ULL << (pos & 63ULL), __ATOMIC_RELAXED);
+            }
+            if (isAmb) {
+                __atomic_fetch_or(&outStore->ambig_1bit[pos >> 6], 1ULL << (pos & 63ULL), __ATOMIC_RELAXED);
+            }
+            ++i;
+            ++pos;
+        }
+
+        /* Interior 64-base aligned words: lock-free direct register pack! */
+        while (i + 64u <= len) {
+            uint64_t smWord = 0;
+            uint64_t amWord = 0;
+            uint8_t *dnaDst = outStore->dna_2bit + (pos >> 2);
+            for (int w = 0; w < 16; ++w) {
+                uint8_t b = 0;
+                for (int q = 0; q < 4; ++q) {
+                    const int bitIdx = (w << 2) + q;
+                    unsigned char ch = static_cast<unsigned char>(seq[i + bitIdx]);
+                    bool isLower = (ch >= 'a');
+                    unsigned char up = isLower ? static_cast<unsigned char>(ch - 32) : ch;
+                    uint8_t code = (up == 'C') ? 1u : ((up == 'G') ? 2u : ((up == 'T') ? 3u : 0u));
+                    b |= static_cast<uint8_t>(code << (q * 2));
+                    if (isLower && !unmaskSoft) smWord |= (1ULL << bitIdx);
+                    if (up == 'N') amWord |= (1ULL << bitIdx);
+                }
+                dnaDst[w] = b;
+            }
+            if (smWord) outStore->softmask_1bit[pos >> 6] = smWord;
+            if (amWord) outStore->ambig_1bit[pos >> 6] = amWord;
+            i += 64u;
+            pos += 64ULL;
+        }
+
+        /* Edge suffix */
+        while (i < len) {
+            unsigned char ch = static_cast<unsigned char>(seq[i]);
+            bool isLower = (ch >= 'a');
+            unsigned char up = isLower ? static_cast<unsigned char>(ch - 32) : ch;
+            uint8_t code = (up == 'C') ? 1u : ((up == 'G') ? 2u : ((up == 'T') ? 3u : 0u));
+            bool isAmb = (up == 'N');
+            if (code) {
+                __atomic_fetch_or(&outStore->dna_2bit[pos >> 2],
+                                  static_cast<uint8_t>(code << ((pos & 3ULL) * 2ULL)),
+                                  __ATOMIC_RELAXED);
+            }
+            if (isLower && !unmaskSoft) {
+                __atomic_fetch_or(&outStore->softmask_1bit[pos >> 6], 1ULL << (pos & 63ULL), __ATOMIC_RELAXED);
+            }
+            if (isAmb) {
+                __atomic_fetch_or(&outStore->ambig_1bit[pos >> 6], 1ULL << (pos & 63ULL), __ATOMIC_RELAXED);
+            }
+            ++i;
+            ++pos;
+        }
+    }
+    return totalBases;
+}
+
+static uint64_t queryMemAvailableBytesPp() {
+    std::ifstream mf("/proc/meminfo");
+    std::string key;
+    uint64_t val = 0;
+    std::string unit;
+    while (mf >> key >> val >> unit) {
+        if (key == "MemAvailable:") return val * 1024ULL;
+    }
+    return 0ULL;
 }
 
 static RcRedOptions parseRedOptsString(const std::string &redOptsStr, int threads) {
@@ -263,34 +534,33 @@ std::unordered_map<std::string, PreprocessedGenomeInfo> preprocessInputGenomes(
     /* Process-isolated concurrent leaf preprocessing via fork() BEFORE parent touches OpenMP:
      *   - On 72 cores with 10 genomes: 4 concurrent children x 18 OpenMP threads each (~3.5x faster than serial 72t,
      *     and 100% of Red's 5.5 GiB heap is returned to OS kernel immediately upon child _exit(0)!). */
-    const int effTotal = std::max(1, totalThreads);
+    const int effTotal = std::min(72, std::max(1, totalThreads));
     int maxConcurrent = 1;
     if (allowForkParallel && nGenomes > 1) {
-        if (effTotal >= 36) maxConcurrent = std::min(nGenomes, effTotal / 18);
-        else if (effTotal >= 8) maxConcurrent = std::min(nGenomes, 2);
+        const uint64_t availRam = queryMemAvailableBytesPp();
+        const int ramCap = (availRam > 0) ? std::max<int>(1, static_cast<int>(availRam / (6500ULL << 20))) : 4;
+        if (effTotal >= 36) maxConcurrent = std::min({nGenomes, ramCap, std::max(4, effTotal / 8)});
+        else if (effTotal >= 12) maxConcurrent = std::min({nGenomes, ramCap, std::max(2, effTotal / 4)});
+        else if (effTotal >= 8) maxConcurrent = std::min({nGenomes, ramCap, 2});
     }
     const int childThreads = std::max(1, effTotal / maxConcurrent);
 
     auto processOneGenome = [&](int gi) {
         const auto &[ev, inPath] = sortedInputs[static_cast<size_t>(gi)];
-        auto recs = loadRawFastaOrDir(inPath);
-        sanitizeRecordsInPlace(ev, config, recs);
+        auto recs = loadRawFastaOrDir(inPath, childThreads);
+        sanitizeRecordsInPlace(ev, config, recs, childThreads);
         std::string sanPath  = (std::filesystem::path(outDir) / (ev + ".fa")).string();
         std::string metaPath = (std::filesystem::path(outDir) / (ev + ".meta")).string();
-        uint64_t bp = writeRecordsToFastaFile(recs, sanPath, 60);
         uint32_t nContigs = static_cast<uint32_t>(recs.size());
-        recs.clear();
-        recs.shrink_to_fit();
+        uint64_t bp = 0;
+        for (const auto &r : recs) bp += r.seq.size();
 
         if (!skipPreprocessor && config.redActive && bp > 0) {
             RcSeqStore store{};
-            if (rc_seqstore_load_fasta(sanPath.c_str(), childThreads, &store) != 0) {
-                throw std::runtime_error("rc_seqstore_load_fasta failed on " + sanPath);
-            }
-            if (config.redUnmask) {
-                size_t maskWords = static_cast<size_t>((store.total_bases + 63ULL) / 64ULL) + 8u;
-                std::memset(store.softmask_1bit, 0, maskWords * sizeof(uint64_t));
-            }
+            (void)buildSeqStoreFromSanitizedRecords(recs, config.redUnmask, childThreads, &store);
+            recs.clear();
+            recs.shrink_to_fit();
+
             RcRedOptions redOpts = parseRedOptsString(config.redOpts, childThreads);
             uint64_t newlyMasked = 0;
             if (rc_red_mask_mem(&store, &redOpts, &newlyMasked) != 0) {
@@ -298,17 +568,19 @@ std::unordered_map<std::string, PreprocessedGenomeInfo> preprocessInputGenomes(
                 throw std::runtime_error("rc_red_mask_mem failed on genome " + ev);
             }
             /* Match redMasking.py extract_masking_bed (cactus_softmask2hardmask -b): N runs become lowercase 'n' */
-            {
-                size_t maskWords = static_cast<size_t>((store.total_bases + 63ULL) / 64ULL) + 8u;
-                for (size_t w = 0; w < maskWords; ++w) {
-                    store.softmask_1bit[w] |= store.ambig_1bit[w];
-                }
+            size_t maskWords = static_cast<size_t>((store.total_bases + 63ULL) / 64ULL) + 8u;
+            for (size_t w = 0; w < maskWords; ++w) {
+                store.softmask_1bit[w] |= store.ambig_1bit[w];
             }
             if (rc_seqstore_write_fasta(&store, sanPath.c_str(), 60) != 0) {
                 rc_seqstore_destroy(&store);
                 throw std::runtime_error("rc_seqstore_write_fasta failed on " + sanPath);
             }
             rc_seqstore_destroy(&store);
+        } else {
+            (void)writeRecordsToFastaFile(recs, sanPath, 60);
+            recs.clear();
+            recs.shrink_to_fit();
         }
 
         std::ofstream mf(metaPath);
@@ -388,7 +660,7 @@ std::string maybeUnmaskIngroupFasta(const std::string &eventName,
         return inFastaPath;
     }
 
-    auto recs = loadRawFastaOrDir(inFastaPath);
+    auto recs = loadRawFastaOrDir(inFastaPath, threads);
     std::vector<uint8_t> tooMasked(recs.size(), 0);
     size_t numTriggered = 0;
 
@@ -458,7 +730,7 @@ std::string maybeUnmaskIngroupFasta(const std::string &eventName,
         rc_seqstore_destroy(&store);
     }
 
-    auto remaskedRecs = loadRawFastaOrDir(tmpCopy);
+    auto remaskedRecs = loadRawFastaOrDir(tmpCopy, threads);
     std::filesystem::remove(tmpCopy);
 
     std::vector<RawFastaRecord> merged;

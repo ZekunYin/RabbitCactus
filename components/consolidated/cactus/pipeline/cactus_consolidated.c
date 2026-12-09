@@ -36,6 +36,8 @@
 #endif
 
 extern void rc_cons_elastic_bar_handshake(void);
+extern void rc_cons_refresh_caf_lease(void);
+extern void rc_cons_restore_post_bar_affinity(void);
 
 static double rc_cons_cpu_sec(void) {
     struct rusage ru;
@@ -603,6 +605,9 @@ int main(int argc, char *argv[]) {
     double rcBarWall   = 0.0, rcBarCpu   = 0.0;
     double rcRefWall   = 0.0, rcRefCpu   = 0.0;
     double rcC2hWall   = 0.0, rcC2hCpu   = 0.0;
+    double rcBarExtendWall = 0.0, rcBarCoreWall = 0.0;
+    double rcRefMakeWall = 0.0, rcRefBuLayersWall = 0.0, rcRefBuRootWall = 0.0, rcRefTdWall = 0.0;
+    double rcC2hLayersWall = 0.0, rcC2hRootWall = 0.0, rcC2hHalfaWall = 0.0, rcC2hRefseqWall = 0.0;
 
     //////////////////////////////////////////////
     //Set up logging
@@ -719,7 +724,10 @@ int main(int argc, char *argv[]) {
 
     tPhase = stCaf_now();
     assert(!flower_builtBlocks(flower));
+    rc_cons_refresh_caf_lease();
+    stCaf_setLeaseRefreshHook(rc_cons_refresh_caf_lease);
     caf_fromDatasets(flower, params, alignmentsDs, secondaryDs, constraintsDs, referenceEvent);
+    stCaf_setLeaseRefreshHook(NULL);
     assert(flower_builtBlocks(flower));
     rcPafDataset_destruct(alignmentsDs);
     rcPafDataset_destruct(secondaryDs);
@@ -754,16 +762,18 @@ int main(int argc, char *argv[]) {
     if (cactusParams_get_int(params, 2, "bar", "runBar")) {
         tPhase = stCaf_now();
         stList *leafFlowers = extendFlowersAndSortParallel(flower, 1); // Parallel deterministic nested flowers + descending length sort
+        rcBarExtendWall = stCaf_now() - tPhase;
         st_logInfo("Ran extended flowers ready for bar on %" PRIi64 " flowers (%.3fs), %" PRIi64 " seconds have elapsed\n",
-                   stList_length(leafFlowers), stCaf_now() - tPhase, time(NULL) - startTime);
+                   stList_length(leafFlowers), rcBarExtendWall, time(NULL) - startTime);
         // Last chance before bar starts allocating: extending and sorting 18M flowers is minutes
         // of work with no other check in it.
         cactus_retentionGuard();
 
         tPhase = stCaf_now();
         bar(leafFlowers, params, cactusDisk, NULL);
+        rcBarCoreWall = stCaf_now() - tPhase;
         st_logInfo("Ran cactus bar (%s) (%.3fs), %" PRIi64 " seconds have elapsed\n",
-                   baseAligner_toString(baseAligner_constructFromCactusParams(params)), stCaf_now() - tPhase, time(NULL) - startTime);
+                   baseAligner_toString(baseAligner_constructFromCactusParams(params)), rcBarCoreWall, time(NULL) - startTime);
 
         stList_destruct(leafFlowers);
         mi_collect(true);
@@ -780,6 +790,7 @@ int main(int argc, char *argv[]) {
     double rcRefStartW = stCaf_now(), rcRefStartC = rc_cons_cpu_sec();
     rcBarWall = rcRefStartW - rcBarStartW;
     rcBarCpu  = rcRefStartC - rcBarStartC;
+    rc_cons_restore_post_bar_affinity();
 
     // Get the flowers in the tree so that level 0 contains just the root flower,
     // level 1 contains the flowers that are children of the root flower, etc.
@@ -801,13 +812,15 @@ int main(int argc, char *argv[]) {
                        stList_length(flowerLayer));
             cactus_make_reference(flowerLayer, referenceEventString, cactusDisk, params);
         }
-        st_logInfo("Ran cactus make reference (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tPhase, time(NULL) - startTime);
+        rcRefMakeWall = stCaf_now() - tPhase;
+        st_logInfo("Ran cactus make reference (%.3fs), %" PRIi64 " seconds have elapsed\n", rcRefMakeWall, time(NULL) - startTime);
         mi_collect(true);
 
         // Bottom-up reference coordinates phase
         tPhase = stCaf_now();
         RecordHolder *rh = doBottomUpTraversal(flowerLayers, callBottomUp, (void *)referenceEventName);
         double tSub = stCaf_now() - tPhase;
+        rcRefBuLayersWall = tSub;
         double tRoot = stCaf_now();
         // The traversal above left this thread's generator wherever the flowers it
         // happened to be handed took it, so seed the root flower like any other
@@ -815,8 +828,9 @@ int main(int argc, char *argv[]) {
         bottomUpNoDb(flower, rh, referenceEventName, 1, generateJukesCantorMatrix);
         assert(recordHolder_size(rh) == 0);
         recordHolder_destruct(rh);
+        rcRefBuRootWall = stCaf_now() - tRoot;
         st_logInfo("Ran cactus make reference bottom up coordinates (layers %.3fs, root %.3fs), %" PRIi64 " seconds have elapsed\n",
-                   tSub, stCaf_now() - tRoot, time(NULL) - startTime);
+                   tSub, rcRefBuRootWall, time(NULL) - startTime);
 
         // Top-down reference coordinates phase
         tPhase = stCaf_now();
@@ -829,7 +843,8 @@ int main(int argc, char *argv[]) {
                 topDown(stList_get(flowers, j), referenceEventName);
             }
         }
-        st_logInfo("Ran cactus make reference top down coordinates (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tPhase, time(NULL) - startTime);
+        rcRefTdWall = stCaf_now() - tPhase;
+        st_logInfo("Ran cactus make reference top down coordinates (%.3fs), %" PRIi64 " seconds have elapsed\n", rcRefTdWall, time(NULL) - startTime);
     } else {
         st_logInfo("Skipped reference phase because input sequence was provided for %s\n", referenceEventString);
     }
@@ -849,6 +864,7 @@ int main(int argc, char *argv[]) {
     tPhase = stCaf_now();
     rh = doBottomUpTraversal(flowerLayers, callHalFn, (void *)referenceEventName);
     double tHalLayers = stCaf_now() - tPhase;
+    rcC2hLayersWall = tHalLayers;
     double tHalRoot = stCaf_now();
     // c2h is line oriented and self delimiting, so a truncated one parses
     // perfectly and simply describes fewer threads -- it has to be checked here
@@ -858,8 +874,9 @@ int main(int argc, char *argv[]) {
     st_fclose(fileHandle, outputFile);
     assert(recordHolder_size(rh) == 0);
     recordHolder_destruct(rh);
+    rcC2hRootWall = stCaf_now() - tHalRoot;
     st_logInfo("Ran cactus to hal stage (layers %.3fs, root %.3fs), %" PRIi64 " seconds have elapsed\n",
-               tHalLayers, stCaf_now() - tHalRoot, time(NULL) - startTime);
+               tHalLayers, rcC2hRootWall, time(NULL) - startTime);
 
     //////////////////////////////////////////////
     //Get reference sequences
@@ -870,7 +887,8 @@ int main(int argc, char *argv[]) {
         fileHandle = st_fopen(outputHalFastaFile, "w");
         printFastaSequences(flower, fileHandle, referenceEventName);
         st_fclose(fileHandle, outputHalFastaFile);
-        st_logInfo("Dumped sequences for hal file (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tPhase, time(NULL) - startTime);
+        rcC2hHalfaWall = stCaf_now() - tPhase;
+        st_logInfo("Dumped sequences for hal file (%.3fs), %" PRIi64 " seconds have elapsed\n", rcC2hHalfaWall, time(NULL) - startTime);
     }
 
     if(outputReferenceFile != NULL) {
@@ -878,7 +896,8 @@ int main(int argc, char *argv[]) {
         fileHandle = st_fopen(outputReferenceFile, "w");
         getReferenceSequences(fileHandle, flower, referenceEventString);
         st_fclose(fileHandle, outputReferenceFile);
-        st_logInfo("Dumped reference sequences (%.3fs), %" PRIi64 " seconds have elapsed\n", stCaf_now() - tPhase, time(NULL) - startTime);
+        rcC2hRefseqWall = stCaf_now() - tPhase;
+        st_logInfo("Dumped reference sequences (%.3fs), %" PRIi64 " seconds have elapsed\n", rcC2hRefseqWall, time(NULL) - startTime);
     }
 
     //////////////////////////////////////////////
@@ -897,15 +916,21 @@ int main(int argc, char *argv[]) {
             "\"setup_wall_s\":%.3f,\"setup_cpu_s\":%.3f,\"setup_avg_cores\":%.2f,"
             "\"caf_wall_s\":%.3f,\"caf_cpu_s\":%.3f,\"caf_avg_cores\":%.2f,"
             "\"bar_wall_s\":%.3f,\"bar_cpu_s\":%.3f,\"bar_avg_cores\":%.2f,"
+            "\"bar_extend_wall_s\":%.3f,\"bar_core_wall_s\":%.3f,"
             "\"ref_wall_s\":%.3f,\"ref_cpu_s\":%.3f,\"ref_avg_cores\":%.2f,"
-            "\"c2h_wall_s\":%.3f,\"c2h_cpu_s\":%.3f,\"c2h_avg_cores\":%.2f}\n",
+            "\"ref_make_wall_s\":%.3f,\"ref_bu_layers_wall_s\":%.3f,\"ref_bu_root_wall_s\":%.3f,\"ref_td_wall_s\":%.3f,"
+            "\"c2h_wall_s\":%.3f,\"c2h_cpu_s\":%.3f,\"c2h_avg_cores\":%.2f,"
+            "\"c2h_layers_wall_s\":%.3f,\"c2h_root_wall_s\":%.3f,\"c2h_halfa_wall_s\":%.3f,\"c2h_refseq_wall_s\":%.3f}\n",
             referenceEventString ? referenceEventString : "",
             totW, totC, totW > 1e-6 ? totC / totW : 0.0,
             rcSetupWall, rcSetupCpu, rcSetupWall > 1e-6 ? rcSetupCpu / rcSetupWall : 0.0,
             rcCafWall, rcCafCpu, rcCafWall > 1e-6 ? rcCafCpu / rcCafWall : 0.0,
             rcBarWall, rcBarCpu, rcBarWall > 1e-6 ? rcBarCpu / rcBarWall : 0.0,
+            rcBarExtendWall, rcBarCoreWall,
             rcRefWall, rcRefCpu, rcRefWall > 1e-6 ? rcRefCpu / rcRefWall : 0.0,
-            rcC2hWall, rcC2hCpu, rcC2hWall > 1e-6 ? rcC2hCpu / rcC2hWall : 0.0);
+            rcRefMakeWall, rcRefBuLayersWall, rcRefBuRootWall, rcRefTdWall,
+            rcC2hWall, rcC2hCpu, rcC2hWall > 1e-6 ? rcC2hCpu / rcC2hWall : 0.0,
+            rcC2hLayersWall, rcC2hRootWall, rcC2hHalfaWall, rcC2hRefseqWall);
     }
     st_logInfo("Cactus consolidated is done!, %" PRIi64 " seconds have elapsed\n", time(NULL) - startTime);
 

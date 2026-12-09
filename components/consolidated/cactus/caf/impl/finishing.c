@@ -384,7 +384,8 @@ static void makeTangles(stCactusNode *cactusNode, Flower *flower, stPinchCompone
  * Adds in the chains and completes the groups for the flower and its nested flowers, recursively.
  */
 static void fillOutFlowers(stCactusNode *cactusNode, Flower *flower, bool orientation, stPinchThreadSet *threadSet,
-                           Flower *parentFlower, stPinchComponent *deadEndComponent, stHash *cactusNodesToFlowers) {
+                           Flower *parentFlower, stPinchComponent *deadEndComponent,
+                           stHash *cactusNodesToFlowers) {
     assert(flower_getAttachedStubEndNumber(flower) > 0);
     fillOutChains(cactusNode, flower, orientation, threadSet, parentFlower, deadEndComponent,
                   cactusNodesToFlowers, 0);

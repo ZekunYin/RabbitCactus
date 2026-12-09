@@ -11,6 +11,18 @@
 #include <omp.h>
 #endif
 
+static void (*g_leaseRefreshHook)(void) = NULL;
+
+void stCaf_setLeaseRefreshHook(void (*hook)(void)) {
+    g_leaseRefreshHook = hook;
+}
+
+static inline void stCaf_refreshLease(void) {
+    if (g_leaseRefreshHook != NULL) {
+        g_leaseRefreshHook();
+    }
+}
+
 double stCaf_now(void) {
 #if defined(_OPENMP)
     return omp_get_wtime();
@@ -36,26 +48,37 @@ static uint64_t choose2(uint64_t n) {
     return n <= 1 ? 0 : n * (n - 1) / 2;
 }
 
-// Get the number of possible pairwise alignments that could support
-// this block. Ordinarily this is (degree choose 2), but since we
-// don't do outgroup self-alignment, it's a bit smaller.
-static uint64_t numPossibleSupportingHomologies(stPinchBlock *block, Flower *flower) {
+static uint64_t numPossibleSupportingHomologiesFast(stPinchBlock *block, const uint8_t *threadIsOutgroup) {
     uint64_t outgroupDegree = 0, ingroupDegree = 0;
     stPinchBlockIt segIt = stPinchBlock_getSegmentIterator(block);
     stPinchSegment *segment;
     while ((segment = stPinchBlockIt_getNext(&segIt)) != NULL) {
-        Event *event = stCaf_getEvent(segment, flower);
-        if (event_isOutgroup(event)) {
+        if (threadIsOutgroup[stPinchThread_getIndex(stPinchSegment_getThread(segment))]) {
             outgroupDegree++;
         } else {
             ingroupDegree++;
         }
     }
     assert(outgroupDegree + ingroupDegree == stPinchBlock_getDegree(block));
-    // We do the ingroup-ingroup alignments as an all-against-all
-    // alignment, so we can see each ingroup-ingroup homology up to
-    // twice.
     return choose2(ingroupDegree) * 2 + ingroupDegree * outgroupDegree;
+}
+
+static uint8_t *buildThreadIsOutgroupMap(stPinchThreadSet *threadSet, Flower *flower) {
+    int64_t nThreads = stPinchThreadSet_getSize(threadSet);
+    uint8_t *map = nThreads > 0 ? st_calloc((size_t)nThreads, sizeof(uint8_t)) : NULL;
+    stPinchThreadSetIt it = stPinchThreadSet_getIt(threadSet);
+    stPinchThread *th;
+    while ((th = stPinchThreadSetIt_getNext(&it)) != NULL) {
+        Cap *cap = (Cap *)stPinchThread_getUserData(th);
+        if (cap == NULL) {
+            cap = flower_getCap(flower, stPinchThread_getName(th));
+        }
+        assert(cap != NULL);
+        Event *ev = cap_getEvent(cap);
+        assert(ev != NULL);
+        map[stPinchThread_getIndex(th)] = event_isOutgroup(ev) ? 1 : 0;
+    }
+    return map;
 }
 
 /*
@@ -126,15 +149,16 @@ static void printThreadSetStatistics(stPinchThreadSet *threadSet, Flower *flower
     uint64_t *degrees  = numBlocks > 0 ? st_malloc(numBlocks * sizeof(uint64_t)) : NULL;
 
     if (numBlocks > 0) {
+        uint8_t *threadIsOutgroup = buildThreadIsOutgroupMap(threadSet, flower);
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(dynamic, 2048) reduction(+:totalAlignedBases)
+        #pragma omp parallel for schedule(dynamic, 64) reduction(+:totalAlignedBases)
 #endif
         for (int64_t bi = 0; bi < (int64_t)numBlocks; bi++) {
             stPinchBlock *blk = blocks[bi];
             uint64_t degree = stPinchBlock_getDegree(blk);
             degrees[bi] = degree;
             uint64_t supportingHomologies = stPinchBlock_getNumSupportingHomologies(blk);
-            uint64_t possibleSupportingHomologies = numPossibleSupportingHomologies(blk, flower);
+            uint64_t possibleSupportingHomologies = numPossibleSupportingHomologiesFast(blk, threadIsOutgroup);
             double support = 0.0;
             if (possibleSupportingHomologies != 0) {
                 support = ((double) supportingHomologies) / possibleSupportingHomologies;
@@ -142,6 +166,7 @@ static void printThreadSetStatistics(stPinchThreadSet *threadSet, Flower *flower
             supports[bi] = support;
             totalAlignedBases += stPinchBlock_getLength(blk) * degree;
         }
+        free(threadIsOutgroup);
 
         for (uint64_t bi = 0; bi < numBlocks; bi++) {
             uint64_t degree = degrees[bi];
@@ -452,6 +477,7 @@ static void caf_impl(Flower *flower, CactusParams *params,
         }
 
         for (int64_t annealingRound = 0; annealingRound < annealingRoundsLength; annealingRound++) {
+            stCaf_refreshLease();
             int64_t minimumChainLength = annealingRounds[annealingRound];
             int64_t alignmentTrim = annealingRound < alignmentTrimLength ? alignmentTrims[annealingRound] : 0;
             st_logInfo("Starting annealing round with a minimum chain length of %" PRIi64 " and an alignment trim of %" PRIi64 "\n", minimumChainLength, alignmentTrim);
@@ -467,6 +493,7 @@ static void caf_impl(Flower *flower, CactusParams *params,
             }
 
             //Do the annealing
+            stCaf_refreshLease();
             t = stCaf_now();
             if (annealingRound == 0) {
                 stCaf_anneal(threadSet, pinchIterator, filterFn, flower);
@@ -509,10 +536,11 @@ static void caf_impl(Flower *flower, CactusParams *params,
                 stPinchBlock *block;
                 int64_t num_megablocks_destroyed = 0;
                 int64_t num_homologies_destroyed = 0;
+                uint8_t *threadIsOutgroup = buildThreadIsOutgroupMap(threadSet, flower);
                 while ((block = stPinchThreadSetAttachedBlockIt_getNext(&blockIt)) != NULL) {
                     if (minimumBlockDegreeToCheckSupport > 0 && stPinchBlock_getDegree(block) > minimumBlockDegreeToCheckSupport) {
                         uint64_t supportingHomologies = stPinchBlock_getNumSupportingHomologies(block);
-                        uint64_t possibleSupportingHomologies = numPossibleSupportingHomologies(block, flower);
+                        uint64_t possibleSupportingHomologies = numPossibleSupportingHomologiesFast(block, threadIsOutgroup);
                         double support = ((double) supportingHomologies) / possibleSupportingHomologies;
                         if (support < minimumBlockHomologySupport) {
                             st_logDebug("Destroyed a megablock with degree %" PRIi64
@@ -525,6 +553,7 @@ static void caf_impl(Flower *flower, CactusParams *params,
                         }
                     }
                 }
+                free(threadIsOutgroup);
                 if (num_megablocks_destroyed > 0) {
                   st_logInfo("Destroyed %" PRIi64 " megablocks with a total of %" PRIi64 " supporting homologies\n",
                              num_megablocks_destroyed, num_homologies_destroyed);
@@ -538,6 +567,7 @@ static void caf_impl(Flower *flower, CactusParams *params,
 
             //Do the melting rounds
             for (int64_t meltingRound = 0; meltingRound < meltingRoundsLength; meltingRound++) {
+                stCaf_refreshLease();
                 int64_t minimumChainLengthForMeltingRound = meltingRounds[meltingRound];
                 st_logInfo("Starting melting round with a minimum chain length of %" PRIi64 " \n", minimumChainLengthForMeltingRound);
                 if (minimumChainLengthForMeltingRound >= minimumChainLength) {
@@ -553,6 +583,7 @@ static void caf_impl(Flower *flower, CactusParams *params,
         }
 
         if (removeRecoverableChains) {
+            stCaf_refreshLease();
             t = stCaf_now();
             stCaf_meltRecoverableChains(flower, threadSet, breakChainsAtReverseTandems, maximumMedianSequenceLengthBetweenLinkedEnds, recoverableChainsFilter, maxRecoverableChainsIterations, maxRecoverableChainLength);
             st_logInfo("caf-timing: recoverable total %.3fs\n", stCaf_now() - t);
@@ -593,6 +624,7 @@ static void caf_impl(Flower *flower, CactusParams *params,
                    reorderedBlocks, stPinchThreadSet_getTotalBlockNumber(threadSet));
 
         //Finish up
+        stCaf_refreshLease();
         t = stCaf_now();
         stCaf_finish(flower, threadSet, minLengthForChromosome, proportionOfUnalignedBasesForNewChromosome);
         st_logInfo("caf-timing: finish %.3fs\n", stCaf_now() - t);

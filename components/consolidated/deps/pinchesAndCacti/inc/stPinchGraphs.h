@@ -275,6 +275,12 @@ void stPinchComponent_append(stPinchComponent *component, stPinchEnd *end);
  */
 stSortedSet *stPinchThreadSet_getThreadComponents(stPinchThreadSet *threadSet);
 
+const int64_t *stPinchThreadSet_getThreadComponentParent(stPinchThreadSet *threadSet);
+
+int64_t stPinchThreadSet_findThreadComponentRoot(const int64_t *parent, int64_t idx);
+
+void stPinchThreadSet_setSuppressGlobalInvalidation(stPinchThreadSet *threadSet, bool suppress);
+
 /*
  * Get a random set of randomly named threads that share no homology.
  */
@@ -780,6 +786,30 @@ stSortedSet *stPinchThreadSet_getLabelIntervals(stPinchThreadSet *threadSet);
  * from a set of pinch intervals.
  */
 stPinchInterval *stPinchIntervals_getInterval(stSortedSet *pinchIntervals, int64_t name, int64_t position);
+
+typedef struct _stPinchFlatInterval {
+    int64_t start;
+    int64_t length;
+    void *label;
+} stPinchFlatInterval;
+
+typedef struct _stPinchFlatThreadIntervals {
+    stPinchFlatInterval *items;
+    int64_t count;
+} stPinchFlatThreadIntervals;
+
+typedef struct _stPinchFlatIntervals {
+    stPinchFlatThreadIntervals *threads;
+    int64_t numThreads;
+} stPinchFlatIntervals;
+
+stPinchFlatIntervals *stPinchThreadSet_constructFlatLabelIntervals(stPinchThreadSet *threadSet);
+
+const stPinchFlatInterval *stPinchFlatIntervals_getInterval(const stPinchFlatIntervals *intervals,
+                                                            int64_t threadIndex,
+                                                            int64_t position);
+
+void stPinchFlatIntervals_destruct(stPinchFlatIntervals *intervals);
 
 /*
  * Functions for undoing pinches. Not for undoing homologies in
