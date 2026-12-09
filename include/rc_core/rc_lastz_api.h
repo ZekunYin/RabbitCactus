@@ -94,6 +94,7 @@ int rc_lastz_align_bpaf(RcLastzTargetIndex *idx,
 void rc_lastz_bind_shared_target_arena(void *arena_ptr, size_t arena_cap, int mode);
 void rc_lastz_bind_private_thp_arena(void *arena_ptr, size_t arena_cap);
 void rc_lastz_set_pool_affinity(const int *cpus, int num_cpus);
+void rc_lastz_set_workers_per_socket(int n);
 
 #ifdef __cplusplus
 }

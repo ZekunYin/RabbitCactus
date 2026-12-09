@@ -44,6 +44,7 @@ static size_t    g_ext_shm_cap       = 0;
 static int       g_ext_shm_mode      = 0;
 static void     *g_priv_thp_ptr      = NULL;
 static size_t    g_priv_thp_cap      = 0;
+static int       g_workers_per_sock  = 1;
 static int       g_pool_has_cpuset   = 0;
 static cpu_set_t g_pool_cpuset;
 
@@ -56,6 +57,10 @@ void fast_lastz_cli_bind_ext_shm(void *arena_ptr, size_t arena_cap, int mode) {
 void fast_lastz_cli_bind_priv_thp(void *arena_ptr, size_t arena_cap) {
     g_priv_thp_ptr = arena_ptr;
     g_priv_thp_cap = (arena_ptr != NULL) ? arena_cap : 0;
+}
+
+void fast_lastz_cli_set_workers_per_socket(int n) {
+    g_workers_per_sock = (n >= 1 && n <= 32) ? n : 1;
 }
 static int g_cli_prof_checked     = 0;
 static int g_cli_prof_on          = 0;
@@ -4909,8 +4914,21 @@ static __attribute__((noinline)) uint32_t cli_s2_join_tiled_buf(
 
 #define CLI_MAX_L3_TILES 512u
 
+static int cli_get_tile_lockstep(void) {
+    const char *env = getenv("RC_LASTZ_TILE_LOCKSTEP");
+    if (env && env[0]) return (env[0] != '0') ? 1 : 0;
+    return 0;
+}
+
 static uint32_t cli_get_l3_tile_bases(uint32_t t_len) {
     static _Atomic uint64_t cached_llc = 0ULL;
+    const char *env_mbp = getenv("RC_LASTZ_TILE_MBP");
+    if (env_mbp && env_mbp[0]) {
+        long long mb = atoll(env_mbp);
+        if (mb <= 0) return 0u;
+        long long bp = mb << 20;
+        return (bp < 65536LL ? 65536u : (bp > (1LL << 28) ? (1u << 28) : (uint32_t)bp));
+    }
     const char *env = getenv("RC_LASTZ_TILE_BP");
     if (env && env[0]) {
         long long ev = atoll(env);
@@ -4934,18 +4952,30 @@ static uint32_t cli_get_l3_tile_bases(uint32_t t_len) {
         atomic_store_explicit(&cached_llc, llc_bytes, memory_order_relaxed);
     }
 
-    // Modern server sockets combine shared L3 with large non-inclusive private L2 (e.g., 54 MiB L3 + 45 MiB L2 = 99 MiB
-    // on Xeon 8373C), while 16 Kbp sub-binning + NT-outbox keeps w_hits_a/b (~560 KiB) inside L2 without polluting L3!
-    // Retaining all targets up to 2.0x LLC (<= 226 Mbp on 54 MiB L3, covering all 100.01 Mbp Cactus chunks = 47.7 MiB t_cls4)
-    // on the single-pass L2-sub-binned path filters ~35% of hits via 2-cycle oldDiagEnd BEFORE touching t_cls4!
+    int wps = g_workers_per_sock;
+    const char *wps_env = getenv("RC_WORKERS_PER_SOCKET");
+    if (wps_env && wps_env[0]) {
+        int ev = atoi(wps_env);
+        if (ev >= 1 && ev <= 32) wps = ev;
+    }
+    if (wps < 1) wps = 1;
+
+    /* Account for dualSub workers sharing the socket LLC:
+     * Note when g_ext_shm_mode != 0 and t_cls4 is physically shared in PIPT L3 across dualSub workers,
+     * only ONE physical copy of t_cls4 occupies L3; when workers hold distinct targets (or private t_cls4),
+     * each worker gets eff_llc = llc_bytes / wps. Retain targets whose per-socket t_cls4 footprint fits
+     * within 2.0x eff_llc (e.g., 54 MiB/2 * 2 = 54 MiB >= 47.7 MiB for 100 Mbp chunks) on the faster
+     * single-pass L2-sub-binned path (which pre-filters ~35% covered hits in 2 cycles via oldDiagEnd!),
+     * and tile larger targets into L3-resident chunks. */
+    uint64_t eff_llc = llc_bytes / (uint64_t)wps;
     uint64_t tcls4_bytes = (uint64_t)(t_len >> 1);
-    if (tcls4_bytes <= llc_bytes * 2ULL) return 0u;
-    if (llc_bytes >= 44ULL * 1024ULL * 1024ULL) {
-        return (1u << 24); // 16,777,216 bp (8.0 MiB t_cls4)
-    } else if (llc_bytes >= 20ULL * 1024ULL * 1024ULL) {
-        return (1u << 23); //  8,388,608 bp (4.0 MiB t_cls4)
+    if (tcls4_bytes <= eff_llc * 2ULL) return 0u;
+    if (eff_llc >= 22ULL * 1024ULL * 1024ULL) {
+        return (1u << 23); //  8,388,608 bp (4.0 MiB t_cls4 per worker -> 8 MiB across dualSub=2)
+    } else if (eff_llc >= 10ULL * 1024ULL * 1024ULL) {
+        return (1u << 22); //  4,194,304 bp (2.0 MiB t_cls4 per worker)
     } else {
-        return (1u << 22); //  4,194,304 bp (2.0 MiB t_cls4)
+        return (1u << 21); //  2,097,152 bp (1.0 MiB t_cls4 per worker)
     }
 }
 
@@ -5062,7 +5092,7 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
     const u8 * restrict t_cls, uint32_t t_len,
     const u8 * restrict q_cls, uint32_t q_len,
     uint32_t pos2_base,
-    const CliPackedHit * restrict sorted,
+    const CliPackedHit * restrict tile_hits,
     const uint32_t * restrict tile_hidx,
     uint32_t n_tile_hits,
     uint16_t * restrict xres
@@ -5115,15 +5145,15 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
 #endif
 
     for (uint32_t i = 0; i < n_tile_hits; i++) {
-        if (__builtin_expect(i + 10u < n_tile_hits, 1)) {
-            uint32_t nh  = tile_hidx[i + 10u];
-            uint32_t np1 = sorted[nh].pos1;
-            _mm_prefetch((const char *)&t_cls[(np1 >= 64u ? np1 - 64u : 0u) >> 1], _MM_HINT_T0);
+        if (__builtin_expect(i + 12u < n_tile_hits, 1)) {
+            uint32_t np1 = tile_hits[i + 12u].pos1;
+            int32_t  spf = (int32_t)(np1 >> 1) - 32;
+            _mm_prefetch((const char *)&t_cls[spf > 0 ? spf : 0], _MM_HINT_T0);
         }
 
         uint32_t h    = tile_hidx[i];
-        uint32_t pos1 = sorted[h].pos1;
-        uint32_t pos2 = pos2_base + (sorted[h].key >> 4);
+        uint32_t pos1 = tile_hits[i].pos1;
+        uint32_t pos2 = pos2_base + (tile_hits[i].key >> 4);
 
         uint32_t max_left_ub = (pos1 < pos2) ? pos1 : pos2;
         uint32_t rem1 = t_len - pos1;
@@ -6157,15 +6187,26 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                 toff[n_l3_tiles] = sum;
 
                 uint32_t * restrict tidx = sh->w_tile_idx[tid];
+                CliPackedHit * restrict thits = (sorted == sh->w_hits_a[tid]) ? sh->w_hits_b[tid] : sh->w_hits_a[tid];
                 if (is_pow2) {
-                    for (uint32_t h = 0; h < tot_in; h++) tidx[tcur[sorted[h].pos1 >> tsh]++] = h;
+                    for (uint32_t h = 0; h < tot_in; h++) {
+                        uint32_t d = tcur[sorted[h].pos1 >> tsh]++;
+                        thits[d] = sorted[h];
+                        tidx[d]  = h;
+                    }
                 } else {
-                    for (uint32_t h = 0; h < tot_in; h++) tidx[tcur[sorted[h].pos1 / l3_tile_bp]++] = h;
+                    for (uint32_t h = 0; h < tot_in; h++) {
+                        uint32_t d = tcur[sorted[h].pos1 / l3_tile_bp]++;
+                        thits[d] = sorted[h];
+                        tidx[d]  = h;
+                    }
                 }
             }
 
-            // Pass A: Lockstep Virtual L3 Target-Tile scan across all socket threads (8 MiB t_cls4 pinned in L3!)
-            cli_spin_barrier_wait(&sh->bar);
+            // Pass A: Virtual L3 Target-Tile scan (contiguous L1d-streaming thits; optional lockstep barrier)
+            const int lockstep = cli_get_tile_lockstep();
+            CliPackedHit * restrict thits = (sorted == sh->w_hits_a[tid]) ? sh->w_hits_b[tid] : sh->w_hits_a[tid];
+            if (lockstep) cli_spin_barrier_wait(&sh->bar);
             for (uint32_t tl = 0; tl < n_l3_tiles; tl++) {
                 uint32_t ib = toff[tl];
                 uint32_t ie = toff[tl + 1u];
@@ -6173,9 +6214,9 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                     cli_eval_virtual_tile_unblocked_avx512(
                         sh->hp->xDrop, sh->hp->hspThreshold.s, ctx->max_sub, ctx->xdrop8_safe, sh->has_sentinel,
                         ctx->msub64, ctx->msub8, sh->t_cls, sh->t_len, sh->q_cls, q_len, p2_base,
-                        sorted, sh->w_tile_idx[tid] + ib, ie - ib, sh->w_xres[tid]);
+                        thits + ib, sh->w_tile_idx[tid] + ib, ie - ib, sh->w_xres[tid]);
                 }
-                cli_spin_barrier_wait(&sh->bar);
+                if (lockstep) cli_spin_barrier_wait(&sh->bar);
             }
 
             // Pass B: L1-resident chronological diag_tab state machine (ZERO random t_cls loads for 99.85% of hits!)

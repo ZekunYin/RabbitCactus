@@ -1403,6 +1403,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 const std::vector<int> &initPin = (canDual && !phys.halfSmtCpus[subIdx].empty())
                                                       ? phys.halfSmtCpus[subIdx]
                                                       : (!phys.smtCpus.empty() ? phys.smtCpus : phys.cpus);
+                rc_lastz_set_workers_per_socket(nSub);
                 if (!initPin.empty()) {
                     cpu_set_t cs;
                     CPU_ZERO(&cs);

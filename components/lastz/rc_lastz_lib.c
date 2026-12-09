@@ -351,6 +351,7 @@ extern void  lz_inproc_target_destroy(void *handle);
 extern void  fast_lastz_cli_bind_ext_shm(void *arena_ptr, size_t arena_cap, int mode);
 extern void  fast_lastz_cli_bind_priv_thp(void *arena_ptr, size_t arena_cap);
 extern void  fast_lastz_cli_set_pool_affinity(const int *cpus, int num_cpus);
+extern void  fast_lastz_cli_set_workers_per_socket(int n);
 
 struct RcLastzTargetIndex {
     void *impl;
@@ -366,6 +367,10 @@ void rc_lastz_bind_private_thp_arena(void *arena_ptr, size_t arena_cap) {
 
 void rc_lastz_set_pool_affinity(const int *cpus, int num_cpus) {
     fast_lastz_cli_set_pool_affinity(cpus, num_cpus);
+}
+
+void rc_lastz_set_workers_per_socket(int n) {
+    fast_lastz_cli_set_workers_per_socket(n);
 }
 
 RcLastzTargetIndex *rc_lastz_target_index_build(const char *target_fasta,
