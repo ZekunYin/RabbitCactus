@@ -14,6 +14,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+#include <limits.h>
 #include <dirent.h>
 #include <immintrin.h>
 
@@ -35,7 +38,7 @@
 // 0. Thread Count Configuration
 // ============================================================================
 
-#define CLI_MAX_THREADS 128
+#define CLI_MAX_THREADS 160
 
 static int       g_cli_threads       = 1;
 static int       g_cli_threads_init  = 0;
@@ -3475,24 +3478,56 @@ static void cli_stats_report_dtor(void) {
 }
 
 #if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+static const uint8_t g_tcls4_lperm_tab[2][64] __attribute__((aligned(64))) = {
+    {
+         0,64,  1,65,  2,66,  3,67,  4,68,  5,69,  6,70,  7,71,
+         8,72,  9,73, 10,74, 11,75, 12,76, 13,77, 14,78, 15,79,
+        16,80, 17,81, 18,82, 19,83, 20,84, 21,85, 22,86, 23,87,
+        24,88, 25,89, 26,90, 27,91, 28,92, 29,93, 30,94, 31,95
+    },
+    {
+        64, 1, 65, 2, 66, 3, 67, 4, 68, 5, 69, 6, 70, 7, 71, 8,
+        72, 9, 73,10, 74,11, 75,12, 76,13, 77,14, 78,15, 79,16,
+        80,17, 81,18, 82,19, 83,20, 84,21, 85,22, 86,23, 87,24,
+        88,25, 89,26, 90,27, 91,28, 92,29, 93,30, 94,31, 95,32
+    }
+};
+
+static const uint8_t g_tcls4_rperm_tab[2][64] __attribute__((aligned(64))) = {
+    {
+        32, 96, 33, 97, 34, 98, 35, 99, 36,100, 37,101, 38,102, 39,103,
+        40,104, 41,105, 42,106, 43,107, 44,108, 45,109, 46,110, 47,111,
+        48,112, 49,113, 50,114, 51,115, 52,116, 53,117, 54,118, 55,119,
+        56,120, 57,121, 58,122, 59,123, 60,124, 61,125, 62,126, 63,127
+    },
+    {
+        96, 33, 97, 34, 98, 35, 99, 36,100, 37,101, 38,102, 39,103, 40,
+       104, 41,105, 42,106, 43,107, 44,108, 45,109, 46,110, 47,111, 48,
+       112, 49,113, 50,114, 51,115, 52,116, 53,117, 54,118, 55,119, 56,
+       120, 57,121, 58,122, 59,123, 60,124, 61,125, 62,126, 63,127, 64
+    }
+};
+
 static inline __m512i cli_load_tcls64_4b(
     const u8 * restrict t_cls4, uint32_t p,
-    __m512i v_0f, __m512i v_38, __m512i v_peven, __m512i v_podd
+    __m512i v_0f, __m512i v_38
 ) {
     __m512i vraw   = _mm512_loadu_si512((const void *)(t_cls4 + (p >> 1)));
     __m512i v_even = _mm512_slli_epi16(_mm512_and_si512(vraw, v_0f), 3);
     __m512i v_odd  = _mm512_and_si512(_mm512_srli_epi16(vraw, 1), v_38);
-    return _mm512_permutex2var_epi8(v_even, (p & 1u) ? v_podd : v_peven, v_odd);
+    __m512i v_perm = _mm512_load_si512((const void *)g_tcls4_lperm_tab[p & 1u]);
+    return _mm512_permutex2var_epi8(v_even, v_perm, v_odd);
 }
 
 static inline __m256i cli_load_tcls32_4b(
     const u8 * restrict t_cls4, uint32_t p,
-    __m512i v_0f, __m512i v_38, __m512i v_peven, __m512i v_podd
+    __m512i v_0f, __m512i v_38
 ) {
     __m512i vraw   = _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)(t_cls4 + (p >> 1))));
     __m512i v_even = _mm512_slli_epi16(_mm512_and_si512(vraw, v_0f), 3);
     __m512i v_odd  = _mm512_and_si512(_mm512_srli_epi16(vraw, 1), v_38);
-    return _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, (p & 1u) ? v_podd : v_peven, v_odd));
+    __m512i v_perm = _mm512_load_si512((const void *)g_tcls4_lperm_tab[p & 1u]);
+    return _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, v_perm, v_odd));
 }
 
 #if defined(RC_DEBUG_VERIFY_LEFT_UB) && RC_DEBUG_VERIFY_LEFT_UB
@@ -3600,7 +3635,7 @@ static void cli_dbg_ub_verify_report_dtor(void) {
 static inline __attribute__((always_inline)) int cli_vnni_left64_exact4_from_eo(
     __m512i v_even, __m512i v_odd, uint32_t pos1_odd,
     const u8 * restrict q_cls, uint32_t pos2,
-    __m512i v_peven, __m512i v_podd, __m512i v_rev16_32,
+    __m512i v_rev16_32,
     __m512i v_sub8, __m512i v_neg128, __m512i v_zero, __m512i v_xdrop32,
     __m512i v_w1, __m512i v_w2, __m512i v_w3, __m512i v_w4,
     const int hard_stop_exact, int32_t max_sub,
@@ -3613,24 +3648,27 @@ static inline __attribute__((always_inline)) int cli_vnni_left64_exact4_from_eo(
     int * restrict out_dbg_stage
 #endif
 ) {
-    __m512i vl64 = _mm512_or_si512(_mm512_permutex2var_epi8(v_even, pos1_odd ? v_podd : v_peven, v_odd),
-                                   _mm512_loadu_si512((const void *)(q_cls + pos2 - 64u)));
+    (void)max_sub;
+    __m512i v_lperm = _mm512_load_si512((const void *)g_tcls4_lperm_tab[pos1_odd]);
+    __m512i vl64    = _mm512_or_si512(_mm512_permutex2var_epi8(v_even, v_lperm, v_odd),
+                                      _mm512_loadu_si512((const void *)(q_cls + pos2 - 64u)));
     __m512i vs8 = _mm512_permutexvar_epi8(vl64, v_sub8);
     uint64_t hard_stop64 = (uint64_t)_mm512_cmpeq_epi8_mask(vs8, v_neg128);
     uint32_t hd_bit = 0u;
     uint32_t hd_rem = 3u;
     if (hard_stop_exact) {
         uint32_t u_stop = cli_lzcnt64_safe(hard_stop64);
-        int64_t  hs_ub0 = (u_stop < 64u) ? ((int64_t)u_stop * (int64_t)max_sub) : 0x3FFFFFFFFFFFFFFFLL;
-        if (__builtin_expect(hs_ub0 < (int64_t)need_left, 0)) {
 #if defined(RC_DEBUG_VERIFY_LEFT_UB) && RC_DEBUG_VERIFY_LEFT_UB
+        int64_t hs_ub0 = (u_stop < 64u) ? ((int64_t)u_stop * (int64_t)max_sub) : 0x3FFFFFFFFFFFFFFFLL;
+        if (__builtin_expect(hs_ub0 < (int64_t)need_left, 0)) {
             *out_dbg_ub    = (int32_t)hs_ub0;
             *out_dbg_stage = 0;
-#endif
             return 0;
         }
-        // Guaranteed 1 <= u_stop <= 64 here (since need_left >= 1 forces u_stop == 0 to exit above)
-        vs8    = _mm512_maskz_mov_epi8((__mmask64)(~0ULL << (64u - u_stop)), vs8);
+#endif
+        // 100% branchless across ALL u_stop in [0..64] (zero shift-by-64 UB: u_stop==0 -> zmask=0, u_stop==64 -> ~0ULL)
+        uint64_t zmask = (0ULL - (uint64_t)(u_stop != 0u)) << ((64u - u_stop) & 63u);
+        vs8    = _mm512_maskz_mov_epi8((__mmask64)zmask, vs8);
         hd_bit = (1u << (u_stop >> 2)) & 0xFFFFu;
         hd_rem = u_stop & 3u;
     } else if (__builtin_expect(hard_stop64 != 0ULL, 0)) {
@@ -3710,8 +3748,465 @@ static inline __attribute__((always_inline)) int cli_vnni_left64_exact4_from_eo(
 #endif
 #endif
 
+// RC_P16_FLAGS bitmask:
+//   bit 0 (1):  16-hit batch diag_tab vpgatherdq + vpconflictd + 3x vpcompressd uncovered queue
+//   bit 1 (2):  16-hit batch diag_tab unrolled L1d loads + vpconflictd + 3x vpcompressd uncovered queue
+//   bit 2 (4):  Defer rightward 32-bp prefix-max Kogge-Stone scan when non-positive prefix already dropped
+//   bit 3 (8):  1-to-1 physical-first worker CPU core pinning
+//   bit 4 (16): Phase-2 X-drop 1T/core physical-core execution (FUTEX_WAIT_PRIVATE HLT on SMT siblings)
+static inline int cli_get_p16_flags(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *env = getenv("RC_P16_FLAGS");
+        v = (env && env[0]) ? atoi(env) : 10;
+        if (v < 0) v = 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
 // Parameterized zero-call leaf SIMD X-drop batch kernel (AVX-512BW+VBMI+VNNI / AVX-512BW / AVX2)
-#if defined(__AVX512BW__)
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+static inline __attribute__((always_inline)) int cli_eval_uncovered_hit_avx512(
+    uint64_t * restrict diag_tab,
+    uint32_t ep,
+    uint64_t ep_hi,
+    score xDrop,
+    score hsp_s,
+    int32_t max_sub,
+    const int xdrop8_safe,
+    const int has_sentinel,
+    const int defer_right_vm,
+    const int16_t * restrict msub64,
+    const scorerow * restrict raw_sub,
+    const u8 * restrict t_v, const u8 * restrict t_cls, uint32_t t_len,
+    const u8 * restrict q_v, const u8 * restrict q_cls, uint32_t q_len,
+    uint32_t pos1, uint32_t pos2, int32_t diag, uint32_t hDiag,
+    uint64_t entry, uint32_t oldDiagEnd,
+    __m512i v_sub_lo, __m512i v_sub_hi,
+    __m512i v_idx_c02, __m512i v_idx_c1, __m512i v_rev32,
+    __m512i v_nib_0f, __m512i v_nib_38, __m512i v_zero,
+    __m512i v_xdrop16, __m512i v_neg_xdrop16, __m512i v_sent_thr,
+#if defined(__AVX512VNNI__)
+    __m512i v_rev16_32, __m512i v_sub8, __m512i v_neg128, __m512i v_xdrop32,
+    __m512i v_w1, __m512i v_w2, __m512i v_w3, __m512i v_w4,
+#endif
+    uint32_t * restrict out_stop_l,
+    uint32_t * restrict out_stop_r
+) {
+    const int hard_stop_exact = (xdrop8_safe == 2) && !has_sentinel;
+    int32_t  block2     = (int32_t)oldDiagEnd;
+    uint32_t stop_l_pos = (block2 + diag > 0) ? (uint32_t)(block2 + diag) : 0u;
+    uint32_t max_left   = pos1 - stop_l_pos;
+
+    int32_t  rlim       = (int32_t)q_len + diag;
+    uint32_t stop_r_pos = ((int32_t)t_len <= rlim) ? t_len : (uint32_t)rlim;
+    uint32_t max_right  = stop_r_pos - pos1;
+
+    if (__builtin_expect((max_right >= 32u) & (max_left >= 64u), 1)) {
+        // Single 64-byte load unpacks ALL 96 target bases [pos1-64 .. pos1+31] (48-49 bytes)!
+        // Branchless L1d-indexed g_tcls4_rperm_tab[p1_odd] / g_tcls4_lperm_tab[p1_odd] eliminates two 50/50
+        // random `je` jumps on `pos1 & 1` AND frees 4 ZMM registers so all VNNI weights stay in registers!
+        const uint32_t p1_odd = pos1 & 1u;
+        __m512i vraw96  = _mm512_loadu_si512((const void *)(t_cls + ((pos1 - 64u) >> 1)));
+        __m512i v_even  = _mm512_slli_epi16(_mm512_and_si512(vraw96, v_nib_0f), 3);
+        __m512i v_odd   = _mm512_and_si512(_mm512_srli_epi16(vraw96, 1), v_nib_38);
+        __m512i v_rperm = _mm512_load_si512((const void *)g_tcls4_rperm_tab[p1_odd]);
+
+        __m256i vr_t = _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, v_rperm, v_odd));
+        score rightScore;
+        uint32_t rightScanned;
+        int32_t rel0 = 0;
+        int r_done32 = 0;
+
+        {
+            __m256i vr8 = _mm256_or_si256(vr_t, _mm256_loadu_si256((const __m256i *)(q_cls + pos2)));
+            __m512i v_p = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vr8), v_sub_hi);
+            if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_p, v_sent_thr) != 0u)
+                goto sentinel_fallback;
+
+            v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 2));
+            v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 4));
+            v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 8));
+            v_p = _mm512_adds_epi16(v_p, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_p));
+            v_p = _mm512_adds_epi16(v_p, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_p));
+
+            uint32_t early_drop0 = 0u;
+            if (defer_right_vm) {
+                uint32_t pos_mask     = (uint32_t)_mm512_cmpgt_epi16_mask(v_p, v_zero);
+                uint32_t drop0        = (uint32_t)_mm512_cmplt_epi16_mask(v_p, v_neg_xdrop16);
+                uint32_t pre_pos_mask = (~pos_mask) & (pos_mask - 1u);
+                early_drop0           = drop0 & pre_pos_mask;
+            }
+            if (defer_right_vm && __builtin_expect(early_drop0 != 0u, 1)) {
+                int stop_k = __builtin_ctz(early_drop0);
+                rightScanned = (uint32_t)stop_k + 1u;
+                uint32_t extent = pos2 + rightScanned;
+                diag_tab[hDiag] = ep_hi | (uint64_t)(extent > oldDiagEnd ? extent : oldDiagEnd);
+                rightScore = 0;
+                r_done32 = 1;
+            } else {
+                __m512i v_m = _mm512_max_epi16(v_p, v_zero);
+                v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 2));
+                v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 4));
+                v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 8));
+                v_m = _mm512_max_epi16(v_m, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_m));
+                v_m = _mm512_max_epi16(v_m, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_m));
+
+                __mmask32 dropped = _mm512_cmplt_epi16_mask(v_p, _mm512_subs_epi16(v_m, v_xdrop16));
+                if (__builtin_expect(dropped != 0u, 1)) {
+                    int stop_k = __builtin_ctz((uint32_t)dropped);
+                    rightScanned = (uint32_t)stop_k + 1u;
+                    uint32_t extent = pos2 + rightScanned;
+                    diag_tab[hDiag] = ep_hi | (uint64_t)(extent > oldDiagEnd ? extent : oldDiagEnd);
+                    __m512i v_mb = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)stop_k), v_m);
+                    rightScore = (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_mb), 0);
+                    r_done32 = 1;
+                } else {
+                    int16_t m31 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_m, 3), 7);
+                    int16_t p31 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_p, 3), 7);
+                    rightScore = (score)m31;
+                    rel0 = (int32_t)p31 - (int32_t)m31;
+                }
+            }
+        }
+
+        if (__builtin_expect(!r_done32, 0)) {
+            uint32_t sc = 32u;
+            while (sc + 32u <= max_right) {
+                __m256i vr2 = _mm256_or_si256(cli_load_tcls32_4b(t_cls, pos1 + sc, v_nib_0f, v_nib_38),
+                                              _mm256_loadu_si256((const __m256i *)(q_cls + pos2 + sc)));
+                __m512i vp2 = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vr2), v_sub_hi);
+                if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(vp2, v_sent_thr) != 0u)
+                    goto sentinel_fallback;
+                vp2 = _mm512_adds_epi16(vp2, _mm512_bslli_epi128(vp2, 2));
+                vp2 = _mm512_adds_epi16(vp2, _mm512_bslli_epi128(vp2, 4));
+                vp2 = _mm512_adds_epi16(vp2, _mm512_bslli_epi128(vp2, 8));
+                vp2 = _mm512_adds_epi16(vp2, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, vp2));
+                vp2 = _mm512_adds_epi16(vp2, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  vp2));
+                vp2 = _mm512_adds_epi16(vp2, _mm512_set1_epi16((int16_t)rel0));
+
+                __m512i vm2 = _mm512_max_epi16(vp2, v_zero);
+                vm2 = _mm512_max_epi16(vm2, _mm512_bslli_epi128(vm2, 2));
+                vm2 = _mm512_max_epi16(vm2, _mm512_bslli_epi128(vm2, 4));
+                vm2 = _mm512_max_epi16(vm2, _mm512_bslli_epi128(vm2, 8));
+                vm2 = _mm512_max_epi16(vm2, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, vm2));
+                vm2 = _mm512_max_epi16(vm2, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  vm2));
+
+                __mmask32 dr2 = _mm512_cmplt_epi16_mask(vp2, _mm512_subs_epi16(vm2, v_xdrop16));
+                if (dr2 != 0u) {
+                    int sk = __builtin_ctz((uint32_t)dr2);
+                    __m512i v_mb = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)sk), vm2);
+                    rightScore += (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_mb), 0);
+                    rightScanned = sc + (uint32_t)sk + 1u;
+                    goto r_fast_done;
+                }
+                int16_t mb2  = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(vm2, 3), 7);
+                int16_t p31b = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(vp2, 3), 7);
+                rightScore += (score)mb2;
+                rel0 = (int32_t)p31b - (int32_t)mb2;
+                sc += 32u;
+            }
+            {
+                score runScore = rightScore + rel0;
+                while (sc < max_right && runScore >= rightScore - xDrop) {
+                    int16_t sv = msub64[cli_tcls4_scalar(t_cls, pos1 + sc) | q_cls[pos2 + sc]];
+                    if (__builtin_expect(has_sentinel, 0) && __builtin_expect(sv > 16384, 0)) goto sentinel_fallback;
+                    runScore += sv;
+                    sc++;
+                    if (runScore > rightScore) rightScore = runScore;
+                }
+                rightScanned = sc;
+            }
+            r_fast_done:;
+            uint32_t extent = pos2 + rightScanned;
+            diag_tab[hDiag] = ep_hi | (uint64_t)(extent > oldDiagEnd ? extent : oldDiagEnd);
+        }
+
+        score need_left = hsp_s - rightScore;
+        if (__builtin_expect(need_left <= 0, 0)) goto emit_cand;
+
+        score leftScore = 0;
+        int32_t lrel    = 0;
+        __m256i vl0_8, vl1_8;
+#if defined(__AVX512VNNI__)
+        if (__builtin_expect(xdrop8_safe != 0, 1)) {
+            __m512i vl64_pre = v_zero;
+            int32_t lscore64 = 0, lrel64 = 0;
+#if defined(RC_DEBUG_VERIFY_LEFT_UB) && RC_DEBUG_VERIFY_LEFT_UB
+            int32_t dbg_ub = 0;
+            int dbg_stage  = 0;
+            int vr = cli_vnni_left64_exact4_from_eo(
+                v_even, v_odd, p1_odd, q_cls, pos2,
+                v_rev16_32,
+                v_sub8, v_neg128, v_zero, v_xdrop32,
+                v_w1, v_w2, v_w3, v_w4, hard_stop_exact, max_sub, need_left,
+                &lscore64, &lrel64, &vl64_pre, &dbg_ub, &dbg_stage);
+#else
+            int vr = cli_vnni_left64_exact4_from_eo(
+                v_even, v_odd, p1_odd, q_cls, pos2,
+                v_rev16_32,
+                v_sub8, v_neg128, v_zero, v_xdrop32,
+                v_w1, v_w2, v_w3, v_w4, hard_stop_exact, max_sub, need_left,
+                &lscore64, &lrel64, &vl64_pre);
+#endif
+            if (__builtin_expect(vr == 0, 1)) {
+#if defined(RC_DEBUG_VERIFY_LEFT_UB) && RC_DEBUG_VERIFY_LEFT_UB
+                score dbg_run = 0, dbg_best = 0;
+                int dbg_sent = 0;
+                for (uint32_t du = 0; du < max_left && dbg_run >= dbg_best - xDrop; du++) {
+                    int16_t dsv = msub64[cli_tcls4_scalar(t_cls, pos1 - 1u - du) | q_cls[pos2 - 1u - du]];
+                    if (has_sentinel && dsv > 16384) { dbg_sent = 1; break; }
+                    dbg_run += dsv;
+                    if (dbg_run > dbg_best) dbg_best = dbg_run;
+                }
+                if (dbg_sent || dbg_best >= need_left ||
+                    (dbg_stage <= 1 && (int32_t)dbg_best > dbg_ub) ||
+                    (dbg_stage == 2 && (int32_t)dbg_best != dbg_ub)) {
+                    fprintf(stderr,
+                            "[FATAL::ub_verify] Stage %d violation at pos1=%u pos2=%u max_left=%u "
+                            "need_left=%d dbg_ub=%d exact_best=%d sent=%d\n",
+                            dbg_stage, pos1, pos2, max_left, (int)need_left, (int)dbg_ub, (int)dbg_best, dbg_sent);
+                    abort();
+                }
+                if (dbg_stage == 0)      atomic_fetch_add_explicit(&g_dbg_ub_stage0_verified, 1ULL, memory_order_relaxed);
+                else if (dbg_stage == 1) atomic_fetch_add_explicit(&g_dbg_ub_stageA_verified, 1ULL, memory_order_relaxed);
+                else                     atomic_fetch_add_explicit(&g_dbg_ub_stageB_verified, 1ULL, memory_order_relaxed);
+#endif
+                return 0;
+            }
+            if (__builtin_expect(vr == 2, 1)) {
+                leftScore = (score)lscore64;
+                lrel      = lrel64;
+                goto left_past_64;
+            }
+            if (hard_stop_exact || vr == 1) {
+                goto emit_cand;
+            }
+            vl0_8 = _mm512_extracti64x4_epi64(vl64_pre, 1);
+            vl1_8 = _mm512_castsi512_si256(vl64_pre);
+        } else
+#endif
+        {
+            __m512i v_lp    = _mm512_load_si512((const void *)g_tcls4_lperm_tab[p1_odd]);
+            __m512i vl64_fb = _mm512_or_si512(_mm512_permutex2var_epi8(v_even, v_lp, v_odd),
+                                              _mm512_loadu_si512((const void *)(q_cls + pos2 - 64u)));
+            vl0_8 = _mm512_extracti64x4_epi64(vl64_fb, 1);
+            vl1_8 = _mm512_castsi512_si256(vl64_fb);
+        }
+
+        // Rare (!vnni_ok / !xdrop8_safe) fallback: exact in-register 32-lane reverse Kogge-Stone scan
+        __m512i v_l0 = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vl0_8), v_sub_hi);
+        if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_l0, v_sent_thr) != 0u)
+            goto sentinel_fallback;
+
+        __m512i v_lp0 = _mm512_permutexvar_epi16(v_rev32, v_l0);
+        v_lp0 = _mm512_adds_epi16(v_lp0, _mm512_bslli_epi128(v_lp0, 2));
+        v_lp0 = _mm512_adds_epi16(v_lp0, _mm512_bslli_epi128(v_lp0, 4));
+        v_lp0 = _mm512_adds_epi16(v_lp0, _mm512_bslli_epi128(v_lp0, 8));
+        v_lp0 = _mm512_adds_epi16(v_lp0, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_lp0));
+        v_lp0 = _mm512_adds_epi16(v_lp0, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_lp0));
+
+        __m512i v_lm0 = _mm512_max_epi16(v_lp0, v_zero);
+        v_lm0 = _mm512_max_epi16(v_lm0, _mm512_bslli_epi128(v_lm0, 2));
+        v_lm0 = _mm512_max_epi16(v_lm0, _mm512_bslli_epi128(v_lm0, 4));
+        v_lm0 = _mm512_max_epi16(v_lm0, _mm512_bslli_epi128(v_lm0, 8));
+        v_lm0 = _mm512_max_epi16(v_lm0, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_lm0));
+        v_lm0 = _mm512_max_epi16(v_lm0, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_lm0));
+
+        __mmask32 ldr0 = _mm512_cmplt_epi16_mask(v_lp0, _mm512_subs_epi16(v_lm0, v_xdrop16));
+        if (ldr0 != 0u) {
+            int lk0 = __builtin_ctz((uint32_t)ldr0);
+            __m512i v_lmb = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)lk0), v_lm0);
+            leftScore = (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_lmb), 0);
+            if (__builtin_expect(leftScore >= need_left, 0)) goto emit_cand;
+            return 0;
+        }
+
+        int16_t lm31 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_lm0, 3), 7);
+        if (__builtin_expect((score)lm31 >= need_left, 0)) goto emit_cand;
+        int16_t lp31 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_lp0, 3), 7);
+        lrel = (int32_t)lp31 - (int32_t)lm31;
+        leftScore = (score)lm31;
+
+        __m512i v_l1  = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vl1_8), v_sub_hi);
+        if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_l1, v_sent_thr) != 0u)
+            goto sentinel_fallback;
+        __m512i v_lp1 = _mm512_permutexvar_epi16(v_rev32, v_l1);
+        v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_bslli_epi128(v_lp1, 2));
+        v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_bslli_epi128(v_lp1, 4));
+        v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_bslli_epi128(v_lp1, 8));
+        v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_lp1));
+        v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_lp1));
+        v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_set1_epi16((int16_t)lrel));
+
+        __m512i v_lm1 = _mm512_max_epi16(v_lp1, v_zero);
+        v_lm1 = _mm512_max_epi16(v_lm1, _mm512_bslli_epi128(v_lm1, 2));
+        v_lm1 = _mm512_max_epi16(v_lm1, _mm512_bslli_epi128(v_lm1, 4));
+        v_lm1 = _mm512_max_epi16(v_lm1, _mm512_bslli_epi128(v_lm1, 8));
+        v_lm1 = _mm512_max_epi16(v_lm1, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_lm1));
+        v_lm1 = _mm512_max_epi16(v_lm1, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_lm1));
+
+        __mmask32 ldr1 = _mm512_cmplt_epi16_mask(v_lp1, _mm512_subs_epi16(v_lm1, v_xdrop16));
+        if (ldr1 != 0u) {
+            int lk1 = __builtin_ctz((uint32_t)ldr1);
+            __m512i v_lmb1 = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)lk1), v_lm1);
+            leftScore += (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_lmb1), 0);
+            if (__builtin_expect(leftScore >= need_left, 0)) goto emit_cand;
+            return 0;
+        }
+
+        int16_t lm63 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_lm1, 3), 7);
+        leftScore += (score)lm63;
+        if (__builtin_expect(leftScore >= need_left, 0)) goto emit_cand;
+        int16_t lp63 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_lp1, 3), 7);
+        lrel = (int32_t)lp63 - (int32_t)lm63;
+
+    left_past_64:;
+        uint32_t sc = 64u;
+        while (sc + 32u <= max_left) {
+            __m256i vl8  = _mm256_or_si256(cli_load_tcls32_4b(t_cls, pos1 - sc - 32u, v_nib_0f, v_nib_38),
+                                           _mm256_loadu_si256((const __m256i *)(q_cls + pos2 - sc - 32u)));
+            __m512i v_sc = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vl8), v_sub_hi);
+            if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_sc, v_sent_thr) != 0u)
+                goto sentinel_fallback;
+            __m512i vlp2 = _mm512_permutexvar_epi16(v_rev32, v_sc);
+            vlp2 = _mm512_adds_epi16(vlp2, _mm512_bslli_epi128(vlp2, 2));
+            vlp2 = _mm512_adds_epi16(vlp2, _mm512_bslli_epi128(vlp2, 4));
+            vlp2 = _mm512_adds_epi16(vlp2, _mm512_bslli_epi128(vlp2, 8));
+            vlp2 = _mm512_adds_epi16(vlp2, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, vlp2));
+            vlp2 = _mm512_adds_epi16(vlp2, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  vlp2));
+            vlp2 = _mm512_adds_epi16(vlp2, _mm512_set1_epi16((int16_t)lrel));
+
+            __m512i vlm2 = _mm512_max_epi16(vlp2, v_zero);
+            vlm2 = _mm512_max_epi16(vlm2, _mm512_bslli_epi128(vlm2, 2));
+            vlm2 = _mm512_max_epi16(vlm2, _mm512_bslli_epi128(vlm2, 4));
+            vlm2 = _mm512_max_epi16(vlm2, _mm512_bslli_epi128(vlm2, 8));
+            vlm2 = _mm512_max_epi16(vlm2, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, vlm2));
+            vlm2 = _mm512_max_epi16(vlm2, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  vlm2));
+
+            __mmask32 ldr2 = _mm512_cmplt_epi16_mask(vlp2, _mm512_subs_epi16(vlm2, v_xdrop16));
+            if (ldr2 != 0u) {
+                int lk2 = __builtin_ctz((uint32_t)ldr2);
+                __m512i v_lmb2 = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)lk2), vlm2);
+                leftScore += (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_lmb2), 0);
+                if (leftScore >= need_left) goto emit_cand;
+                return 0;
+            }
+            int16_t lmb = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(vlm2, 3), 7);
+            int16_t lp2 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(vlp2, 3), 7);
+            leftScore += (score)lmb;
+            if (leftScore >= need_left) goto emit_cand;
+            lrel = (int32_t)lp2 - (int32_t)lmb;
+            sc += 32u;
+        }
+        if (sc < max_left) {
+            score runS = leftScore + lrel;
+            while (sc < max_left && runS >= leftScore - xDrop) {
+                int16_t sv = msub64[cli_tcls4_scalar(t_cls, pos1 - 1u - sc) | q_cls[pos2 - 1u - sc]];
+                if (__builtin_expect(has_sentinel, 0) && __builtin_expect(sv > 16384, 0)) goto sentinel_fallback;
+                runS += sv;
+                sc++;
+                if (runS > leftScore) {
+                    leftScore = runS;
+                    if (leftScore >= need_left) goto emit_cand;
+                }
+            }
+        }
+        return 0;
+    } else {
+        if (__builtin_expect(has_sentinel, 0)) goto sentinel_fallback;
+        score rightScore = 0;
+        uint32_t rightScanned = 0;
+        int32_t rel0 = 0;
+        uint32_t sc = 0;
+        while (sc + 32u <= max_right) {
+            __m256i vr8 = _mm256_or_si256(cli_load_tcls32_4b(t_cls, pos1 + sc, v_nib_0f, v_nib_38),
+                                          _mm256_loadu_si256((const __m256i *)(q_cls + pos2 + sc)));
+            __m512i v_p = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vr8), v_sub_hi);
+            v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 2));
+            v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 4));
+            v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 8));
+            v_p = _mm512_adds_epi16(v_p, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_p));
+            v_p = _mm512_adds_epi16(v_p, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_p));
+            v_p = _mm512_adds_epi16(v_p, _mm512_set1_epi16((int16_t)rel0));
+            __m512i v_m = _mm512_max_epi16(v_p, v_zero);
+            v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 2));
+            v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 4));
+            v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 8));
+            v_m = _mm512_max_epi16(v_m, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_m));
+            v_m = _mm512_max_epi16(v_m, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_m));
+            __mmask32 dropped = _mm512_cmplt_epi16_mask(v_p, _mm512_subs_epi16(v_m, v_xdrop16));
+            if (dropped != 0u) {
+                int stop_k = __builtin_ctz((uint32_t)dropped);
+                __m512i v_mb = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)stop_k), v_m);
+                rightScore += (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_mb), 0);
+                rightScanned = sc + (uint32_t)stop_k + 1u;
+                goto bnd_r_done;
+            }
+            int16_t mb  = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_m, 3), 7);
+            int16_t p31 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_p, 3), 7);
+            rightScore += (score)mb;
+            rel0 = (int32_t)p31 - (int32_t)mb;
+            sc += 32u;
+        }
+        {
+            score runScore = rightScore + rel0;
+            while (sc < max_right && runScore >= rightScore - xDrop) {
+                runScore += msub64[cli_tcls4_scalar(t_cls, pos1 + sc) | q_cls[pos2 + sc]];
+                sc++;
+                if (runScore > rightScore) rightScore = runScore;
+            }
+            rightScanned = sc;
+        }
+        bnd_r_done:;
+        uint32_t extent = (uint32_t)((int32_t)(pos1 + rightScanned) - diag);
+        diag_tab[hDiag] = ((uint64_t)ep << 32) | (uint64_t)(extent > oldDiagEnd ? extent : oldDiagEnd);
+        score need_left = hsp_s - rightScore;
+        if (need_left <= 0) goto emit_cand;
+        if ((int64_t)max_left * (int64_t)max_sub < (int64_t)need_left) {
+#if defined(RC_DEBUG_VERIFY_LEFT_UB) && RC_DEBUG_VERIFY_LEFT_UB
+            score dbg_run = 0, dbg_best = 0;
+            for (uint32_t du = 0; du < max_left && dbg_run >= dbg_best - xDrop; du++) {
+                dbg_run += msub64[cli_tcls4_scalar(t_cls, pos1 - 1u - du) | q_cls[pos2 - 1u - du]];
+                if (dbg_run > dbg_best) dbg_best = dbg_run;
+            }
+            if ((int64_t)dbg_best > (int64_t)max_left * (int64_t)max_sub || dbg_best >= need_left) {
+                fprintf(stderr, "[FATAL::ub_verify] Short max_left UB violation pos1=%u pos2=%u max_left=%u need_left=%d best=%d\n",
+                        pos1, pos2, max_left, (int)need_left, (int)dbg_best);
+                abort();
+            }
+            atomic_fetch_add_explicit(&g_dbg_ub_short_verified, 1ULL, memory_order_relaxed);
+#endif
+            return 0;
+        }
+        score runS = 0, bestS = 0;
+        for (uint32_t lsc = 0; lsc < max_left && runS >= bestS - xDrop; lsc++) {
+            runS += msub64[cli_tcls4_scalar(t_cls, pos1 - 1u - lsc) | q_cls[pos2 - 1u - lsc]];
+            if (runS > bestS) {
+                bestS = runS;
+                if (bestS >= need_left) goto emit_cand;
+            }
+        }
+        return 0;
+    }
+
+sentinel_fallback:
+    if (has_sentinel) {
+        if (!cli_sentinel_hit_exact(diag_tab, ep, t_v, q_v, raw_sub,
+                                    pos1, pos2, diag, hDiag, entry, oldDiagEnd,
+                                    stop_l_pos, stop_r_pos, xDrop, hsp_s)) {
+            return 0;
+        }
+    }
+
+emit_cand:
+    *out_stop_l = stop_l_pos;
+    *out_stop_r = stop_r_pos;
+    return 1;
+}
+
 static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_avx512(
     uint64_t * restrict diag_tab,
     uint32_t ep,
@@ -3721,6 +4216,8 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
     int32_t max_sub,
     const int xdrop8_safe,
     const int has_sentinel,
+    const int batch_mode,
+    const int defer_right_vm,
     const int16_t * restrict msub64,
     const int8_t  * restrict msub8,
     const scorerow * restrict raw_sub,
@@ -3740,34 +4237,19 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
     static const int16_t rev32_idx_arr[32] __attribute__((aligned(64))) = {
         31,30,29,28,27,26,25,24, 23,22,21,20,19,18,17,16,
         15,14,13,12,11,10, 9, 8,  7, 6, 5, 4, 3, 2, 1, 0};
-    static const uint8_t tcls4_perm_even[64] __attribute__((aligned(64))) = {
-         0,64,  1,65,  2,66,  3,67,  4,68,  5,69,  6,70,  7,71,
-         8,72,  9,73, 10,74, 11,75, 12,76, 13,77, 14,78, 15,79,
-        16,80, 17,81, 18,82, 19,83, 20,84, 21,85, 22,86, 23,87,
-        24,88, 25,89, 26,90, 27,91, 28,92, 29,93, 30,94, 31,95};
-    static const uint8_t tcls4_perm_odd[64] __attribute__((aligned(64))) = {
-        64, 1, 65, 2, 66, 3, 67, 4, 68, 5, 69, 6, 70, 7, 71, 8,
-        72, 9, 73,10, 74,11, 75,12, 76,13, 77,14, 78,15, 79,16,
-        80,17, 81,18, 82,19, 83,20, 84,21, 85,22, 86,23, 87,24,
-        88,25, 89,26, 90,27, 91,28, 92,29, 93,30, 94,31, 95,32};
 
-    const __mmask32 nonseed_l0 = (__mmask32)((1u << (32u - seed_len)) - 1u);
-    const __m512i v_sub_lo   = _mm512_load_si512((const void *)(msub64 +  0));
-    const __m512i v_sub_hi   = _mm512_load_si512((const void *)(msub64 + 32));
-    const __m512i v_idx_c02  = _mm512_load_si512((const void *)idx_c02_arr);
-    const __m512i v_idx_c1   = _mm512_load_si512((const void *)idx_c1_arr);
-    const __m512i v_rev32    = _mm512_load_si512((const void *)rev32_idx_arr);
-    const __m512i v_peven    = _mm512_load_si512((const void *)tcls4_perm_even);
-    const __m512i v_podd     = _mm512_load_si512((const void *)tcls4_perm_odd);
-    const __m512i v_rpeven   = _mm512_add_epi8(v_peven, _mm512_set1_epi8(32));
-    const __m512i v_rpodd    = _mm512_add_epi8(v_podd,  _mm512_set1_epi8(32));
-    const __m512i v_nib_0f   = _mm512_set1_epi8(0x0F);
-    const __m512i v_nib_38   = _mm512_set1_epi8(0x38);
-    const __m512i v_zero     = _mm512_setzero_si512();
-    const __m512i v_xdrop16  = _mm512_set1_epi16((int16_t)xDrop);
-    const __m512i v_ones     = _mm512_set1_epi16(1);
-    const __m512i v_sent_thr = _mm512_set1_epi16(16384);
-    (void)nonseed_l0; (void)v_ones;
+    const __m512i v_sub_lo      = _mm512_load_si512((const void *)(msub64 +  0));
+    const __m512i v_sub_hi      = _mm512_load_si512((const void *)(msub64 + 32));
+    const __m512i v_idx_c02     = _mm512_load_si512((const void *)idx_c02_arr);
+    const __m512i v_idx_c1      = _mm512_load_si512((const void *)idx_c1_arr);
+    const __m512i v_rev32       = _mm512_load_si512((const void *)rev32_idx_arr);
+    const __m512i v_nib_0f      = _mm512_set1_epi8(0x0F);
+    const __m512i v_nib_38      = _mm512_set1_epi8(0x38);
+    const __m512i v_zero        = _mm512_setzero_si512();
+    const __m512i v_xdrop16     = _mm512_set1_epi16((int16_t)xDrop);
+    const __m512i v_neg_xdrop16 = _mm512_set1_epi16((int16_t)(-xDrop));
+    const __m512i v_sent_thr    = _mm512_set1_epi16(16384);
+    const uint64_t ep_hi        = (uint64_t)ep << 32;
 #if defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
     static const int32_t rev16_32_arr[16] __attribute__((aligned(64))) = {
         15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0};
@@ -3775,13 +4257,17 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
     const __m512i v_sub8     = _mm512_load_si512((const void *)msub8);
     const __m512i v_neg128   = _mm512_set1_epi8((char)-128);
     const __m512i v_xdrop32  = _mm512_set1_epi32((int32_t)xDrop);
-    const __m512i v_w1       = _mm512_set1_epi32(0x01000000);
-    const __m512i v_w2       = _mm512_set1_epi32(0x01010000);
-    const __m512i v_w3       = _mm512_set1_epi32(0x01010100);
-    const __m512i v_w4       = _mm512_set1_epi32(0x01010101);
-    const int hard_stop_exact = (xdrop8_safe == 2) && !has_sentinel;
+    __m512i v_w1             = _mm512_set1_epi32(0x01000000);
+    __m512i v_w2             = _mm512_set1_epi32(0x01010000);
+    __m512i v_w3             = _mm512_set1_epi32(0x01010100);
+    __m512i v_w4             = _mm512_set1_epi32(0x01010101);
+#if defined(__GNUC__)
+    // Pin VNNI prefix weights in ZMM registers outside the hot loop so GCC does not rematerialize
+    // 4x Port-5 `vpbroadcastd` + 4x `mov imm32` on every hit!
+    __asm__("" : "+v"(v_w1), "+v"(v_w2), "+v"(v_w3), "+v"(v_w4));
+#endif
 #else
-    (void)xdrop8_safe; (void)msub8;
+    (void)xdrop8_safe; (void)msub8; (void)batch_mode;
 #endif
 
     uint32_t n_cand = 0;
@@ -3789,6 +4275,143 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
     const CliPackedHit *hend      = sorted + n_hits;
     const CliPackedHit *hend_pf28 = (n_hits > 28u) ? (sorted + (n_hits - 28u)) : sorted;
     const CliPackedHit *hend_pf8  = (n_hits > 8u)  ? (sorted + (n_hits - 8u))  : sorted;
+
+#if defined(__AVX512CD__) && defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
+    if (!has_sentinel && xdrop8_safe == 2 && batch_mode != 0) {
+        static const int32_t perm_even32_arr[16] __attribute__((aligned(64))) = {
+             0, 2, 4, 6, 8,10,12,14, 16,18,20,22,24,26,28,30};
+        static const int32_t perm_odd32_arr[16] __attribute__((aligned(64))) = {
+             1, 3, 5, 7, 9,11,13,15, 17,19,21,23,25,27,29,31};
+        const __m512i v_pe32   = _mm512_load_si512((const void *)perm_even32_arr);
+        const __m512i v_po32   = _mm512_load_si512((const void *)perm_odd32_arr);
+        const __m512i v_p2base = _mm512_set1_epi32((int32_t)pos2_base);
+        const __m512i v_dmask  = _mm512_set1_epi32((int32_t)CLI_DIAG_HASH_MASK);
+        const __m512i v_ep32   = _mm512_set1_epi32((int32_t)ep);
+        const __m512i v_seed32 = _mm512_set1_epi32((int32_t)seed_len);
+        const CliPackedHit *hend_pf44 = (n_hits > 44u) ? (sorted + (n_hits - 44u)) : sorted;
+
+        uint32_t u_p1 [16] __attribute__((aligned(64)));
+        uint32_t u_p2 [16] __attribute__((aligned(64)));
+        uint32_t u_old[16] __attribute__((aligned(64)));
+        uint32_t hd_sc[16] __attribute__((aligned(64)));
+        uint64_t en_sc[16] __attribute__((aligned(64)));
+
+        while (hp < hend) {
+            uint32_t rem      = (uint32_t)(hend - hp);
+            uint32_t max_step = (rem < 16u) ? rem : 16u;
+            uint32_t cap_cand = CLI_HSP_CAND_BATCH - n_cand;
+            if (__builtin_expect(cap_cand < max_step, 0)) {
+                if (cap_cand == 0u) break;
+                max_step = cap_cand;
+            }
+
+            __m512i vh0, vh1;
+            __mmask16 m_valid;
+            if (__builtin_expect(max_step == 16u, 1)) {
+                vh0     = _mm512_loadu_si512((const void *)(hp + 0));
+                vh1     = _mm512_loadu_si512((const void *)(hp + 8));
+                m_valid = (__mmask16)0xFFFFu;
+            } else {
+                uint32_t mv = (1u << max_step) - 1u;
+                vh0     = _mm512_maskz_loadu_epi64((__mmask8)(mv & 0xFFu), (const void *)(hp + 0));
+                vh1     = _mm512_maskz_loadu_epi64((__mmask8)(mv >> 8),    (const void *)(hp + 8));
+                m_valid = (__mmask16)mv;
+            }
+
+            __m512i vkey = _mm512_permutex2var_epi32(vh0, v_pe32, vh1);
+            __m512i vp1  = _mm512_permutex2var_epi32(vh0, v_po32, vh1);
+            __m512i vp2  = _mm512_add_epi32(v_p2base, _mm512_srli_epi32(vkey, 4));
+            __m512i vhd  = _mm512_and_si512(_mm512_sub_epi32(vp1, vp2), v_dmask);
+
+            __m512i vent0, vent1;
+            if (batch_mode == 1) {
+                vent0 = _mm512_mask_i32gather_epi64(v_zero, (__mmask8)(m_valid & 0xFFu),
+                                                    _mm512_castsi512_si256(vhd),       (const void *)diag_tab, 8);
+                vent1 = _mm512_mask_i32gather_epi64(v_zero, (__mmask8)(m_valid >> 8),
+                                                    _mm512_extracti32x8_epi32(vhd, 1), (const void *)diag_tab, 8);
+            } else {
+                _mm512_store_si512((void *)hd_sc, vhd);
+                en_sc[ 0] = diag_tab[hd_sc[ 0]]; en_sc[ 1] = diag_tab[hd_sc[ 1]];
+                en_sc[ 2] = diag_tab[hd_sc[ 2]]; en_sc[ 3] = diag_tab[hd_sc[ 3]];
+                en_sc[ 4] = diag_tab[hd_sc[ 4]]; en_sc[ 5] = diag_tab[hd_sc[ 5]];
+                en_sc[ 6] = diag_tab[hd_sc[ 6]]; en_sc[ 7] = diag_tab[hd_sc[ 7]];
+                en_sc[ 8] = diag_tab[hd_sc[ 8]]; en_sc[ 9] = diag_tab[hd_sc[ 9]];
+                en_sc[10] = diag_tab[hd_sc[10]]; en_sc[11] = diag_tab[hd_sc[11]];
+                en_sc[12] = diag_tab[hd_sc[12]]; en_sc[13] = diag_tab[hd_sc[13]];
+                en_sc[14] = diag_tab[hd_sc[14]]; en_sc[15] = diag_tab[hd_sc[15]];
+                vent0 = _mm512_load_si512((const void *)(en_sc + 0));
+                vent1 = _mm512_load_si512((const void *)(en_sc + 8));
+            }
+            __m512i vend   = _mm512_permutex2var_epi32(vent0, v_pe32, vent1);
+            __m512i vepx   = _mm512_permutex2var_epi32(vent0, v_po32, vent1);
+            __mmask16 mep  = _mm512_cmpeq_epi32_mask(vepx, v_ep32);
+            __m512i vold   = _mm512_maskz_mov_epi32(mep, vend);
+            __mmask16 munc = m_valid & _mm512_cmple_epu32_mask(vold, _mm512_sub_epi32(vp2, v_seed32));
+
+            if (munc == 0u) {
+                hp += max_step;
+                continue;
+            }
+
+            // Check hDiag conflicts ONLY among uncovered hits (`munc`): if lane `step >= 1` conflicts with an earlier
+            // uncovered lane `k < step`, truncate this batch cleanly to `0 .. step - 1` (100% conflict-free!) and
+            // re-read `diag_tab` starting at `hp + step` on the next iteration — keeping ONE single X-drop loop body!
+            __m512i vconf   = _mm512_maskz_conflict_epi32(munc, vhd);
+            uint32_t c_mask = (uint32_t)_mm512_test_epi32_mask(vconf, vconf);
+            uint32_t step   = max_step;
+            if (__builtin_expect(c_mask != 0u, 0)) {
+                step  = (uint32_t)__builtin_ctz(c_mask);
+                munc &= (__mmask16)((1u << step) - 1u);
+            }
+
+            uint32_t nu = (uint32_t)_mm_popcnt_u32((uint32_t)munc);
+            _mm512_store_si512((void *)u_p1,  _mm512_maskz_compress_epi32(munc, vp1));
+            _mm512_store_si512((void *)u_p2,  _mm512_maskz_compress_epi32(munc, vp2));
+            _mm512_store_si512((void *)u_old, _mm512_maskz_compress_epi32(munc, vold));
+
+            const int do_pf = (hp < hend_pf44);
+            #pragma GCC unroll 1
+            for (uint32_t j = 0; j < nu; j++) {
+                if (__builtin_expect(do_pf, 1)) {
+                    int32_t  s28     = (int32_t)(hp[28u + j].pos1 >> 1) - 32;
+                    uint32_t noff_28 = (uint32_t)(s28 > 0 ? s28 : 0);
+                    _mm_prefetch((const char *)(t_cls + noff_28),       _MM_HINT_T1);
+                    _mm_prefetch((const char *)(t_cls + noff_28 + 48u), _MM_HINT_T1);
+                    int32_t  s12     = (int32_t)(hp[12u + j].pos1 >> 1) - 32;
+                    uint32_t noff_12 = (uint32_t)(s12 > 0 ? s12 : 0);
+                    _mm_prefetch((const char *)(t_cls + noff_12),       _MM_HINT_T0);
+                    _mm_prefetch((const char *)(t_cls + noff_12 + 48u), _MM_HINT_T0);
+                }
+
+                uint32_t pos1  = u_p1[j];
+                uint32_t pos2  = u_p2[j];
+                int32_t  diag  = (int32_t)pos1 - (int32_t)pos2;
+                uint32_t hDiag = ((uint32_t)diag) & CLI_DIAG_HASH_MASK;
+                uint32_t stop_l_pos = 0, stop_r_pos = 0;
+                if (__builtin_expect(cli_eval_uncovered_hit_avx512(
+                        diag_tab, ep, ep_hi, xDrop, hsp_s, max_sub, 2, 0, defer_right_vm,
+                        msub64, NULL, NULL, t_cls, t_len, NULL, q_cls, q_len,
+                        pos1, pos2, diag, hDiag, 0ULL, u_old[j],
+                        v_sub_lo, v_sub_hi, v_idx_c02, v_idx_c1, v_rev32,
+                        v_nib_0f, v_nib_38, v_zero,
+                        v_xdrop16, v_neg_xdrop16, v_sent_thr,
+                        v_rev16_32, v_sub8, v_neg128, v_xdrop32, v_w1, v_w2, v_w3, v_w4,
+                        &stop_l_pos, &stop_r_pos), 0)) {
+                    uint32_t lane = (uint32_t)__builtin_ctz(_pdep_u32(1u << j, (uint32_t)munc));
+                    cand_buf[n_cand].pos1       = pos1;
+                    cand_buf[n_cand].pos2       = pos2;
+                    cand_buf[n_cand].stop_l_pos = stop_l_pos;
+                    cand_buf[n_cand].stop_r_pos = stop_r_pos;
+                    cand_buf[n_cand].hit_idx    = (uint32_t)(hp - sorted) + lane;
+                    n_cand++;
+                }
+            }
+            hp += step;
+        }
+        *cur_h = (uint32_t)(hp - sorted);
+        return n_cand;
+    }
+#endif
 
     for (; hp < hend; hp++) {
         // Each thread's diag_tab shard is <= 14.2 KiB (permanently L1d-resident); use 2-level L2 (_MM_HINT_T1, 32-entry
@@ -3814,396 +4437,28 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
         int32_t  diag = (int32_t)pos1 - (int32_t)pos2;
         uint32_t hDiag = ((uint32_t)diag) & CLI_DIAG_HASH_MASK;
 
+        // Monotonic epoch invariant (`entry >> 32 <= ep` always): single 64-bit unsigned compare + `cmovae`
+        // replaces the mispredicting `entry >> 32 == ep` conditional jump (`jne`)!
         uint64_t entry = diag_tab[hDiag];
-        uint32_t oldDiagEnd = ((uint32_t)(entry >> 32) == ep) ? (uint32_t)entry : 0u;
-        if (oldDiagEnd > pos2 - seed_len)
+        if (entry > (ep_hi | (uint64_t)(uint32_t)(pos2 - seed_len)))
             continue;
+        uint32_t oldDiagEnd = (uint32_t)entry & (0u - (uint32_t)(entry >= ep_hi));
 
-        int32_t  block2     = (int32_t)oldDiagEnd;
-        uint32_t stop_l_pos = (block2 + diag > 0) ? (uint32_t)(block2 + diag) : 0u;
-        uint32_t max_left   = pos1 - stop_l_pos;
-
-        int32_t  rlim       = (int32_t)q_len + diag;
-        uint32_t stop_r_pos = ((int32_t)t_len <= rlim) ? t_len : (uint32_t)rlim;
-        uint32_t max_right  = stop_r_pos - pos1;
-
-        if (__builtin_expect(max_right >= 32u && max_left >= 64u, 1)) {
-            // Single 64-byte load unpacks ALL 96 target bases [pos1-64 .. pos1+31] (48-49 bytes)!
-            const uint32_t p1_odd = pos1 & 1u;
-            __m512i vraw96 = _mm512_loadu_si512((const void *)(t_cls + ((pos1 - 64u) >> 1)));
-            __m512i v_even = _mm512_slli_epi16(_mm512_and_si512(vraw96, v_nib_0f), 3);
-            __m512i v_odd  = _mm512_and_si512(_mm512_srli_epi16(vraw96, 1), v_nib_38);
-
-            __m256i vr_t = _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, p1_odd ? v_rpodd : v_rpeven, v_odd));
-            __m256i vr8  = _mm256_or_si256(vr_t, _mm256_loadu_si256((const __m256i *)(q_cls + pos2)));
-            __m512i v_p  = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vr8), v_sub_hi);
-            if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_p, v_sent_thr) != 0u)
-                goto sentinel_fallback;
-
-            v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 2));
-            v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 4));
-            v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 8));
-            v_p = _mm512_adds_epi16(v_p, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_p));
-            v_p = _mm512_adds_epi16(v_p, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_p));
-
-            __m512i v_m = _mm512_max_epi16(v_p, v_zero);
-            v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 2));
-            v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 4));
-            v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 8));
-            v_m = _mm512_max_epi16(v_m, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_m));
-            v_m = _mm512_max_epi16(v_m, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_m));
-
-            __mmask32 dropped = _mm512_cmplt_epi16_mask(v_p, _mm512_subs_epi16(v_m, v_xdrop16));
-
-            score rightScore;
-            uint32_t rightScanned;
-
-            if (__builtin_expect(dropped != 0u, 1)) {
-                int stop_k = __builtin_ctz((uint32_t)dropped);
-                rightScanned = (uint32_t)stop_k + 1u;
-                uint32_t extent = pos2 + rightScanned;
-                if (extent > oldDiagEnd || (uint32_t)(entry >> 32) != ep) {
-                    diag_tab[hDiag] = ((uint64_t)ep << 32) | (uint64_t)(extent > oldDiagEnd ? extent : oldDiagEnd);
-                }
-                __m512i v_mb = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)stop_k), v_m);
-                rightScore = (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_mb), 0);
-            } else {
-                int16_t m31 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_m, 3), 7);
-                int16_t p31 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_p, 3), 7);
-                rightScore = (score)m31;
-                int32_t rel0 = (int32_t)p31 - (int32_t)m31;
-                uint32_t sc = 32u;
-                while (sc + 32u <= max_right) {
-                    __m256i vr2 = _mm256_or_si256(cli_load_tcls32_4b(t_cls, pos1 + sc, v_nib_0f, v_nib_38, v_peven, v_podd),
-                                                  _mm256_loadu_si256((const __m256i *)(q_cls + pos2 + sc)));
-                    __m512i vp2 = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vr2), v_sub_hi);
-                    if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(vp2, v_sent_thr) != 0u)
-                        goto sentinel_fallback;
-                    vp2 = _mm512_adds_epi16(vp2, _mm512_bslli_epi128(vp2, 2));
-                    vp2 = _mm512_adds_epi16(vp2, _mm512_bslli_epi128(vp2, 4));
-                    vp2 = _mm512_adds_epi16(vp2, _mm512_bslli_epi128(vp2, 8));
-                    vp2 = _mm512_adds_epi16(vp2, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, vp2));
-                    vp2 = _mm512_adds_epi16(vp2, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  vp2));
-                    vp2 = _mm512_adds_epi16(vp2, _mm512_set1_epi16((int16_t)rel0));
-
-                    __m512i vm2 = _mm512_max_epi16(vp2, v_zero);
-                    vm2 = _mm512_max_epi16(vm2, _mm512_bslli_epi128(vm2, 2));
-                    vm2 = _mm512_max_epi16(vm2, _mm512_bslli_epi128(vm2, 4));
-                    vm2 = _mm512_max_epi16(vm2, _mm512_bslli_epi128(vm2, 8));
-                    vm2 = _mm512_max_epi16(vm2, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, vm2));
-                    vm2 = _mm512_max_epi16(vm2, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  vm2));
-
-                    __mmask32 dr2 = _mm512_cmplt_epi16_mask(vp2, _mm512_subs_epi16(vm2, v_xdrop16));
-                    if (dr2 != 0u) {
-                        int sk = __builtin_ctz((uint32_t)dr2);
-                        __m512i v_mb = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)sk), vm2);
-                        rightScore += (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_mb), 0);
-                        rightScanned = sc + (uint32_t)sk + 1u;
-                        goto r_fast_done;
-                    }
-                    int16_t mb2  = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(vm2, 3), 7);
-                    int16_t p31b = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(vp2, 3), 7);
-                    rightScore += (score)mb2;
-                    rel0 = (int32_t)p31b - (int32_t)mb2;
-                    sc += 32u;
-                }
-                {
-                    score runScore = rightScore + rel0;
-                    while (sc < max_right && runScore >= rightScore - xDrop) {
-                        int16_t sv = msub64[cli_tcls4_scalar(t_cls, pos1 + sc) | q_cls[pos2 + sc]];
-                        if (__builtin_expect(has_sentinel, 0) && __builtin_expect(sv > 16384, 0)) goto sentinel_fallback;
-                        runScore += sv;
-                        sc++;
-                        if (runScore > rightScore) rightScore = runScore;
-                    }
-                    rightScanned = sc;
-                }
-                r_fast_done:;
-                uint32_t extent = pos2 + rightScanned;
-                if (extent > oldDiagEnd || (uint32_t)(entry >> 32) != ep) {
-                    diag_tab[hDiag] = ((uint64_t)ep << 32) | (uint64_t)(extent > oldDiagEnd ? extent : oldDiagEnd);
-                }
-            }
-
-            score need_left = hsp_s - rightScore;
-            if (__builtin_expect(need_left <= 0, 0)) goto emit_cand;
-
-            score leftScore = 0;
-            int32_t lrel    = 0;
-            __m256i vl0_8, vl1_8;
-#if defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
-            if (__builtin_expect(xdrop8_safe != 0, 1)) {
-                __m512i vl64_pre = v_zero;
-                int32_t lscore64 = 0, lrel64 = 0;
-#if defined(RC_DEBUG_VERIFY_LEFT_UB) && RC_DEBUG_VERIFY_LEFT_UB
-                int32_t dbg_ub = 0;
-                int dbg_stage  = 0;
-                int vr = cli_vnni_left64_exact4_from_eo(
-                    v_even, v_odd, p1_odd, q_cls, pos2,
-                    v_peven, v_podd, v_rev16_32,
-                    v_sub8, v_neg128, v_zero, v_xdrop32,
-                    v_w1, v_w2, v_w3, v_w4, hard_stop_exact, max_sub, need_left,
-                    &lscore64, &lrel64, &vl64_pre, &dbg_ub, &dbg_stage);
-#else
-                int vr = cli_vnni_left64_exact4_from_eo(
-                    v_even, v_odd, p1_odd, q_cls, pos2,
-                    v_peven, v_podd, v_rev16_32,
-                    v_sub8, v_neg128, v_zero, v_xdrop32,
-                    v_w1, v_w2, v_w3, v_w4, hard_stop_exact, max_sub, need_left,
-                    &lscore64, &lrel64, &vl64_pre);
+        uint32_t stop_l_pos = 0, stop_r_pos = 0;
+        if (!cli_eval_uncovered_hit_avx512(
+                diag_tab, ep, ep_hi, xDrop, hsp_s, max_sub, xdrop8_safe, has_sentinel, defer_right_vm,
+                msub64, raw_sub, t_v, t_cls, t_len, q_v, q_cls, q_len,
+                pos1, pos2, diag, hDiag, entry, oldDiagEnd,
+                v_sub_lo, v_sub_hi, v_idx_c02, v_idx_c1, v_rev32,
+                v_nib_0f, v_nib_38, v_zero,
+                v_xdrop16, v_neg_xdrop16, v_sent_thr,
+#if defined(__AVX512VNNI__)
+                v_rev16_32, v_sub8, v_neg128, v_xdrop32, v_w1, v_w2, v_w3, v_w4,
 #endif
-                if (__builtin_expect(vr == 0, 1)) {
-#if defined(RC_DEBUG_VERIFY_LEFT_UB) && RC_DEBUG_VERIFY_LEFT_UB
-                    score dbg_run = 0, dbg_best = 0;
-                    int dbg_sent = 0;
-                    for (uint32_t du = 0; du < max_left && dbg_run >= dbg_best - xDrop; du++) {
-                        int16_t dsv = msub64[cli_tcls4_scalar(t_cls, pos1 - 1u - du) | q_cls[pos2 - 1u - du]];
-                        if (has_sentinel && dsv > 16384) { dbg_sent = 1; break; }
-                        dbg_run += dsv;
-                        if (dbg_run > dbg_best) dbg_best = dbg_run;
-                    }
-                    if (dbg_sent || dbg_best >= need_left ||
-                        (dbg_stage <= 1 && (int32_t)dbg_best > dbg_ub) ||
-                        (dbg_stage == 2 && (int32_t)dbg_best != dbg_ub)) {
-                        fprintf(stderr,
-                                "[FATAL::ub_verify] Stage %d violation at pos1=%u pos2=%u max_left=%u "
-                                "need_left=%d dbg_ub=%d exact_best=%d sent=%d\n",
-                                dbg_stage, pos1, pos2, max_left, (int)need_left, (int)dbg_ub, (int)dbg_best, dbg_sent);
-                        abort();
-                    }
-                    if (dbg_stage == 0)      atomic_fetch_add_explicit(&g_dbg_ub_stage0_verified, 1ULL, memory_order_relaxed);
-                    else if (dbg_stage == 1) atomic_fetch_add_explicit(&g_dbg_ub_stageA_verified, 1ULL, memory_order_relaxed);
-                    else                     atomic_fetch_add_explicit(&g_dbg_ub_stageB_verified, 1ULL, memory_order_relaxed);
-#endif
-                    continue;
-                }
-                if (__builtin_expect(vr == 2, 1)) {
-                    leftScore = (score)lscore64;
-                    lrel      = lrel64;
-                    goto left_past_64;
-                }
-                if (hard_stop_exact || vr == 1) {
-                    goto emit_cand;
-                }
-                vl0_8 = _mm512_extracti64x4_epi64(vl64_pre, 1);
-                vl1_8 = _mm512_castsi512_si256(vl64_pre);
-            } else
-#endif
-            {
-                __m512i vl64_fb = _mm512_or_si512(_mm512_permutex2var_epi8(v_even, p1_odd ? v_podd : v_peven, v_odd),
-                                                  _mm512_loadu_si512((const void *)(q_cls + pos2 - 64u)));
-                vl0_8 = _mm512_extracti64x4_epi64(vl64_fb, 1);
-                vl1_8 = _mm512_castsi512_si256(vl64_fb);
-            }
-
-            // Rare (!vnni_ok / !xdrop8_safe) fallback: exact in-register 32-lane reverse Kogge-Stone scan
-            __m512i v_l0 = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vl0_8), v_sub_hi);
-            if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_l0, v_sent_thr) != 0u)
-                goto sentinel_fallback;
-
-            __m512i v_lp0 = _mm512_permutexvar_epi16(v_rev32, v_l0);
-            v_lp0 = _mm512_adds_epi16(v_lp0, _mm512_bslli_epi128(v_lp0, 2));
-            v_lp0 = _mm512_adds_epi16(v_lp0, _mm512_bslli_epi128(v_lp0, 4));
-            v_lp0 = _mm512_adds_epi16(v_lp0, _mm512_bslli_epi128(v_lp0, 8));
-            v_lp0 = _mm512_adds_epi16(v_lp0, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_lp0));
-            v_lp0 = _mm512_adds_epi16(v_lp0, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_lp0));
-
-            __m512i v_lm0 = _mm512_max_epi16(v_lp0, v_zero);
-            v_lm0 = _mm512_max_epi16(v_lm0, _mm512_bslli_epi128(v_lm0, 2));
-            v_lm0 = _mm512_max_epi16(v_lm0, _mm512_bslli_epi128(v_lm0, 4));
-            v_lm0 = _mm512_max_epi16(v_lm0, _mm512_bslli_epi128(v_lm0, 8));
-            v_lm0 = _mm512_max_epi16(v_lm0, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_lm0));
-            v_lm0 = _mm512_max_epi16(v_lm0, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_lm0));
-
-            __mmask32 ldr0 = _mm512_cmplt_epi16_mask(v_lp0, _mm512_subs_epi16(v_lm0, v_xdrop16));
-            if (ldr0 != 0u) {
-                int lk0 = __builtin_ctz((uint32_t)ldr0);
-                __m512i v_lmb = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)lk0), v_lm0);
-                leftScore = (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_lmb), 0);
-                if (__builtin_expect(leftScore >= need_left, 0)) goto emit_cand;
-                continue;
-            }
-
-            int16_t lm31 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_lm0, 3), 7);
-            if (__builtin_expect((score)lm31 >= need_left, 0)) goto emit_cand;
-            int16_t lp31 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_lp0, 3), 7);
-            lrel = (int32_t)lp31 - (int32_t)lm31;
-            leftScore = (score)lm31;
-
-            __m512i v_l1  = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vl1_8), v_sub_hi);
-            if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_l1, v_sent_thr) != 0u)
-                goto sentinel_fallback;
-            __m512i v_lp1 = _mm512_permutexvar_epi16(v_rev32, v_l1);
-            v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_bslli_epi128(v_lp1, 2));
-            v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_bslli_epi128(v_lp1, 4));
-            v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_bslli_epi128(v_lp1, 8));
-            v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_lp1));
-            v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_lp1));
-            v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_set1_epi16((int16_t)lrel));
-
-            __m512i v_lm1 = _mm512_max_epi16(v_lp1, v_zero);
-            v_lm1 = _mm512_max_epi16(v_lm1, _mm512_bslli_epi128(v_lm1, 2));
-            v_lm1 = _mm512_max_epi16(v_lm1, _mm512_bslli_epi128(v_lm1, 4));
-            v_lm1 = _mm512_max_epi16(v_lm1, _mm512_bslli_epi128(v_lm1, 8));
-            v_lm1 = _mm512_max_epi16(v_lm1, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_lm1));
-            v_lm1 = _mm512_max_epi16(v_lm1, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_lm1));
-
-            __mmask32 ldr1 = _mm512_cmplt_epi16_mask(v_lp1, _mm512_subs_epi16(v_lm1, v_xdrop16));
-            if (ldr1 != 0u) {
-                int lk1 = __builtin_ctz((uint32_t)ldr1);
-                __m512i v_lmb1 = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)lk1), v_lm1);
-                leftScore += (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_lmb1), 0);
-                if (__builtin_expect(leftScore >= need_left, 0)) goto emit_cand;
-                continue;
-            }
-
-            int16_t lm63 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_lm1, 3), 7);
-            leftScore += (score)lm63;
-            if (__builtin_expect(leftScore >= need_left, 0)) goto emit_cand;
-            int16_t lp63 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_lp1, 3), 7);
-            lrel = (int32_t)lp63 - (int32_t)lm63;
-
-        left_past_64:;
-            uint32_t sc = 64u;
-            while (sc + 32u <= max_left) {
-                __m256i vl8  = _mm256_or_si256(cli_load_tcls32_4b(t_cls, pos1 - sc - 32u, v_nib_0f, v_nib_38, v_peven, v_podd),
-                                               _mm256_loadu_si256((const __m256i *)(q_cls + pos2 - sc - 32u)));
-                __m512i v_sc = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vl8), v_sub_hi);
-                if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_sc, v_sent_thr) != 0u)
-                    goto sentinel_fallback;
-                __m512i vlp2 = _mm512_permutexvar_epi16(v_rev32, v_sc);
-                vlp2 = _mm512_adds_epi16(vlp2, _mm512_bslli_epi128(vlp2, 2));
-                vlp2 = _mm512_adds_epi16(vlp2, _mm512_bslli_epi128(vlp2, 4));
-                vlp2 = _mm512_adds_epi16(vlp2, _mm512_bslli_epi128(vlp2, 8));
-                vlp2 = _mm512_adds_epi16(vlp2, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, vlp2));
-                vlp2 = _mm512_adds_epi16(vlp2, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  vlp2));
-                vlp2 = _mm512_adds_epi16(vlp2, _mm512_set1_epi16((int16_t)lrel));
-
-                __m512i vlm2 = _mm512_max_epi16(vlp2, v_zero);
-                vlm2 = _mm512_max_epi16(vlm2, _mm512_bslli_epi128(vlm2, 2));
-                vlm2 = _mm512_max_epi16(vlm2, _mm512_bslli_epi128(vlm2, 4));
-                vlm2 = _mm512_max_epi16(vlm2, _mm512_bslli_epi128(vlm2, 8));
-                vlm2 = _mm512_max_epi16(vlm2, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, vlm2));
-                vlm2 = _mm512_max_epi16(vlm2, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  vlm2));
-
-                __mmask32 ldr2 = _mm512_cmplt_epi16_mask(vlp2, _mm512_subs_epi16(vlm2, v_xdrop16));
-                if (ldr2 != 0u) {
-                    int lk2 = __builtin_ctz((uint32_t)ldr2);
-                    __m512i v_lmb2 = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)lk2), vlm2);
-                    leftScore += (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_lmb2), 0);
-                    if (leftScore >= need_left) goto emit_cand;
-                    goto next_hit;
-                }
-                int16_t lmb = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(vlm2, 3), 7);
-                int16_t lp2 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(vlp2, 3), 7);
-                leftScore += (score)lmb;
-                if (leftScore >= need_left) goto emit_cand;
-                lrel = (int32_t)lp2 - (int32_t)lmb;
-                sc += 32u;
-            }
-            if (sc < max_left) {
-                score runS = leftScore + lrel;
-                while (sc < max_left && runS >= leftScore - xDrop) {
-                    int16_t sv = msub64[cli_tcls4_scalar(t_cls, pos1 - 1u - sc) | q_cls[pos2 - 1u - sc]];
-                    if (__builtin_expect(has_sentinel, 0) && __builtin_expect(sv > 16384, 0)) goto sentinel_fallback;
-                    runS += sv;
-                    sc++;
-                    if (runS > leftScore) {
-                        leftScore = runS;
-                        if (leftScore >= need_left) goto emit_cand;
-                    }
-                }
-            }
-            goto next_hit;
-        } else {
-            if (__builtin_expect(has_sentinel, 0)) goto sentinel_fallback;
-            score rightScore = 0;
-            uint32_t rightScanned = 0;
-            int32_t rel0 = 0;
-            uint32_t sc = 0;
-            while (sc + 32u <= max_right) {
-                __m256i vr8 = _mm256_or_si256(cli_load_tcls32_4b(t_cls, pos1 + sc, v_nib_0f, v_nib_38, v_peven, v_podd),
-                                              _mm256_loadu_si256((const __m256i *)(q_cls + pos2 + sc)));
-                __m512i v_p = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vr8), v_sub_hi);
-                v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 2));
-                v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 4));
-                v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 8));
-                v_p = _mm512_adds_epi16(v_p, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_p));
-                v_p = _mm512_adds_epi16(v_p, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_p));
-                v_p = _mm512_adds_epi16(v_p, _mm512_set1_epi16((int16_t)rel0));
-                __m512i v_m = _mm512_max_epi16(v_p, v_zero);
-                v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 2));
-                v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 4));
-                v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 8));
-                v_m = _mm512_max_epi16(v_m, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_m));
-                v_m = _mm512_max_epi16(v_m, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_m));
-                __mmask32 dropped = _mm512_cmplt_epi16_mask(v_p, _mm512_subs_epi16(v_m, v_xdrop16));
-                if (dropped != 0u) {
-                    int stop_k = __builtin_ctz((uint32_t)dropped);
-                    __m512i v_mb = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)stop_k), v_m);
-                    rightScore += (score)(int16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_mb), 0);
-                    rightScanned = sc + (uint32_t)stop_k + 1u;
-                    goto bnd_r_done;
-                }
-                int16_t mb  = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_m, 3), 7);
-                int16_t p31 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_p, 3), 7);
-                rightScore += (score)mb;
-                rel0 = (int32_t)p31 - (int32_t)mb;
-                sc += 32u;
-            }
-            {
-                score runScore = rightScore + rel0;
-                while (sc < max_right && runScore >= rightScore - xDrop) {
-                    runScore += msub64[cli_tcls4_scalar(t_cls, pos1 + sc) | q_cls[pos2 + sc]];
-                    sc++;
-                    if (runScore > rightScore) rightScore = runScore;
-                }
-                rightScanned = sc;
-            }
-            bnd_r_done:;
-            uint32_t extent = (uint32_t)((int32_t)(pos1 + rightScanned) - diag);
-            if (extent > oldDiagEnd || (uint32_t)(entry >> 32) != ep) {
-                diag_tab[hDiag] = ((uint64_t)ep << 32) | (uint64_t)(extent > oldDiagEnd ? extent : oldDiagEnd);
-            }
-            score need_left = hsp_s - rightScore;
-            if (need_left <= 0) goto emit_cand;
-            if ((int64_t)max_left * (int64_t)max_sub < (int64_t)need_left) {
-#if defined(RC_DEBUG_VERIFY_LEFT_UB) && RC_DEBUG_VERIFY_LEFT_UB
-                score dbg_run = 0, dbg_best = 0;
-                for (uint32_t du = 0; du < max_left && dbg_run >= dbg_best - xDrop; du++) {
-                    dbg_run += msub64[cli_tcls4_scalar(t_cls, pos1 - 1u - du) | q_cls[pos2 - 1u - du]];
-                    if (dbg_run > dbg_best) dbg_best = dbg_run;
-                }
-                if ((int64_t)dbg_best > (int64_t)max_left * (int64_t)max_sub || dbg_best >= need_left) {
-                    fprintf(stderr, "[FATAL::ub_verify] Short max_left UB violation pos1=%u pos2=%u max_left=%u need_left=%d best=%d\n",
-                            pos1, pos2, max_left, (int)need_left, (int)dbg_best);
-                    abort();
-                }
-                atomic_fetch_add_explicit(&g_dbg_ub_short_verified, 1ULL, memory_order_relaxed);
-#endif
-                continue;
-            }
-            score runS = 0, bestS = 0;
-            for (uint32_t lsc = 0; lsc < max_left && runS >= bestS - xDrop; lsc++) {
-                runS += msub64[cli_tcls4_scalar(t_cls, pos1 - 1u - lsc) | q_cls[pos2 - 1u - lsc]];
-                if (runS > bestS) {
-                    bestS = runS;
-                    if (bestS >= need_left) goto emit_cand;
-                }
-            }
+                &stop_l_pos, &stop_r_pos)) {
             continue;
         }
 
-    sentinel_fallback:
-        if (has_sentinel) {
-            if (!cli_sentinel_hit_exact(diag_tab, ep, t_v, q_v, raw_sub,
-                                        pos1, pos2, diag, hDiag, entry, oldDiagEnd,
-                                        stop_l_pos, stop_r_pos, xDrop, hsp_s)) {
-                continue;
-            }
-        }
-
-    emit_cand:
         cand_buf[n_cand].pos1       = pos1;
         cand_buf[n_cand].pos2       = pos2;
         cand_buf[n_cand].stop_l_pos = stop_l_pos;
@@ -4214,37 +4469,45 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
             hp++;
             break;
         }
-    next_hit:;
     }
 
     *cur_h = (uint32_t)(hp - sorted);
     return n_cand;
 }
 
-static __attribute__((hot, noinline, flatten)) uint32_t cli_run_xdrop_batch_hot_avx512(
-    uint64_t * restrict diag_tab,
-    const CliPackedHit * restrict sorted,
-    uint32_t n_hits,
-    uint32_t * restrict cur_h,
-    const u8 * restrict t_cls,
-    const u8 * restrict q_cls,
-    uint32_t ep,
-    uint32_t seed_len,
-    score xDrop,
-    score hsp_s,
-    int32_t max_sub,
-    const int16_t * restrict msub64,
-    const int8_t  * restrict msub8,
-    uint32_t t_len,
-    uint32_t q_len,
-    uint32_t pos2_base,
-    CliHspCand * restrict cand_buf
-) {
-    return cli_run_xdrop_batch_leaf_avx512(
-        diag_tab, ep, seed_len, xDrop, hsp_s, max_sub, 2, 0,
-        msub64, msub8, NULL, NULL, t_cls, t_len, NULL, q_cls, q_len,
-        pos2_base, sorted, n_hits, cur_h, cand_buf);
+#define CLI_DEFINE_HOT_XDROP_KERNEL(fn_name, b_mode, def_vm) \
+static __attribute__((hot, noinline, flatten)) uint32_t fn_name( \
+    uint64_t * restrict diag_tab, \
+    const CliPackedHit * restrict sorted, \
+    uint32_t n_hits, \
+    uint32_t * restrict cur_h, \
+    const u8 * restrict t_cls, \
+    const u8 * restrict q_cls, \
+    uint32_t ep, \
+    uint32_t seed_len, \
+    score xDrop, \
+    score hsp_s, \
+    int32_t max_sub, \
+    const int16_t * restrict msub64, \
+    const int8_t  * restrict msub8, \
+    uint32_t t_len, \
+    uint32_t q_len, \
+    uint32_t pos2_base, \
+    CliHspCand * restrict cand_buf \
+) { \
+    return cli_run_xdrop_batch_leaf_avx512( \
+        diag_tab, ep, seed_len, xDrop, hsp_s, max_sub, 2, 0, (b_mode), (def_vm), \
+        msub64, msub8, NULL, NULL, t_cls, t_len, NULL, q_cls, q_len, \
+        pos2_base, sorted, n_hits, cur_h, cand_buf); \
 }
+
+CLI_DEFINE_HOT_XDROP_KERNEL(cli_run_xdrop_batch_hot_avx512,        0, 0)
+CLI_DEFINE_HOT_XDROP_KERNEL(cli_run_xdrop_batch_b16g_avx512,       1, 0)
+CLI_DEFINE_HOT_XDROP_KERNEL(cli_run_xdrop_batch_b16l_avx512,       2, 0)
+CLI_DEFINE_HOT_XDROP_KERNEL(cli_run_xdrop_batch_defvm_avx512,      0, 1)
+CLI_DEFINE_HOT_XDROP_KERNEL(cli_run_xdrop_batch_b16g_defvm_avx512, 1, 1)
+CLI_DEFINE_HOT_XDROP_KERNEL(cli_run_xdrop_batch_b16l_defvm_avx512, 2, 1)
+#undef CLI_DEFINE_HOT_XDROP_KERNEL
 
 static __attribute__((cold, noinline)) uint32_t cli_run_xdrop_batch_slow_avx512(
     uint64_t * restrict diag_tab,
@@ -4266,7 +4529,7 @@ static __attribute__((cold, noinline)) uint32_t cli_run_xdrop_batch_slow_avx512(
     CliHspCand * restrict cand_buf
 ) {
     return cli_run_xdrop_batch_leaf_avx512(
-        diag_tab, ep, seed_len, xDrop, hsp_s, max_sub, xdrop8_safe, has_sentinel,
+        diag_tab, ep, seed_len, xDrop, hsp_s, max_sub, xdrop8_safe, has_sentinel, 0, 0,
         msub64, msub8, raw_sub, t_v, t_cls, t_len, q_v, q_cls, q_len,
         pos2_base, sorted, n_hits, cur_h, cand_buf);
 }
@@ -4432,12 +4695,43 @@ static inline uint32_t cli_run_xdrop_batch_leaf(
     uint32_t * restrict cur_h,
     CliHspCand * restrict cand_buf
 ) {
-#if defined(__AVX512BW__)
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
     if (__builtin_expect(!has_sentinel && xdrop8_safe == 2, 1)) {
-        return cli_run_xdrop_batch_hot_avx512(
-            diag_tab, sorted, n_hits, cur_h, t_cls, q_cls,
-            ep, seed_len, xDrop, hsp_s, max_sub,
-            msub64, msub8, t_len, q_len, pos2_base, cand_buf);
+        int fl = cli_get_p16_flags() & 7;
+        if (__builtin_expect(n_hits - (*cur_h) < 16u, 0)) fl &= 4;
+        switch (fl) {
+            case 0:
+                return cli_run_xdrop_batch_hot_avx512(
+                    diag_tab, sorted, n_hits, cur_h, t_cls, q_cls,
+                    ep, seed_len, xDrop, hsp_s, max_sub,
+                    msub64, msub8, t_len, q_len, pos2_base, cand_buf);
+            case 1:
+                return cli_run_xdrop_batch_b16g_avx512(
+                    diag_tab, sorted, n_hits, cur_h, t_cls, q_cls,
+                    ep, seed_len, xDrop, hsp_s, max_sub,
+                    msub64, msub8, t_len, q_len, pos2_base, cand_buf);
+            case 2:
+            case 3:
+                return cli_run_xdrop_batch_b16l_avx512(
+                    diag_tab, sorted, n_hits, cur_h, t_cls, q_cls,
+                    ep, seed_len, xDrop, hsp_s, max_sub,
+                    msub64, msub8, t_len, q_len, pos2_base, cand_buf);
+            case 4:
+                return cli_run_xdrop_batch_defvm_avx512(
+                    diag_tab, sorted, n_hits, cur_h, t_cls, q_cls,
+                    ep, seed_len, xDrop, hsp_s, max_sub,
+                    msub64, msub8, t_len, q_len, pos2_base, cand_buf);
+            case 5:
+                return cli_run_xdrop_batch_b16g_defvm_avx512(
+                    diag_tab, sorted, n_hits, cur_h, t_cls, q_cls,
+                    ep, seed_len, xDrop, hsp_s, max_sub,
+                    msub64, msub8, t_len, q_len, pos2_base, cand_buf);
+            default:
+                return cli_run_xdrop_batch_b16l_defvm_avx512(
+                    diag_tab, sorted, n_hits, cur_h, t_cls, q_cls,
+                    ep, seed_len, xDrop, hsp_s, max_sub,
+                    msub64, msub8, t_len, q_len, pos2_base, cand_buf);
+        }
     }
     return cli_run_xdrop_batch_slow_avx512(
         diag_tab, ep, seed_len, xDrop, hsp_s, max_sub, xdrop8_safe, has_sentinel,
@@ -5477,26 +5771,12 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
     static const int16_t rev32_idx_arr[32] __attribute__((aligned(64))) = {
         31,30,29,28,27,26,25,24, 23,22,21,20,19,18,17,16,
         15,14,13,12,11,10, 9, 8,  7, 6, 5, 4, 3, 2, 1, 0};
-    static const uint8_t tcls4_perm_even[64] __attribute__((aligned(64))) = {
-         0,64,  1,65,  2,66,  3,67,  4,68,  5,69,  6,70,  7,71,
-         8,72,  9,73, 10,74, 11,75, 12,76, 13,77, 14,78, 15,79,
-        16,80, 17,81, 18,82, 19,83, 20,84, 21,85, 22,86, 23,87,
-        24,88, 25,89, 26,90, 27,91, 28,92, 29,93, 30,94, 31,95};
-    static const uint8_t tcls4_perm_odd[64] __attribute__((aligned(64))) = {
-        64, 1, 65, 2, 66, 3, 67, 4, 68, 5, 69, 6, 70, 7, 71, 8,
-        72, 9, 73,10, 74,11, 75,12, 76,13, 77,14, 78,15, 79,16,
-        80,17, 81,18, 82,19, 83,20, 84,21, 85,22, 86,23, 87,24,
-        88,25, 89,26, 90,27, 91,28, 92,29, 93,30, 94,31, 95,32};
 
     const __m512i v_sub_lo   = _mm512_load_si512((const void *)(msub64 +  0));
     const __m512i v_sub_hi   = _mm512_load_si512((const void *)(msub64 + 32));
     const __m512i v_idx_c02  = _mm512_load_si512((const void *)idx_c02_arr);
     const __m512i v_idx_c1   = _mm512_load_si512((const void *)idx_c1_arr);
     const __m512i v_rev32    = _mm512_load_si512((const void *)rev32_idx_arr);
-    const __m512i v_peven    = _mm512_load_si512((const void *)tcls4_perm_even);
-    const __m512i v_podd     = _mm512_load_si512((const void *)tcls4_perm_odd);
-    const __m512i v_rpeven   = _mm512_add_epi8(v_peven, _mm512_set1_epi8(32));
-    const __m512i v_rpodd    = _mm512_add_epi8(v_podd,  _mm512_set1_epi8(32));
     const __m512i v_nib_0f   = _mm512_set1_epi8(0x0F);
     const __m512i v_nib_38   = _mm512_set1_epi8(0x38);
     const __m512i v_zero     = _mm512_setzero_si512();
@@ -5509,10 +5789,15 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
     const __m512i v_sub8     = _mm512_load_si512((const void *)msub8);
     const __m512i v_neg128   = _mm512_set1_epi8((char)-128);
     const __m512i v_xdrop32  = _mm512_set1_epi32((int32_t)xDrop);
-    const __m512i v_w1       = _mm512_set1_epi32(0x01000000);
-    const __m512i v_w2       = _mm512_set1_epi32(0x01010000);
-    const __m512i v_w3       = _mm512_set1_epi32(0x01010100);
-    const __m512i v_w4       = _mm512_set1_epi32(0x01010101);
+    __m512i v_w1             = _mm512_set1_epi32(0x01000000);
+    __m512i v_w2             = _mm512_set1_epi32(0x01010000);
+    __m512i v_w3             = _mm512_set1_epi32(0x01010100);
+    __m512i v_w4             = _mm512_set1_epi32(0x01010101);
+#if defined(__GNUC__)
+    // Pin VNNI prefix weights in ZMM registers outside the hot loop so GCC does not rematerialize
+    // 4x Port-5 `vpbroadcastd` + 4x `mov imm32` on every hit!
+    __asm__("" : "+v"(v_w1), "+v"(v_w2), "+v"(v_w3), "+v"(v_w4));
+#endif
     const int hard_stop_exact = (xdrop8_safe == 2) && !has_sentinel;
 #else
     (void)max_sub; (void)xdrop8_safe; (void)msub8;
@@ -5534,17 +5819,18 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
         uint32_t rem2 = q_len - pos2;
         uint32_t max_right = (rem1 < rem2) ? rem1 : rem2;
 
-        if (__builtin_expect(max_right < 32u || max_left_ub < 64u, 0)) {
+        if (__builtin_expect((max_right < 32u) | (max_left_ub < 64u), 0)) {
             xres[h] = 0xFFFFu;
             continue;
         }
 
         const uint32_t p1_odd = pos1 & 1u;
-        __m512i vraw96 = _mm512_loadu_si512((const void *)(t_cls + ((pos1 - 64u) >> 1)));
-        __m512i v_even = _mm512_slli_epi16(_mm512_and_si512(vraw96, v_nib_0f), 3);
-        __m512i v_odd  = _mm512_and_si512(_mm512_srli_epi16(vraw96, 1), v_nib_38);
+        __m512i vraw96  = _mm512_loadu_si512((const void *)(t_cls + ((pos1 - 64u) >> 1)));
+        __m512i v_even  = _mm512_slli_epi16(_mm512_and_si512(vraw96, v_nib_0f), 3);
+        __m512i v_odd   = _mm512_and_si512(_mm512_srli_epi16(vraw96, 1), v_nib_38);
+        __m512i v_rperm = _mm512_load_si512((const void *)g_tcls4_rperm_tab[p1_odd]);
 
-        __m256i vr_t = _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, p1_odd ? v_rpodd : v_rpeven, v_odd));
+        __m256i vr_t = _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, v_rperm, v_odd));
         __m256i vr8  = _mm256_or_si256(vr_t, _mm256_loadu_si256((const __m256i *)(q_cls + pos2)));
         __m512i v_p  = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vr8), v_sub_hi);
         if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_p, v_sent_thr) != 0u) {
@@ -5591,7 +5877,7 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
             int dbg_stage  = 0;
             int vr = cli_vnni_left64_exact4_from_eo(
                 v_even, v_odd, p1_odd, q_cls, pos2,
-                v_peven, v_podd, v_rev16_32,
+                v_rev16_32,
                 v_sub8, v_neg128, v_zero, v_xdrop32,
                 v_w1, v_w2, v_w3, v_w4, hard_stop_exact, max_sub, need_left,
                 &lscore64, &lrel64, &vl64, &dbg_ub, &dbg_stage);
@@ -5599,7 +5885,7 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
 #else
             int vr = cli_vnni_left64_exact4_from_eo(
                 v_even, v_odd, p1_odd, q_cls, pos2,
-                v_peven, v_podd, v_rev16_32,
+                v_rev16_32,
                 v_sub8, v_neg128, v_zero, v_xdrop32,
                 v_w1, v_w2, v_w3, v_w4, hard_stop_exact, max_sub, need_left,
                 &lscore64, &lrel64, &vl64);
@@ -5617,7 +5903,8 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
         } else
 #endif
         {
-            __m512i vl64_fb = _mm512_or_si512(_mm512_permutex2var_epi8(v_even, p1_odd ? v_podd : v_peven, v_odd),
+            __m512i v_lp    = _mm512_load_si512((const void *)g_tcls4_lperm_tab[p1_odd]);
+            __m512i vl64_fb = _mm512_or_si512(_mm512_permutex2var_epi8(v_even, v_lp, v_odd),
                                               _mm512_loadu_si512((const void *)(q_cls + pos2 - 64u)));
             vl0_8 = _mm512_extracti64x4_epi64(vl64_fb, 1);
             vl1_8 = _mm512_castsi512_si256(vl64_fb);
@@ -5726,6 +6013,27 @@ static inline void cli_spin_barrier_wait(CliSpinBarrier *b) {
     }
 }
 
+static inline void cli_futex_wait_eq(const _Atomic uint32_t *futex_word, uint32_t target_val) {
+    for (;;) {
+        uint32_t cur = atomic_load_explicit((_Atomic uint32_t *)futex_word, memory_order_acquire);
+        if (cur == target_val) return;
+#ifdef FUTEX_WAIT_PRIVATE
+        (void)syscall(SYS_futex, (int *)futex_word, FUTEX_WAIT_PRIVATE, (int)cur, NULL, NULL, 0);
+#else
+        (void)syscall(SYS_futex, (int *)futex_word, FUTEX_WAIT, (int)cur, NULL, NULL, 0);
+#endif
+    }
+}
+
+static inline void cli_futex_wake_all(_Atomic uint32_t *futex_word, uint32_t new_val) {
+    atomic_store_explicit(futex_word, new_val, memory_order_release);
+#ifdef FUTEX_WAKE_PRIVATE
+    (void)syscall(SYS_futex, (int *)futex_word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+#else
+    (void)syscall(SYS_futex, (int *)futex_word, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+#endif
+}
+
 typedef struct {
     FastCliEngine       *ctx;
     const u8            *t_v;
@@ -5736,6 +6044,7 @@ typedef struct {
     uint32_t             q_len;
     hitprocinfo         *hp;
     int                  nth;
+    int                  nth_p2;
     int                  job_mode; // 0 = single long query, 1 = multi-query short batch, 2 = generic par_fn
     int                  use_tiled;
     int                  self_mode;
@@ -5743,11 +6052,17 @@ typedef struct {
     uint64_t             opp_sum;
     const seqpartition  *q_sp;
     CliSpinBarrier       bar;
+    CliSpinBarrier       bar_p2;
+    _Atomic uint32_t     p2_futex_gen __attribute__((aligned(64)));
     void               (*par_fn)(int tid, int nth, void *arg);
     void                *par_arg;
 
     // Persistent worker pool state (eliminates repeated pthread_create & 64x64 outbox malloc/free!)
     int                  pool_nth;
+    int                  n_phys_in_pool;
+    int                  ordered_cpus[CLI_MAX_THREADS];
+    int                  n_ordered_cpus;
+    int                  pinned_1to1;
     int                  shutdown;
     uint64_t             job_gen;
     _Atomic int          done_workers;
@@ -5801,6 +6116,8 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
     FastCliEngine *ctx = sh->ctx;
 
     const uint32_t nth        = (uint32_t)sh->nth;
+    const uint32_t nth_p2     = (sh->nth_p2 >= 1 && (uint32_t)sh->nth_p2 <= nth) ? (uint32_t)sh->nth_p2 : nth;
+    uint32_t       p2_step    = 0u;
     const uint32_t seed_len   = ctx->seed_len;
     const uint32_t ag_bits    = ctx->ag_bits;
     const uint32_t ry_buckets = ctx->ry_buckets;
@@ -5865,10 +6182,10 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
         const uint32_t n_sb     = use_ry_join ? ((max_key >> 18) + 1u) : 1u;
         if (use_ry_join) {
             for (uint32_t sb = 0; sb < n_sb; sb++) {
-                for (uint32_t w = 0; w < nth; w++) sh->outbox_sb[tid][sb][w].len = 0;
+                for (uint32_t w = 0; w < nth_p2; w++) sh->outbox_sb[tid][sb][w].len = 0;
             }
         } else {
-            for (uint32_t w = 0; w < nth; w++) sh->outbox[tid][w].len = 0;
+            for (uint32_t w = 0; w < nth_p2; w++) sh->outbox[tid][w].len = 0;
         }
 
         uint32_t c_beg = st_beg + (uint32_t)(((uint64_t)tid * span) / nth);
@@ -6009,7 +6326,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                         for (uint32_t _x = _b; _x < _e; _x++) {
                                             uint32_t _p1 = parr[_x];
                                             uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                                            uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                            uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13;
                                             mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
                                         }
                                     }
@@ -6035,7 +6352,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                     for (uint32_t _x = r0b; _x < r0e; _x++) {
                                         uint32_t _p1 = parr[_x];
                                         uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                                        uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                        uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13;
                                         mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
                                     }
                                     if (with_trans == 1u) {
@@ -6046,7 +6363,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                             for (uint32_t _x = rtb; _x < rte; _x++) {
                                                 uint32_t _p1 = parr[_x];
                                                 uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                                                uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                                uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13;
                                                 mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
                                             }
                                         }
@@ -6076,7 +6393,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                         for (uint32_t _x = _b; _x < _e; _x++) {
                                             uint32_t _p1 = parr[_x];
                                             uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                                            uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                            uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13;
                                             mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
                                         }
                                     }
@@ -6090,7 +6407,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                                 for (uint32_t _x = _b; _x < _e; _x++) {
                                                     uint32_t _p1 = parr[_x];
                                                     uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                                                    uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                                    uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13;
                                                     mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
                                                 }
                                             }
@@ -6149,7 +6466,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                         for (uint32_t _x = _s; _x < _e; _x++) {
                                             uint32_t _p1 = parr[_x];
                                             uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                                            uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                            uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13;
                                             mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
                                         }
                                     }
@@ -6178,7 +6495,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                         for (uint32_t _x = _s; _x < r0e; _x++) {
                                             uint32_t _p1 = parr[_x];
                                             uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                                            uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                            uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13;
                                             mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
                                         }
                                     }
@@ -6192,7 +6509,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                                 for (uint32_t _x = _s; _x < rte; _x++) {
                                                     uint32_t _p1 = parr[_x];
                                                     uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                                                    uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                                    uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13;
                                                     mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
                                                 }
                                             }
@@ -6225,7 +6542,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                         for (uint32_t _x = _s; _x < _e; _x++) {
                                             uint32_t _p1 = parr[_x];
                                             uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                                            uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                            uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13;
                                             mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
                                         }
                                     }
@@ -6240,7 +6557,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                                 for (uint32_t _x = _s; _x < _e; _x++) {
                                                     uint32_t _p1 = parr[_x];
                                                     uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                                                    uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                                    uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13;
                                                     mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
                                                 }
                                             }
@@ -6252,7 +6569,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                     }
                 }
             }
-            mt_hitvec_flush_sb_wc(my_out_sb, my_wc, n_sb, nth);
+            mt_hitvec_flush_sb_wc(my_out_sb, my_wc, n_sb, nth_p2);
         } else if (c_beg < c_end) {
             MtHitVec *my_out = sh->outbox[tid];
 
@@ -6279,7 +6596,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                         uint32_t _p1 = sorted[h].pos1;
                         uint32_t _p2 = tb_p2_base + (sorted[h].key >> 4);
                         uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                        uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                        uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13;
                         mt_hitvec_push(&my_out[_ow], sorted[h].key + key_off, _p1);
                     }
                 }
@@ -6306,7 +6623,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
             for (uint32_t _x = _b; _x < _e; _x++) { \
                 uint32_t _p1 = parr[_x]; \
                 uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK; \
-                uint32_t _ow = ((_hd >> 3) * nth) >> 13; \
+                uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13; \
                 mt_hitvec_push(&my_out[_ow], _kbase, _p1); \
             } \
         } \
@@ -6320,7 +6637,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                     for (uint32_t _x = _b; _x < _e; _x++) { \
                         uint32_t _p1 = parr[_x]; \
                         uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK; \
-                        uint32_t _ow = ((_hd >> 3) * nth) >> 13; \
+                        uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13; \
                         mt_hitvec_push(&my_out[_ow], _kr, _p1); \
                     } \
                 } \
@@ -6466,7 +6783,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
             for (uint32_t _x = _s; _x < _e; _x++) { \
                 uint32_t _p1 = parr[_x]; \
                 uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK; \
-                uint32_t _ow = ((_hd >> 3) * nth) >> 13; \
+                uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13; \
                 mt_hitvec_push(&my_out[_ow], _kbase, _p1); \
             } \
         } \
@@ -6481,7 +6798,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                     for (uint32_t _x = _s; _x < _e; _x++) { \
                         uint32_t _p1 = parr[_x]; \
                         uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK; \
-                        uint32_t _ow = ((_hd >> 3) * nth) >> 13; \
+                        uint32_t _ow = ((_hd >> 3) * nth_p2) >> 13; \
                         mt_hitvec_push(&my_out[_ow], _kr, _p1); \
                     } \
                 } \
@@ -6604,6 +6921,17 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
         cli_spin_barrier_wait(&sh->bar);
         double _mp1 = (tid == 0 && g_cli_prof_on) ? cli_now_sec() : 0.0;
         if (tid == 0 && g_cli_prof_on) g_prof_mtp1_s += (_mp1 - _mp0);
+        p2_step++;
+
+        // When Phase-2 runs at 1T/core (nth_p2 < nth), SMT sibling threads sleep in kernel HLT via futex
+        // so physical cores recombine 100% of ROB/LB/SB/Port-5 resources during X-drop!
+        if (nth_p2 < nth && (uint32_t)tid >= nth_p2) {
+            sh->whsps[tid].len = 0;
+            cli_futex_wait_eq(&sh->p2_futex_gen, p2_step);
+            cli_spin_barrier_wait(&sh->bar);
+            st_beg = st_end;
+            continue;
+        }
 
         // 2. Phase 2: Zero-coarse-pass L1/L2-resident 16 Kbp sub-bin radix sort + X-drop / Virtual Target L3 Tiling!
         MtHspVec *my_hsps = &sh->whsps[tid];
@@ -6823,8 +7151,9 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
 
             // Pass A: Virtual L3 Target-Tile scan (contiguous L1d-streaming thits; optional lockstep barrier)
             const int lockstep = cli_get_tile_lockstep();
+            CliSpinBarrier *p2_bar = (nth_p2 < nth) ? &sh->bar_p2 : &sh->bar;
             CliPackedHit * restrict thits = (sorted == sh->w_hits_a[tid]) ? sh->w_hits_b[tid] : sh->w_hits_a[tid];
-            if (lockstep) cli_spin_barrier_wait(&sh->bar);
+            if (lockstep) cli_spin_barrier_wait(p2_bar);
             for (uint32_t tl = 0; tl < n_l3_tiles; tl++) {
                 uint32_t ib = toff[tl];
                 uint32_t ie = toff[tl + 1u];
@@ -6834,7 +7163,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                         ctx->msub64, ctx->msub8, sh->t_cls, sh->t_len, sh->q_cls, q_len, p2_base,
                         thits + ib, sh->w_tile_idx[tid] + ib, ie - ib, sh->w_xres[tid]);
                 }
-                if (lockstep) cli_spin_barrier_wait(&sh->bar);
+                if (lockstep) cli_spin_barrier_wait(p2_bar);
             }
 
             // Pass B: L1-resident chronological diag_tab state machine (ZERO random t_cls loads for 99.85% of hits!)
@@ -6844,21 +7173,19 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                            sh->t_v, sh->t_cls, sh->t_len, q_v, sh->q_cls, q_len, p2_base, sorted, tot_in);
                 }
                 uint64_t * restrict diag_tab = ctx->diag_tab;
-                const uint32_t ep = ctx->cur_epoch;
+                const uint32_t ep    = ctx->cur_epoch;
+                const uint64_t ep_hi = (uint64_t)ep << 32;
                 const uint16_t * restrict xres = sh->w_xres[tid];
                 for (uint32_t h = 0; h < tot_in; h++) {
                     uint16_t xr = xres[h];
                     if (__builtin_expect(xr != 0xFFFFu, 1)) {
-                        uint32_t pos1 = sorted[h].pos1;
-                        uint32_t pos2 = p2_base + (sorted[h].key >> 4);
+                        uint32_t pos1  = sorted[h].pos1;
+                        uint32_t pos2  = p2_base + (sorted[h].key >> 4);
                         uint32_t hDiag = ((uint32_t)((int32_t)pos1 - (int32_t)pos2)) & CLI_DIAG_HASH_MASK;
                         uint64_t entry = diag_tab[hDiag];
-                        uint32_t oldDiagEnd = ((uint32_t)(entry >> 32) == ep) ? (uint32_t)entry : 0u;
-                        if (oldDiagEnd > pos2 - seed_len) continue;
-                        uint32_t extent = pos2 + (uint32_t)xr;
-                        if (extent > oldDiagEnd || (uint32_t)(entry >> 32) != ep) {
-                            diag_tab[hDiag] = ((uint64_t)ep << 32) | (uint64_t)(extent > oldDiagEnd ? extent : oldDiagEnd);
-                        }
+                        if (entry > (ep_hi | (uint64_t)(uint32_t)(pos2 - seed_len))) continue;
+                        uint64_t cand_entry = ep_hi | (uint64_t)(pos2 + (uint32_t)xr);
+                        if (cand_entry > entry) diag_tab[hDiag] = cand_entry;
                         continue;
                     }
                     uint32_t cur_h = h;
@@ -6912,7 +7239,8 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
             }
         }
 
-        cli_spin_barrier_wait(&sh->bar);
+        if (nth_p2 < nth) cli_spin_barrier_wait(&sh->bar_p2);
+        else              cli_spin_barrier_wait(&sh->bar);
         if (tid == 0 && g_cli_prof_on) {
             double _mp2 = cli_now_sec();
             g_prof_mtp2_s += (_mp2 - _mp1);
@@ -6922,7 +7250,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
         if (tid == 0) {
             atomic_store_explicit(&sh->next_ry, 0u, memory_order_relaxed);
             uint32_t tot_hsps = 0;
-            for (uint32_t w = 0; w < nth; w++) tot_hsps += sh->whsps[w].len;
+            for (uint32_t w = 0; w < nth_p2; w++) tot_hsps += sh->whsps[w].len;
             if (tot_hsps > 0u) {
                 if (tot_hsps > sh->merge_cap) {
                     uint32_t nc = sh->merge_cap ? sh->merge_cap * 2u : 1024u;
@@ -6932,7 +7260,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                     sh->merge_cap = nc;
                 }
                 uint32_t off = 0;
-                for (uint32_t w = 0; w < nth; w++) {
+                for (uint32_t w = 0; w < nth_p2; w++) {
                     uint32_t wl = sh->whsps[w].len;
                     if (wl > 0u) {
                         memcpy(sh->merge_buf + off, sh->whsps[w].data, (size_t)wl * sizeof(MtHspOut));
@@ -6953,6 +7281,9 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                     sh->merge_buf[k].hsp_len,
                                     sh->merge_buf[k].sim);
                 }
+            }
+            if (nth_p2 < nth) {
+                cli_futex_wake_all(&sh->p2_futex_gen, p2_step);
             }
         }
 
@@ -7044,6 +7375,60 @@ static void cli_destroy_mt_pool(FastCliEngine *ctx) {
     ctx->mt_pool = NULL;
 }
 
+static int cli_cpu_phys_leader(int cpu) {
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return cpu;
+    int leader = cpu;
+    if (fscanf(fp, "%d", &leader) != 1 || leader < 0) leader = cpu;
+    fclose(fp);
+    return leader;
+}
+
+static void cli_compute_pool_topology(MtCsrShared *sh) {
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (g_pool_has_cpuset) {
+        mask = g_pool_cpuset;
+    } else if (sched_getaffinity(0, sizeof(mask), &mask) != 0) {
+        sh->n_ordered_cpus = 0;
+        sh->n_phys_in_pool = sh->pool_nth;
+        return;
+    }
+    int prim[CLI_MAX_THREADS], sec[CLI_MAX_THREADS];
+    int np = 0, ns = 0;
+    uint8_t seen_leader[1024];
+    memset(seen_leader, 0, sizeof(seen_leader));
+    for (int c = 0; c < CPU_SETSIZE && (np + ns) < CLI_MAX_THREADS; c++) {
+        if (!CPU_ISSET(c, &mask)) continue;
+        int ldr = cli_cpu_phys_leader(c);
+        if (ldr >= 0 && ldr < 1024 && !seen_leader[ldr]) {
+            seen_leader[ldr] = 1u;
+            prim[np++] = c;
+        } else {
+            sec[ns++] = c;
+        }
+    }
+    int tot = 0;
+    for (int i = 0; i < np && tot < CLI_MAX_THREADS; i++) sh->ordered_cpus[tot++] = prim[i];
+    for (int i = 0; i < ns && tot < CLI_MAX_THREADS; i++) sh->ordered_cpus[tot++] = sec[i];
+    sh->n_ordered_cpus = tot;
+    sh->n_phys_in_pool = np > 0 ? np : sh->pool_nth;
+
+    if (((cli_get_p16_flags() & 24) != 0) && tot >= sh->pool_nth) {
+        for (int t = 1; t < sh->pool_nth; t++) {
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(sh->ordered_cpus[t], &one);
+            (void)pthread_setaffinity_np(sh->ths[t], sizeof(one), &one);
+        }
+        sh->pinned_1to1 = 1;
+    } else {
+        sh->pinned_1to1 = 0;
+    }
+}
+
 void fast_lastz_cli_set_pool_affinity(const int *cpus, int num_cpus) {
     if (!cpus || num_cpus <= 0) return;
     cpu_set_t cs;
@@ -7059,6 +7444,7 @@ void fast_lastz_cli_set_pool_affinity(const int *cpus, int num_cpus) {
         for (int t = 1; t < sh->pool_nth; t++) {
             (void)pthread_setaffinity_np(sh->ths[t], sizeof(cs), &cs);
         }
+        cli_compute_pool_topology(sh);
     }
 }
 
@@ -7094,6 +7480,7 @@ static MtCsrShared *cli_ensure_mt_pool(FastCliEngine *ctx, int nth) {
                 (void)pthread_setaffinity_np(sh->ths[t], sizeof(g_pool_cpuset), &g_pool_cpuset);
             }
         }
+        cli_compute_pool_topology(sh);
         ctx->mt_pool = sh;
     }
     return sh;
@@ -7153,8 +7540,28 @@ static void cli_search_mt(
     if (nth < 2) nth = 2;
 
     MtCsrShared *sh = cli_ensure_mt_pool(ctx, nth);
+    const int p16 = cli_get_p16_flags();
+    int nth_p2 = nth;
+    if ((p16 & 16) != 0 && nth >= 4 && sh->pinned_1to1 && sh->n_phys_in_pool >= 2 && sh->n_phys_in_pool < nth) {
+        nth_p2 = sh->n_phys_in_pool;
+    }
+
+    cpu_set_t saved_t0;
+    int restore_t0 = 0;
+    if (sh->pinned_1to1 && sh->n_ordered_cpus >= nth) {
+        if (pthread_getaffinity_np(pthread_self(), sizeof(saved_t0), &saved_t0) == 0) {
+            cpu_set_t one0;
+            CPU_ZERO(&one0);
+            CPU_SET(sh->ordered_cpus[0], &one0);
+            if (pthread_setaffinity_np(pthread_self(), sizeof(one0), &one0) == 0) {
+                restore_t0 = 1;
+            }
+        }
+    }
 
     cli_spin_barrier_init(&sh->bar, (uint32_t)nth);
+    cli_spin_barrier_init(&sh->bar_p2, (uint32_t)nth_p2);
+    atomic_store_explicit(&sh->p2_futex_gen, 0u, memory_order_relaxed);
     pthread_mutex_lock(&sh->mtx);
     sh->ctx          = ctx;
     sh->t_v          = t_v;
@@ -7165,6 +7572,7 @@ static void cli_search_mt(
     sh->q_len        = q_len;
     sh->hp           = hp;
     sh->nth          = nth;
+    sh->nth_p2       = nth_p2;
     sh->job_mode     = 0;
     sh->use_tiled    = use_tiled;
     sh->self_mode    = self_mode;
@@ -7185,6 +7593,9 @@ static void cli_search_mt(
             pthread_cond_wait(&sh->cv_done, &sh->mtx);
         }
         pthread_mutex_unlock(&sh->mtx);
+    }
+    if (restore_t0) {
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_t0), &saved_t0);
     }
 }
 
