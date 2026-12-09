@@ -4442,6 +4442,20 @@ static void cli_search_csr_st(
 }
 
 // ---------- Exact --self Upper-Triangle Helpers & Specialized CSR Search ----------
+// RC_P14_FLAGS bitmask (default 3):
+//   bit 0 (1): 16 KiB L1d-resident per-RY-bucket monotonic AG offset table ag_off[4097] (2x16 KiB < 48 KiB SMT L1d)
+//   bit 1 (2): Branchless 13-probe (b, e, kr) compaction + 2-probe-ahead pos_arr _mm_prefetch
+static inline int cli_get_p14_flags(void) {
+    static int checked = 0;
+    static int flags   = 3;
+    if (__builtin_expect(!checked, 0)) {
+        const char *env = getenv("RC_P14_FLAGS");
+        if (env && env[0]) flags = atoi(env);
+        checked = 1;
+    }
+    return flags;
+}
+
 // In pos_arr[b .. e), positions are stored in strictly descending pos1 order.
 // Returns the first index x in [b, e] such that parr[x] < lim1 (or e if none).
 static inline uint32_t cli_csr_first_lt(
@@ -5364,8 +5378,8 @@ typedef struct {
     int                  shutdown;
     uint64_t             job_gen;
     _Atomic int          done_workers;
-    _Atomic uint32_t     next_ry;
-    _Atomic uint32_t     next_wbk;
+    _Atomic uint32_t     next_ry  __attribute__((aligned(64)));
+    _Atomic uint32_t     next_wbk __attribute__((aligned(64)));
     pthread_mutex_t      mtx;
     pthread_cond_t       cv_start;
     pthread_cond_t       cv_done;
@@ -5514,14 +5528,23 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
 
             cli_spin_barrier_wait(&sh->bar);
 
-            // Stage 1b: Dynamic 16-RY-bucket L2 cache-tiled CSR join + Non-Temporal vmovntdq WC outbox bypass!
+            // Stage 1b: Dynamic 16-RY-bucket L2 cache-tiled CSR join + 16 KiB L1d flat AG offset table + WC outbox bypass!
             MtHitVec (*my_out_sb)[CLI_MAX_THREADS] = sh->outbox_sb[tid];
             MtSbWcStaging * restrict my_wc         = sh->w_sb_wc[tid];
-            const uint32_t csr_words  = ctx->csr_words;
-            const uint32_t csr_groups = ctx->csr_groups;
-            const int      self_mode  = sh->self_mode;
-            const uint64_t opp_sum    = sh->opp_sum;
-            const seqpartition *q_sp  = sh->q_sp;
+            const uint32_t csr_words     = ctx->csr_words;
+            const uint32_t csr_groups    = ctx->csr_groups;
+            const int      self_mode     = sh->self_mode;
+            const uint64_t opp_sum       = sh->opp_sum;
+            const seqpartition *q_sp     = sh->q_sp;
+            const int      p14           = cli_get_p14_flags();
+            const int      use_flat_ag   = ((p14 & 1) != 0) && (ag_bits >= 6u && ag_bits <= 12u);
+            const int      use_brless_13 = use_flat_ag && ((p14 & 2) != 0) && (with_trans == 1u && ag_bits == 12u);
+
+            typedef struct { uint32_t b, e, kr; } CliProbeTriple;
+            uint32_t ag_off[4097] __attribute__((aligned(64)));
+            const uint32_t x0  = r2b[0],  x1  = r2b[1],  x2  = r2b[2],  x3  = r2b[3];
+            const uint32_t x4  = r2b[4],  x5  = r2b[5],  x6  = r2b[6],  x7  = r2b[7];
+            const uint32_t x8  = r2b[8],  x9  = r2b[9],  x10 = r2b[10], x11 = r2b[11];
 
             for (;;) {
                 uint32_t ry0 = atomic_fetch_add_explicit(&sh->next_ry, 16u, memory_order_relaxed);
@@ -5530,48 +5553,124 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
 
                 for (uint32_t ry = ry0; ry < ry1; ry++) {
                     uint32_t _ry_sh = ry << ag_bits;
+                    uint32_t w0 = _ry_sh >> 6;
                     if (ag_bits >= 6u) {
-                        uint32_t w0 = _ry_sh >> 6;
                         uint32_t w1 = (ry + 1u) << (ag_bits - 6u);
                         uint32_t g1 = (w1 < csr_words) ? rnk[w1] : csr_groups;
                         if (rnk[w0] == g1) continue;
                     }
+                    uint32_t any_q = 0u;
+                    for (uint32_t c = 0; c < nth; c++) {
+                        if (sh->w_ry_off[c][ry] != sh->w_ry_off[c][ry + 1u]) { any_q = 1u; break; }
+                    }
+                    if (!any_q) continue;
+
+                    if (use_flat_ag) {
+                        // Monotonic 16 KiB offset table: [ag_off[s], ag_off[s+1]) == [coff[g], coff[g+1]) for present s,
+                        // and empty [coff[g_cur], coff[g_cur]) for absent s. Fits 2x16 KiB = 32 KiB < 48 KiB L1d under 2-way SMT!
+                        const uint32_t nw = 1u << (ag_bits - 6u);
+                        uint32_t g_cur = rnk[w0];
+                        for (uint32_t w = 0; w < nw; w++) {
+                            uint64_t word = bm[w0 + w];
+                            uint32_t * restrict dst = &ag_off[w << 6];
+                            if (word == ~0ULL) {
+                                memcpy(dst, &coff[g_cur], 64u * sizeof(uint32_t));
+                                g_cur += 64u;
+                            } else if (word == 0ULL) {
+                                uint32_t cur_p = coff[g_cur];
+                                for (uint32_t b = 0; b < 64u; b++) dst[b] = cur_p;
+                            } else {
+                                for (uint32_t b = 0; b < 64u; b++) {
+                                    dst[b] = coff[g_cur];
+                                    g_cur += (uint32_t)((word >> b) & 1ULL);
+                                }
+                            }
+                        }
+                        ag_off[1u << ag_bits] = coff[g_cur];
+                    }
 
                     if (self_mode == 0) {
-                        for (uint32_t c = 0; c < nth; c++) {
-                            uint32_t qb = sh->w_ry_off[c][ry];
-                            uint32_t qe = sh->w_ry_off[c][ry + 1u];
-                            if (qb == qe) continue;
-                            const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
-                            for (uint32_t qi = qb; qi < qe; qi++) {
-                                uint32_t qpk     = qpk_arr[qi];
-                                uint32_t _qag    = qpk & ag_mask;
-                                uint32_t _rel    = qpk >> ag_bits;
-                                uint32_t _p2     = p2_base + _rel;
-                                uint32_t _kbase  = _rel << 4;
-                                uint32_t _sb_ix  = _kbase >> 18;
-                                MtHitVec *my_out = my_out_sb[_sb_ix];
-                                CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
-                                uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
-                                uint32_t _k0     = _ry_sh | _qag;
-                                if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) {
-                                    uint32_t _g = cli_csr_gid(bm, rnk, _k0);
-                                    uint32_t _b = coff[_g], _e = coff[_g + 1u];
-                                    for (uint32_t _x = _b; _x < _e; _x++) {
+                        if (use_brless_13) {
+                            for (uint32_t c = 0; c < nth; c++) {
+                                uint32_t qb = sh->w_ry_off[c][ry];
+                                uint32_t qe = sh->w_ry_off[c][ry + 1u];
+                                if (qb == qe) continue;
+                                const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
+                                for (uint32_t qi = qb; qi < qe; qi++) {
+                                    uint32_t qpk     = qpk_arr[qi];
+                                    uint32_t _qag    = qpk & ag_mask;
+                                    uint32_t _rel    = qpk >> ag_bits;
+                                    uint32_t _p2     = p2_base + _rel;
+                                    uint32_t _kbase  = _rel << 4;
+                                    uint32_t _sb_ix  = _kbase >> 18;
+                                    MtHitVec *my_out = my_out_sb[_sb_ix];
+                                    CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                    uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+
+                                    CliProbeTriple pr[15];
+                                    uint32_t np = 0u;
+#define P14_GATHER_OFF16(slot_expr, rk_val) do { \
+    uint32_t _sl = (slot_expr); \
+    uint32_t _rb = ag_off[_sl], _re = ag_off[_sl + 1u]; \
+    pr[np].b = _rb; pr[np].e = _re; pr[np].kr = _kbase | (rk_val); \
+    np += (_rb < _re); \
+} while (0)
+                                    P14_GATHER_OFF16(_qag,       0u);
+                                    P14_GATHER_OFF16(_qag ^ x0,  1u);
+                                    P14_GATHER_OFF16(_qag ^ x1,  2u);
+                                    P14_GATHER_OFF16(_qag ^ x2,  3u);
+                                    P14_GATHER_OFF16(_qag ^ x3,  4u);
+                                    P14_GATHER_OFF16(_qag ^ x4,  5u);
+                                    P14_GATHER_OFF16(_qag ^ x5,  6u);
+                                    P14_GATHER_OFF16(_qag ^ x6,  7u);
+                                    P14_GATHER_OFF16(_qag ^ x7,  8u);
+                                    P14_GATHER_OFF16(_qag ^ x8,  9u);
+                                    P14_GATHER_OFF16(_qag ^ x9,  10u);
+                                    P14_GATHER_OFF16(_qag ^ x10, 11u);
+                                    P14_GATHER_OFF16(_qag ^ x11, 12u);
+#undef P14_GATHER_OFF16
+                                    pr[np].b = 0u; pr[np + 1u].b = 0u;
+                                    for (uint32_t p = 0u; p < np; p++) {
+                                        _mm_prefetch((const char *)(parr + pr[p + 2u].b), _MM_HINT_T0);
+                                        uint32_t _b  = pr[p].b, _e = pr[p].e, _kr = pr[p].kr;
+                                        for (uint32_t _x = _b; _x < _e; _x++) {
+                                            uint32_t _p1 = parr[_x];
+                                            uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                            uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                            mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (use_flat_ag) {
+                            for (uint32_t c = 0; c < nth; c++) {
+                                uint32_t qb = sh->w_ry_off[c][ry];
+                                uint32_t qe = sh->w_ry_off[c][ry + 1u];
+                                if (qb == qe) continue;
+                                const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
+                                for (uint32_t qi = qb; qi < qe; qi++) {
+                                    uint32_t qpk     = qpk_arr[qi];
+                                    uint32_t _qag    = qpk & ag_mask;
+                                    uint32_t _rel    = qpk >> ag_bits;
+                                    uint32_t _p2     = p2_base + _rel;
+                                    uint32_t _kbase  = _rel << 4;
+                                    uint32_t _sb_ix  = _kbase >> 18;
+                                    MtHitVec *my_out = my_out_sb[_sb_ix];
+                                    CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                    uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+                                    uint32_t r0b = ag_off[_qag], r0e = ag_off[_qag + 1u];
+                                    for (uint32_t _x = r0b; _x < r0e; _x++) {
                                         uint32_t _p1 = parr[_x];
                                         uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
                                         uint32_t _ow = ((_hd >> 3) * nth) >> 13;
                                         mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
                                     }
-                                }
-                                if (with_trans == 1u) {
-                                    for (uint32_t _r = 0; _r < ag_bits; _r++) {
-                                        uint32_t _kt = _ry_sh | (_qag ^ (uint32_t)r2b[_r]);
-                                        if ((bm[_kt >> 6] >> (_kt & 63u)) & 1ULL) {
-                                            uint32_t _g  = cli_csr_gid(bm, rnk, _kt);
-                                            uint32_t _b  = coff[_g], _e = coff[_g + 1u];
+                                    if (with_trans == 1u) {
+                                        for (uint32_t _r = 0; _r < ag_bits; _r++) {
+                                            uint32_t _sl = _qag ^ (uint32_t)r2b[_r];
+                                            uint32_t rtb = ag_off[_sl], rte = ag_off[_sl + 1u];
                                             uint32_t _kr = _kbase | (_r + 1u);
-                                            for (uint32_t _x = _b; _x < _e; _x++) {
+                                            for (uint32_t _x = rtb; _x < rte; _x++) {
                                                 uint32_t _p1 = parr[_x];
                                                 uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
                                                 uint32_t _ow = ((_hd >> 3) * nth) >> 13;
@@ -5581,50 +5680,196 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
                                     }
                                 }
                             }
+                        } else {
+                            for (uint32_t c = 0; c < nth; c++) {
+                                uint32_t qb = sh->w_ry_off[c][ry];
+                                uint32_t qe = sh->w_ry_off[c][ry + 1u];
+                                if (qb == qe) continue;
+                                const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
+                                for (uint32_t qi = qb; qi < qe; qi++) {
+                                    uint32_t qpk     = qpk_arr[qi];
+                                    uint32_t _qag    = qpk & ag_mask;
+                                    uint32_t _rel    = qpk >> ag_bits;
+                                    uint32_t _p2     = p2_base + _rel;
+                                    uint32_t _kbase  = _rel << 4;
+                                    uint32_t _sb_ix  = _kbase >> 18;
+                                    MtHitVec *my_out = my_out_sb[_sb_ix];
+                                    CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                    uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+                                    uint32_t _k0     = _ry_sh | _qag;
+                                    if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) {
+                                        uint32_t _g = cli_csr_gid(bm, rnk, _k0);
+                                        uint32_t _b = coff[_g], _e = coff[_g + 1u];
+                                        for (uint32_t _x = _b; _x < _e; _x++) {
+                                            uint32_t _p1 = parr[_x];
+                                            uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                            uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                            mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
+                                        }
+                                    }
+                                    if (with_trans == 1u) {
+                                        for (uint32_t _r = 0; _r < ag_bits; _r++) {
+                                            uint32_t _kt = _ry_sh | (_qag ^ (uint32_t)r2b[_r]);
+                                            if ((bm[_kt >> 6] >> (_kt & 63u)) & 1ULL) {
+                                                uint32_t _g  = cli_csr_gid(bm, rnk, _kt);
+                                                uint32_t _b  = coff[_g], _e = coff[_g + 1u];
+                                                uint32_t _kr = _kbase | (_r + 1u);
+                                                for (uint32_t _x = _b; _x < _e; _x++) {
+                                                    uint32_t _p1 = parr[_x];
+                                                    uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                                    uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                                    mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     } else {
                         uint32_t part_ix = 0;
-                        for (uint32_t c = 0; c < nth; c++) {
-                            uint32_t qb = sh->w_ry_off[c][ry];
-                            uint32_t qe = sh->w_ry_off[c][ry + 1u];
-                            if (qb == qe) continue;
-                            const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
-                            for (uint32_t qi = qb; qi < qe; qi++) {
-                                uint32_t qpk     = qpk_arr[qi];
-                                uint32_t _qag    = qpk & ag_mask;
-                                uint32_t _rel    = qpk >> ag_bits;
-                                uint32_t _p2     = p2_base + _rel;
-                                uint32_t _kbase  = _rel << 4;
-                                uint32_t _sb_ix  = _kbase >> 18;
-                                MtHitVec *my_out = my_out_sb[_sb_ix];
-                                CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
-                                uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
-                                uint32_t _lim1   = cli_self_lim1(_p2, self_mode, opp_sum, seed_len, q_sp, &part_ix);
-                                uint32_t _k0     = _ry_sh | _qag;
-                                if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) {
-                                    uint32_t _g = cli_csr_gid(bm, rnk, _k0);
-                                    uint32_t _b = coff[_g], _e = coff[_g + 1u];
-                                    uint32_t _s = cli_csr_first_lt(parr, _b, _e, _lim1);
-                                    for (uint32_t _x = _s; _x < _e; _x++) {
-                                        uint32_t _p1 = parr[_x];
-                                        uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                                        uint32_t _ow = ((_hd >> 3) * nth) >> 13;
-                                        mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
+                        if (use_brless_13) {
+                            for (uint32_t c = 0; c < nth; c++) {
+                                uint32_t qb = sh->w_ry_off[c][ry];
+                                uint32_t qe = sh->w_ry_off[c][ry + 1u];
+                                if (qb == qe) continue;
+                                const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
+                                for (uint32_t qi = qb; qi < qe; qi++) {
+                                    uint32_t qpk     = qpk_arr[qi];
+                                    uint32_t _qag    = qpk & ag_mask;
+                                    uint32_t _rel    = qpk >> ag_bits;
+                                    uint32_t _p2     = p2_base + _rel;
+                                    uint32_t _kbase  = _rel << 4;
+                                    uint32_t _sb_ix  = _kbase >> 18;
+                                    MtHitVec *my_out = my_out_sb[_sb_ix];
+                                    CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                    uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+                                    uint32_t _lim1   = cli_self_lim1(_p2, self_mode, opp_sum, seed_len, q_sp, &part_ix);
+
+                                    CliProbeTriple pr[15];
+                                    uint32_t np = 0u;
+#define P14_GATHER_SELF_OFF16(slot_expr, rk_val) do { \
+    uint32_t _sl = (slot_expr); \
+    uint32_t _rb = ag_off[_sl], _re = ag_off[_sl + 1u]; \
+    pr[np].b = _rb; pr[np].e = _re; pr[np].kr = _kbase | (rk_val); \
+    np += (_rb < _re); \
+} while (0)
+                                    P14_GATHER_SELF_OFF16(_qag,       0u);
+                                    P14_GATHER_SELF_OFF16(_qag ^ x0,  1u);
+                                    P14_GATHER_SELF_OFF16(_qag ^ x1,  2u);
+                                    P14_GATHER_SELF_OFF16(_qag ^ x2,  3u);
+                                    P14_GATHER_SELF_OFF16(_qag ^ x3,  4u);
+                                    P14_GATHER_SELF_OFF16(_qag ^ x4,  5u);
+                                    P14_GATHER_SELF_OFF16(_qag ^ x5,  6u);
+                                    P14_GATHER_SELF_OFF16(_qag ^ x6,  7u);
+                                    P14_GATHER_SELF_OFF16(_qag ^ x7,  8u);
+                                    P14_GATHER_SELF_OFF16(_qag ^ x8,  9u);
+                                    P14_GATHER_SELF_OFF16(_qag ^ x9,  10u);
+                                    P14_GATHER_SELF_OFF16(_qag ^ x10, 11u);
+                                    P14_GATHER_SELF_OFF16(_qag ^ x11, 12u);
+#undef P14_GATHER_SELF_OFF16
+                                    pr[np].b = 0u; pr[np + 1u].b = 0u;
+                                    for (uint32_t p = 0u; p < np; p++) {
+                                        _mm_prefetch((const char *)(parr + pr[p + 2u].b), _MM_HINT_T0);
+                                        uint32_t _b  = pr[p].b, _e = pr[p].e, _kr = pr[p].kr;
+                                        uint32_t _s  = cli_csr_first_lt(parr, _b, _e, _lim1);
+                                        for (uint32_t _x = _s; _x < _e; _x++) {
+                                            uint32_t _p1 = parr[_x];
+                                            uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                            uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                            mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
+                                        }
                                     }
                                 }
-                                if (with_trans == 1u) {
-                                    for (uint32_t _r = 0; _r < ag_bits; _r++) {
-                                        uint32_t _kt = _ry_sh | (_qag ^ (uint32_t)r2b[_r]);
-                                        if ((bm[_kt >> 6] >> (_kt & 63u)) & 1ULL) {
-                                            uint32_t _g  = cli_csr_gid(bm, rnk, _kt);
-                                            uint32_t _b  = coff[_g], _e = coff[_g + 1u];
-                                            uint32_t _s  = cli_csr_first_lt(parr, _b, _e, _lim1);
-                                            uint32_t _kr = _kbase | (_r + 1u);
-                                            for (uint32_t _x = _s; _x < _e; _x++) {
-                                                uint32_t _p1 = parr[_x];
-                                                uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
-                                                uint32_t _ow = ((_hd >> 3) * nth) >> 13;
-                                                mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
+                            }
+                        } else if (use_flat_ag) {
+                            for (uint32_t c = 0; c < nth; c++) {
+                                uint32_t qb = sh->w_ry_off[c][ry];
+                                uint32_t qe = sh->w_ry_off[c][ry + 1u];
+                                if (qb == qe) continue;
+                                const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
+                                for (uint32_t qi = qb; qi < qe; qi++) {
+                                    uint32_t qpk     = qpk_arr[qi];
+                                    uint32_t _qag    = qpk & ag_mask;
+                                    uint32_t _rel    = qpk >> ag_bits;
+                                    uint32_t _p2     = p2_base + _rel;
+                                    uint32_t _kbase  = _rel << 4;
+                                    uint32_t _sb_ix  = _kbase >> 18;
+                                    MtHitVec *my_out = my_out_sb[_sb_ix];
+                                    CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                    uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+                                    uint32_t _lim1   = cli_self_lim1(_p2, self_mode, opp_sum, seed_len, q_sp, &part_ix);
+                                    uint32_t r0b = ag_off[_qag], r0e = ag_off[_qag + 1u];
+                                    if (r0b < r0e) {
+                                        uint32_t _s = cli_csr_first_lt(parr, r0b, r0e, _lim1);
+                                        for (uint32_t _x = _s; _x < r0e; _x++) {
+                                            uint32_t _p1 = parr[_x];
+                                            uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                            uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                            mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
+                                        }
+                                    }
+                                    if (with_trans == 1u) {
+                                        for (uint32_t _r = 0; _r < ag_bits; _r++) {
+                                            uint32_t _sl = _qag ^ (uint32_t)r2b[_r];
+                                            uint32_t rtb = ag_off[_sl], rte = ag_off[_sl + 1u];
+                                            if (rtb < rte) {
+                                                uint32_t _s  = cli_csr_first_lt(parr, rtb, rte, _lim1);
+                                                uint32_t _kr = _kbase | (_r + 1u);
+                                                for (uint32_t _x = _s; _x < rte; _x++) {
+                                                    uint32_t _p1 = parr[_x];
+                                                    uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                                    uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                                    mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for (uint32_t c = 0; c < nth; c++) {
+                                uint32_t qb = sh->w_ry_off[c][ry];
+                                uint32_t qe = sh->w_ry_off[c][ry + 1u];
+                                if (qb == qe) continue;
+                                const uint32_t * restrict qpk_arr = sh->w_qpk32[c];
+                                for (uint32_t qi = qb; qi < qe; qi++) {
+                                    uint32_t qpk     = qpk_arr[qi];
+                                    uint32_t _qag    = qpk & ag_mask;
+                                    uint32_t _rel    = qpk >> ag_bits;
+                                    uint32_t _p2     = p2_base + _rel;
+                                    uint32_t _kbase  = _rel << 4;
+                                    uint32_t _sb_ix  = _kbase >> 18;
+                                    MtHitVec *my_out = my_out_sb[_sb_ix];
+                                    CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
+                                    uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
+                                    uint32_t _lim1   = cli_self_lim1(_p2, self_mode, opp_sum, seed_len, q_sp, &part_ix);
+                                    uint32_t _k0     = _ry_sh | _qag;
+                                    if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) {
+                                        uint32_t _g = cli_csr_gid(bm, rnk, _k0);
+                                        uint32_t _b = coff[_g], _e = coff[_g + 1u];
+                                        uint32_t _s = cli_csr_first_lt(parr, _b, _e, _lim1);
+                                        for (uint32_t _x = _s; _x < _e; _x++) {
+                                            uint32_t _p1 = parr[_x];
+                                            uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                            uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                            mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kbase, _p1);
+                                        }
+                                    }
+                                    if (with_trans == 1u) {
+                                        for (uint32_t _r = 0; _r < ag_bits; _r++) {
+                                            uint32_t _kt = _ry_sh | (_qag ^ (uint32_t)r2b[_r]);
+                                            if ((bm[_kt >> 6] >> (_kt & 63u)) & 1ULL) {
+                                                uint32_t _g  = cli_csr_gid(bm, rnk, _kt);
+                                                uint32_t _b  = coff[_g], _e = coff[_g + 1u];
+                                                uint32_t _s  = cli_csr_first_lt(parr, _b, _e, _lim1);
+                                                uint32_t _kr = _kbase | (_r + 1u);
+                                                for (uint32_t _x = _s; _x < _e; _x++) {
+                                                    uint32_t _p1 = parr[_x];
+                                                    uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
+                                                    uint32_t _ow = ((_hd >> 3) * nth) >> 13;
+                                                    mt_hitvec_push_sb_wc(my_out, wc_sb, wc_cnt, _ow, _kr, _p1);
+                                                }
                                             }
                                         }
                                     }
