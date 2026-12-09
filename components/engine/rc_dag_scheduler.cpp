@@ -752,13 +752,69 @@ static RcBpafBlock viewBpafFromWire(const CompanionBpafRespHdr &hdr, uint8_t *sr
     return v;
 }
 
+static bool isKernelShmemThpEnabled() {
+    std::ifstream ifs("/sys/kernel/mm/transparent_hugepage/shmem_enabled");
+    std::string line;
+    if (!std::getline(ifs, line)) return false;
+    if (line.find("[never]") != std::string::npos || line.find("[deny]") != std::string::npos) {
+        return false;
+    }
+    return (line.find("[always]") != std::string::npos ||
+            line.find("[within_size]") != std::string::npos ||
+            line.find("[advise]") != std::string::npos ||
+            line.find("[force]") != std::string::npos);
+}
+
+/* Allocate a 2 MiB-aligned MAP_PRIVATE|MAP_ANONYMOUS THP arena and touch every 2 MiB page on the
+ * caller's NUMA node immediately at worker startup so 100% of PMD hugepages are locked in before
+ * runtime memory fragmentation. Returns nullptr on failure for graceful fallback. */
+static void *allocPreTouchedPrivateThpArena(size_t capBytes) {
+    const char *env = std::getenv("RC_DISABLE_PRIV_THP");
+    if (env && env[0] == '1') return nullptr;
+    constexpr size_t kHuge = 2ULL << 20;
+    const size_t alignedCap = (capBytes + kHuge - 1ULL) & ~(kHuge - 1ULL);
+    const size_t overAlloc  = alignedCap + kHuge;
+    uint8_t *raw = static_cast<uint8_t *>(
+        ::mmap(nullptr, overAlloc, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (raw == MAP_FAILED) return nullptr;
+
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(raw);
+    const uintptr_t alignedAddr = (addr + (kHuge - 1ULL)) & ~static_cast<uintptr_t>(kHuge - 1ULL);
+    const size_t headTrim = static_cast<size_t>(alignedAddr - addr);
+    const size_t tailTrim = kHuge - headTrim;
+    if (headTrim > 0) (void)::munmap(raw, headTrim);
+    uint8_t *base = reinterpret_cast<uint8_t *>(alignedAddr);
+    if (tailTrim > 0) (void)::munmap(base + alignedCap, tailTrim);
+
+#ifdef MADV_HUGEPAGE
+    (void)::madvise(base, alignedCap, MADV_HUGEPAGE);
+#endif
+    // Touch one byte at the start of every 2 MiB PMD frame on the worker's pinned NUMA node
+    for (size_t off = 0; off < alignedCap; off += kHuge) {
+        *reinterpret_cast<volatile uint8_t *>(base + off) = 0u;
+    }
+    return base;
+}
+
 static void runNumaCompanionLoop(int sockFd,
                                  uint8_t *shmBuf,
                                  size_t shmCap,
                                  void *idxShmPtr,
                                  size_t idxShmCap,
+                                 bool needPrivThp,
                                  const std::vector<int> &fullCpus,
                                  const std::vector<int> &halfCpus) {
+    void  *privThpPtr = nullptr;
+    size_t privThpCap = 0;
+    if (needPrivThp && idxShmCap > 0) {
+        constexpr size_t kHuge = 2ULL << 20;
+        const size_t alignedCap = (idxShmCap + kHuge - 1ULL) & ~(kHuge - 1ULL);
+        privThpPtr = allocPreTouchedPrivateThpArena(alignedCap);
+        if (privThpPtr != nullptr) {
+            privThpCap = alignedCap;
+            rc_lastz_bind_private_thp_arena(privThpPtr, privThpCap);
+        }
+    }
     std::string         cachedKey;
     RcLastzTargetIndex *cachedIdx = nullptr;
     int                 cachedShmMode = -1;
@@ -885,6 +941,10 @@ static void runNumaCompanionLoop(int sockFd,
 out_loop:
     if (cachedIdx) rc_lastz_target_index_destroy(cachedIdx);
     rc_bpaf_block_free(&bpaf);
+    if (privThpPtr != nullptr && privThpCap > 0) {
+        rc_lastz_bind_private_thp_arena(nullptr, 0);
+        (void)::munmap(privThpPtr, privThpCap);
+    }
     ::close(sockFd);
 }
 
@@ -1263,20 +1323,53 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         }
     } compGuard{sockComps};
 
+    const bool kernelShmemThp = isKernelShmemThpEnabled();
     for (size_t ps = 0; ps < nPhysSocks; ++ps) {
         const CpuSocketInfo &phys = sockets[ps];
         const bool canDual = (phys.halfSmtThreads[0] >= 2 && phys.halfSmtThreads[1] >= 2 &&
                               initAvailRam >= (20ULL << 30));
         sockComps[ps].dualSub = canDual;
+        bool idxShmIsHuge = false;
         if (canDual) {
             const size_t kIdxCap = 896ULL << 20; /* 896 MiB NUMA-local shared target CSR + t_cls4 window */
-            void *idxPtr = ::mmap(nullptr, kIdxCap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+            void *idxPtr = MAP_FAILED;
+#ifdef MAP_HUGETLB
+            idxPtr = ::mmap(nullptr, kIdxCap, PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+            if (idxPtr != MAP_FAILED) {
+                idxShmIsHuge = true;
+            }
+#endif
             if (idxPtr == MAP_FAILED) {
-                throw std::runtime_error("mmap(MAP_SHARED|MAP_ANONYMOUS) failed for socket target index arena");
+                idxPtr = ::mmap(nullptr, kIdxCap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+                if (idxPtr == MAP_FAILED) {
+                    throw std::runtime_error("mmap(MAP_SHARED|MAP_ANONYMOUS) failed for socket target index arena");
+                }
+#ifdef MADV_HUGEPAGE
+                if (kernelShmemThp) {
+                    (void)::madvise(idxPtr, kIdxCap, MADV_HUGEPAGE);
+                    idxShmIsHuge = true;
+                }
+#endif
             }
             sockComps[ps].idxShmPtr = idxPtr;
             sockComps[ps].idxShmCap = kIdxCap;
         }
+        uint64_t sockLlcBytes = 54ULL << 20;
+        if (std::ifstream l3f("/sys/devices/system/cpu/cpu0/cache/index3/size"); l3f) {
+            unsigned long long v = 0; char u = 0;
+            if ((l3f >> v) && v > 0) {
+                l3f >> u;
+                if (u == 'K' || u == 'k') sockLlcBytes = v * 1024ULL;
+                else if (u == 'M' || u == 'm') sockLlcBytes = v * 1024ULL * 1024ULL;
+                else sockLlcBytes = v;
+            }
+        }
+        const char *dualThpEnv = std::getenv("RC_DUALSUB_PRIV_THP");
+        const bool allowDualPrivThp = (dualThpEnv && dualThpEnv[0] != '\0')
+                                          ? (dualThpEnv[0] == '1')
+                                          : (sockLlcBytes >= (128ULL << 20));
+        const bool needWorkerPrivThp = canDual && !idxShmIsHuge && allowDualPrivThp && (initAvailRam >= (24ULL << 30));
 
         const int nSub = canDual ? 2 : 1;
         for (int subIdx = 0; subIdx < nSub; ++subIdx) {
@@ -1321,6 +1414,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 const std::vector<int> &fullVec = !phys.smtCpus.empty() ? phys.smtCpus : phys.cpus;
                 runNumaCompanionLoop(sv[1], static_cast<uint8_t *>(shmPtr), kShmCap,
                                      sockComps[ps].idxShmPtr, sockComps[ps].idxShmCap,
+                                     needWorkerPrivThp,
                                      fullVec, phys.halfSmtCpus[subIdx]);
                 ::_exit(0);
             }

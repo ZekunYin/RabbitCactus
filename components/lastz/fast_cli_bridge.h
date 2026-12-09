@@ -15,6 +15,7 @@ void  fast_lastz_register_mem_fasta(int slot, const char *data, size_t len);
 void fast_lastz_cli_set_threads(int n);
 int  fast_lastz_cli_get_threads(void);
 void fast_lastz_cli_bind_ext_shm(void *arena_ptr, size_t arena_cap, int mode);
+void fast_lastz_cli_bind_priv_thp(void *arena_ptr, size_t arena_cap);
 void fast_lastz_cli_set_pool_affinity(const int *cpus, int num_cpus);
 
 void      fast_lastz_cli_set_bpaf_sink(RcBpafBlock *bpaf);

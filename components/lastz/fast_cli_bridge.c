@@ -42,6 +42,8 @@ static int       g_cli_threads_init  = 0;
 static void     *g_ext_shm_ptr       = NULL;
 static size_t    g_ext_shm_cap       = 0;
 static int       g_ext_shm_mode      = 0;
+static void     *g_priv_thp_ptr      = NULL;
+static size_t    g_priv_thp_cap      = 0;
 static int       g_pool_has_cpuset   = 0;
 static cpu_set_t g_pool_cpuset;
 
@@ -49,6 +51,11 @@ void fast_lastz_cli_bind_ext_shm(void *arena_ptr, size_t arena_cap, int mode) {
     g_ext_shm_ptr  = arena_ptr;
     g_ext_shm_cap  = arena_cap;
     g_ext_shm_mode = (arena_ptr != NULL && arena_cap > 0) ? mode : 0;
+}
+
+void fast_lastz_cli_bind_priv_thp(void *arena_ptr, size_t arena_cap) {
+    g_priv_thp_ptr = arena_ptr;
+    g_priv_thp_cap = (arena_ptr != NULL) ? arena_cap : 0;
 }
 static int g_cli_prof_checked     = 0;
 static int g_cli_prof_on          = 0;
@@ -205,9 +212,52 @@ static inline uint32_t cli_lzcnt32_safe(uint32_t x) {
     return x ? (uint32_t)__builtin_clz(x) : 32u;
 }
 
+static void *cli_try_alloc_2m_thp(size_t bytes) {
+    const size_t kHuge = 2ULL << 20;
+    size_t hsz = (bytes + kHuge - 1ULL) & ~(kHuge - 1ULL);
+    if (hsz == 0) hsz = kHuge;
+    void *p = NULL;
+    if (posix_memalign(&p, kHuge, hsz) != 0 || p == NULL) return NULL;
+#ifdef MADV_HUGEPAGE
+    (void)madvise(p, hsz, MADV_HUGEPAGE);
+#endif
+    return p;
+}
+
+static int cli_shmem_thp_disabled(void) {
+    static int checked = 0;
+    static int disabled = 0;
+    if (__builtin_expect(!checked, 0)) {
+        const char *env = getenv("RABBITLASTZ_PRIV_THP");
+        if (env && env[0] == '0') {
+            disabled = 0;
+        } else if (env && env[0] == '1') {
+            disabled = 1;
+        } else {
+            FILE *fp = fopen("/sys/kernel/mm/transparent_hugepage/shmem_enabled", "r");
+            if (fp) {
+                char line[256];
+                if (fgets(line, sizeof(line), fp)) {
+                    if (strstr(line, "[never]") != NULL || strstr(line, "[deny]") != NULL) {
+                        disabled = 1;
+                    }
+                }
+                fclose(fp);
+            }
+        }
+        checked = 1;
+    }
+    return disabled;
+}
+
 static void *cli_alloc64(size_t bytes) {
     size_t sz = bytes < 64 ? 64 : bytes;
     void *p = NULL;
+    // Align >= 2 MiB allocations to exact 2 MiB PMD boundaries so Linux THP faults in 100% 2 MiB hugepages
+    if (sz >= (2ULL << 20)) {
+        p = cli_try_alloc_2m_thp(sz);
+        if (p != NULL) return p;
+    }
     if (posix_memalign(&p, 64, sz) != 0) {
         perror("posix_memalign FastCliEngine");
         exit(1);
@@ -1820,8 +1870,10 @@ static void cli_compute_shm_key(
 
 static void cli_unmap_shm_target(FastCliEngine *ctx) {
     if (ctx->shm_map_ptr != NULL) {
-        if (!ctx->ext_shm_mapped) {
+        if (ctx->ext_shm_mapped == 0) {
             munmap(ctx->shm_map_ptr, ctx->shm_map_len);
+        } else if (ctx->ext_shm_mapped == 2) {
+            free(ctx->shm_map_ptr);
         }
         ctx->shm_map_ptr    = NULL;
         ctx->shm_map_len    = 0;
@@ -1878,6 +1930,12 @@ static void cli_apply_mapped_target(FastCliEngine *ctx, void *mp, size_t map_len
     }
 }
 
+static int cli_priv_thp_share_tcls(void) {
+    const char *env = getenv("RC_PRIV_THP_SHARE_TCLS");
+    if (env && env[0] == '0') return 0;
+    return 1;
+}
+
 static int cli_ext_shm_try_load(
     FastCliEngine *ctx,
     void *ext_ptr, size_t ext_cap,
@@ -1893,7 +1951,24 @@ static int cli_ext_shm_try_load(
         h->t_len != t_len || h->sample0 != s0 || h->sample1 != s1 || h->sample2 != s2) {
         return 0;
     }
-    cli_apply_mapped_target(ctx, ext_ptr, (size_t)h->total_bytes, 1);
+    const size_t tot = (size_t)h->total_bytes;
+    if (g_priv_thp_ptr != NULL && tot <= g_priv_thp_cap) {
+        const int share_tcls = cli_priv_thp_share_tcls();
+        const size_t after_tcls = (size_t)(h->use_csr ? h->off_bm : (h->off_ryoff ? h->off_ryoff : h->total_bytes));
+        if (share_tcls && h->t_cls_ok && h->off_tcls > 0 && after_tcls >= (size_t)h->off_tcls && after_tcls <= tot) {
+            uint8_t *dst = (uint8_t *)g_priv_thp_ptr;
+            const uint8_t *src = (const uint8_t *)ext_ptr;
+            memcpy(dst, src, (size_t)h->off_tcls);
+            if (tot > after_tcls) memcpy(dst + after_tcls, src + after_tcls, tot - after_tcls);
+            cli_apply_mapped_target(ctx, g_priv_thp_ptr, tot, 1);
+            ctx->t_cls = (u8 *)(src + h->off_tcls);
+            return 1;
+        }
+        memcpy(g_priv_thp_ptr, ext_ptr, tot);
+        cli_apply_mapped_target(ctx, g_priv_thp_ptr, tot, 1);
+        return 1;
+    }
+    cli_apply_mapped_target(ctx, ext_ptr, tot, 1);
     return 1;
 }
 
@@ -1941,6 +2016,24 @@ static int cli_shm_try_load(
         h->sample0 != s0 || h->sample1 != s1 || h->sample2 != s2) {
         munmap(mp, map_len);
         return 0;
+    }
+
+    // When kernel shmem THP is disabled (shmem_enabled=[never]), copy /dev/shm index into a 2 MiB-aligned
+    // private THP buffer to avoid 4 KiB shmem dTLB page-table walk stalls (gracefully falls back to mp).
+    if (map_len >= (2ULL << 20) && cli_shmem_thp_disabled()) {
+        if (g_priv_thp_ptr != NULL && map_len <= g_priv_thp_cap) {
+            memcpy(g_priv_thp_ptr, mp, map_len);
+            munmap(mp, map_len);
+            cli_apply_mapped_target(ctx, g_priv_thp_ptr, map_len, 1);
+            return 1;
+        }
+        void *thp_buf = cli_try_alloc_2m_thp(map_len);
+        if (thp_buf != NULL) {
+            memcpy(thp_buf, mp, map_len);
+            munmap(mp, map_len);
+            cli_apply_mapped_target(ctx, thp_buf, map_len, 2);
+            return 1;
+        }
     }
 
     // Free any previously owned heap buffers before pointing into shared memory
@@ -2120,8 +2213,10 @@ static void cli_shm_try_save_and_map(
         unlink(tmp_path);
         return;
     }
-    // Remap read-only shared pages and release private anonymous buffers!
-    (void)cli_shm_try_load(ctx, shm_dir, key_lo, key_hi, s0, s1, s2, t_len);
+    // Remap read-only shared pages ONLY when shmem hugepages are active; otherwise keep our 2 MiB THP heap buffers!
+    if (!cli_shmem_thp_disabled()) {
+        (void)cli_shm_try_load(ctx, shm_dir, key_lo, key_hi, s0, s1, s2, t_len);
+    }
     ctx->shm_hit = 0; // First builder created the entry
 }
 
@@ -2171,20 +2266,42 @@ static void cli_ext_shm_try_save_and_map(
 
     if (hdr.total_bytes > ext_cap) return;
 
-    uint8_t *mp = (uint8_t *)ext_ptr;
-    __atomic_store_n(&((CliShmIdxHdr *)mp)->magic, 0ULL, __ATOMIC_RELAXED);
-    memset(mp + (ctx->n_t_seeds * sizeof(uint32_t)) + hdr.off_pos, 0, 320u * sizeof(uint32_t));
-    memcpy(mp + hdr.off_pos, ctx->pos_arr, (size_t)ctx->n_t_seeds * sizeof(uint32_t));
-    if (sz_tcls)  memcpy(mp + hdr.off_tcls,  ctx->t_cls,    (size_t)sz_tcls);
-    if (sz_bm)    memcpy(mp + hdr.off_bm,    ctx->csr_bm,   (size_t)sz_bm);
-    if (sz_rank)  memcpy(mp + hdr.off_rank,  ctx->csr_rank, (size_t)sz_rank);
-    if (sz_coff)  memcpy(mp + hdr.off_coff,  ctx->csr_off,  (size_t)sz_coff);
-    if (sz_ryoff) memcpy(mp + hdr.off_ryoff, ctx->ry_off,   (size_t)sz_ryoff);
-    if (sz_ag)    memcpy(mp + hdr.off_ag,    ctx->ag_arr,   (size_t)sz_ag);
-    memcpy(mp, &hdr, sizeof(hdr));
-    __atomic_store_n(&((CliShmIdxHdr *)mp)->magic, CLI_SHM_MAGIC, __ATOMIC_RELEASE);
+    const size_t tot = (size_t)hdr.total_bytes;
+    const int use_priv_thp = (g_priv_thp_ptr != NULL && tot <= g_priv_thp_cap);
+    const int share_tcls   = use_priv_thp && cli_priv_thp_share_tcls() && (sz_tcls > 0);
+    uint8_t *dst = use_priv_thp ? (uint8_t *)g_priv_thp_ptr : (uint8_t *)ext_ptr;
+    uint8_t *mp  = (uint8_t *)ext_ptr;
 
-    cli_apply_mapped_target(ctx, ext_ptr, (size_t)hdr.total_bytes, 1);
+    __atomic_store_n(&((CliShmIdxHdr *)ext_ptr)->magic, 0ULL, __ATOMIC_RELAXED);
+    memset(dst + (ctx->n_t_seeds * sizeof(uint32_t)) + hdr.off_pos, 0, 320u * sizeof(uint32_t));
+    memcpy(dst + hdr.off_pos, ctx->pos_arr, (size_t)ctx->n_t_seeds * sizeof(uint32_t));
+    if (sz_tcls) {
+        if (share_tcls) memcpy(mp + hdr.off_tcls, ctx->t_cls, (size_t)sz_tcls);
+        else            memcpy(dst + hdr.off_tcls, ctx->t_cls, (size_t)sz_tcls);
+    }
+    if (sz_bm)    memcpy(dst + hdr.off_bm,    ctx->csr_bm,   (size_t)sz_bm);
+    if (sz_rank)  memcpy(dst + hdr.off_rank,  ctx->csr_rank, (size_t)sz_rank);
+    if (sz_coff)  memcpy(dst + hdr.off_coff,  ctx->csr_off,  (size_t)sz_coff);
+    if (sz_ryoff) memcpy(dst + hdr.off_ryoff, ctx->ry_off,   (size_t)sz_ryoff);
+    if (sz_ag)    memcpy(dst + hdr.off_ag,    ctx->ag_arr,   (size_t)sz_ag);
+    memcpy(dst, &hdr, sizeof(hdr));
+
+    if (use_priv_thp) {
+        const size_t after_tcls = (size_t)(hdr.use_csr ? hdr.off_bm : (hdr.off_ryoff ? hdr.off_ryoff : hdr.total_bytes));
+        if (share_tcls && after_tcls >= (size_t)hdr.off_tcls && after_tcls <= tot) {
+            memcpy(mp, dst, (size_t)hdr.off_tcls);
+            if (tot > after_tcls) memcpy(mp + after_tcls, dst + after_tcls, tot - after_tcls);
+        } else {
+            memcpy(mp, dst, tot);
+        }
+        ((CliShmIdxHdr *)dst)->magic = CLI_SHM_MAGIC;
+    }
+    __atomic_store_n(&((CliShmIdxHdr *)ext_ptr)->magic, CLI_SHM_MAGIC, __ATOMIC_RELEASE);
+
+    cli_apply_mapped_target(ctx, dst, tot, 1);
+    if (share_tcls) {
+        ctx->t_cls = (u8 *)(mp + hdr.off_tcls);
+    }
     ctx->shm_hit = 0;
 }
 
