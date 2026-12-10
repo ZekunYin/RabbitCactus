@@ -3157,14 +3157,16 @@ static inline uint32_t p2_cfg_csr_parts(int nth) {
         int v = atoi(e);
         if (v >= 1 && v <= 144) return (uint32_t)v;
     }
-    if (nth >= 2) return 128u;
-    uint32_t np = (nth > 0) ? (uint32_t)(nth * 6) : 64u;
+    if (nth <= 1) return 64u;
+    uint32_t t = (uint32_t)nth;
+    if (t <= 16u && (128u % t) == 0u) return 128u;
+    uint32_t np = t * 2u;
+    while (np < 72u) np += t;
     if (np > 144u) np = 144u;
     return np;
 }
 
 static inline __attribute__((always_inline)) uint32_t p2_hd_to_part(uint32_t hd, uint32_t n_parts) {
-    if (n_parts == 128u) return hd >> 9;
     return ((hd >> 3) * n_parts) >> 13;
 }
 
