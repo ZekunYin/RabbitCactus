@@ -3079,7 +3079,22 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_eval_tg_batch_lea
     (void)max_sub; (void)xdrop8_safe; (void)has_sentinel; (void)msub64;
 }
 
-static inline void p2_push_part_wc(
+static inline __attribute__((always_inline)) uint32_t p2_csr_first_lt(
+    const uint32_t * restrict parr,
+    uint32_t b, uint32_t e, uint32_t lim1
+) {
+    if (parr[e - 1u] >= lim1) return e;
+    if (parr[b] < lim1)       return b;
+    uint32_t lo = b, hi = e - 1u;
+    while (hi - lo > 1u) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (parr[mid] >= lim1) lo = mid;
+        else                   hi = mid;
+    }
+    return hi;
+}
+
+static inline __attribute__((always_inline)) void p2_push_part_wc(
     MtHitVec * restrict row_out,
     CliPackedHit (* restrict wc_sb)[8],
     uint8_t * restrict wc_cnt,
@@ -3142,12 +3157,14 @@ static inline uint32_t p2_cfg_csr_parts(int nth) {
         int v = atoi(e);
         if (v >= 1 && v <= 144) return (uint32_t)v;
     }
-    uint32_t np = (nth > 0) ? (uint32_t)(nth * 3) : 64u;
+    if (nth >= 2) return 128u;
+    uint32_t np = (nth > 0) ? (uint32_t)(nth * 6) : 64u;
     if (np > 144u) np = 144u;
     return np;
 }
 
-static inline uint32_t p2_hd_to_part(uint32_t hd, uint32_t n_parts) {
+static inline __attribute__((always_inline)) uint32_t p2_hd_to_part(uint32_t hd, uint32_t n_parts) {
+    if (n_parts == 128u) return hd >> 9;
     return ((hd >> 3) * n_parts) >> 13;
 }
 
@@ -3158,11 +3175,255 @@ static inline uint32_t p2_part_hd_beg(uint32_t part_id, uint32_t n_parts) {
     return q << 3;
 }
 
-static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int tid, int nth, void *varg) {
+static __attribute__((hot, noinline)) void p2_csr_stage2_b16l(
+    const P2CsrMtJobArg *job,
+    int tid, int nth,
+    uint32_t part_id, uint32_t sb, uint32_t n_in,
+    uint32_t tile_p2_base, uint32_t sb_p2_base, uint32_t sb_qs_end,
+    P2HspVec *my_hsps
+) {
+    FastCliEngine *ctx = job->ctx;
+    MtCsrShared   *sh  = job->sh;
+    P2MtState     *mt  = job->mt;
+    const u8 *t_v      = job->t_v;
+    const u8 *t_cls    = job->t_cls;
+    const uint32_t t_len = job->t_len;
+    const u8 *q_v      = job->q_v;
+    const u8 *q_cls    = job->q_cls;
+    const uint32_t q_len = job->q_len;
+    const uint32_t seed_len = ctx->seed_len;
+
+    cli_ensure_hits_buf(&sh->w_hits_a[tid], &sh->w_hits_b[tid], &sh->w_hits_cap[tid], n_in);
+    CliPackedHit * restrict ha = sh->w_hits_a[tid];
+    CliPackedHit * restrict hb = sh->w_hits_b[tid];
+    CliHspCand *local_cand     = sh->w_local_cand[tid];
+    uint32_t max_key_sb = ((sb_qs_end - sb_p2_base) << 4) | 15u;
+
+    if (__builtin_expect(max_key_sb >= (1u << 20), 0)) {
+        const uint32_t sub_bits = 20u;
+        const uint32_t sub_mask = (1u << sub_bits) - 1u;
+        const uint32_t sub_bp_s = sub_bits - 4u;
+        uint32_t n_sub = (max_key_sb >> sub_bits) + 1u;
+        if (n_sub <= 16u) {
+            uint32_t sb_off[17], sb_cur[16];
+            memset(sb_off, 0, (size_t)(n_sub + 1u) * sizeof(uint32_t));
+            for (int c = 0; c < nth; c++) {
+                const MtHitVec (*c_sb)[144] = (const MtHitVec (*)[144])mt->csr_outbox[c];
+                const CliPackedHit * restrict src = c_sb[sb][part_id].data;
+                const uint32_t cl = c_sb[sb][part_id].len;
+                for (uint32_t i = 0u; i < cl; i++) sb_off[src[i].key >> sub_bits]++;
+            }
+            uint32_t sum = 0u;
+            for (uint32_t s = 0u; s < n_sub; s++) {
+                uint32_t cnt = sb_off[s];
+                sb_off[s] = sum;
+                sb_cur[s] = sum;
+                sum += cnt;
+            }
+            sb_off[n_sub] = sum;
+            for (int c = 0; c < nth; c++) {
+                const MtHitVec (*c_sb)[144] = (const MtHitVec (*)[144])mt->csr_outbox[c];
+                const CliPackedHit * restrict src = c_sb[sb][part_id].data;
+                const uint32_t cl = c_sb[sb][part_id].len;
+                for (uint32_t i = 0u; i < cl; i++) {
+                    CliPackedHit h = src[i];
+                    uint32_t s = h.key >> sub_bits;
+                    h.key &= sub_mask;
+                    ha[sb_cur[s]++] = h;
+                }
+            }
+            for (uint32_t s = 0u; s < n_sub; s++) {
+                uint32_t b_beg = sb_off[s];
+                uint32_t b_len = sb_off[s + 1u] - b_beg;
+                if (b_len == 0u) continue;
+                CliPackedHit * restrict sub_a = ha + b_beg;
+                const CliPackedHit *sub_sorted = sub_a;
+                uint32_t s_p2_base = sb_p2_base + (s << sub_bp_s);
+                if (b_len <= 64u) {
+                    for (uint32_t i = 1u; i < b_len; i++) {
+                        CliPackedHit v = sub_a[i];
+                        uint32_t j = i;
+                        while (j > 0u && sub_a[j - 1u].key > v.key) { sub_a[j] = sub_a[j - 1u]; j--; }
+                        sub_a[j] = v;
+                    }
+                } else {
+                    uint32_t cnt0[1024], cnt1[1024];
+                    memset(cnt0, 0, sizeof(cnt0));
+                    memset(cnt1, 0, sizeof(cnt1));
+                    for (uint32_t i = 0u; i < b_len; i++) {
+                        uint32_t k = sub_a[i].key;
+                        cnt0[k & 1023u]++;
+                        cnt1[(k >> 10) & 1023u]++;
+                    }
+                    uint32_t rsum = 0u;
+                    for (uint32_t i = 0u; i < 1024u; i++) { uint32_t v = cnt0[i]; cnt0[i] = rsum; rsum += v; }
+                    for (uint32_t i = 0u; i < b_len; i++) { CliPackedHit h = sub_a[i]; hb[cnt0[h.key & 1023u]++] = h; }
+                    if (cnt1[(hb[0].key >> 10) & 1023u] == b_len) {
+                        sub_sorted = hb;
+                    } else {
+                        rsum = 0u;
+                        for (uint32_t i = 0u; i < 1024u; i++) { uint32_t v = cnt1[i]; cnt1[i] = rsum; rsum += v; }
+                        for (uint32_t i = 0u; i < b_len; i++) { CliPackedHit h = hb[i]; sub_a[cnt1[(h.key >> 10) & 1023u]++] = h; }
+                        sub_sorted = sub_a;
+                    }
+                }
+                uint32_t cur_h = 0u;
+                while (cur_h < b_len) {
+                    uint32_t nc;
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+                    if (__builtin_expect(!job->has_sentinel && ctx->xdrop8_safe == 2 && (b_len - cur_h) >= 16u, 1)) {
+                        nc = cli_run_xdrop_batch_b16l_avx512(
+                            ctx->diag_tab, sub_sorted, b_len, &cur_h, t_cls, q_cls,
+                            job->ep, seed_len, job->hp->xDrop, job->hp->hspThreshold.s, ctx->max_sub,
+                            ctx->msub64, ctx->msub8, t_len, q_len, s_p2_base, local_cand);
+                    } else
+#endif
+                    {
+                        nc = cli_run_xdrop_batch_leaf(
+                            ctx->diag_tab, job->ep, seed_len,
+                            job->hp->xDrop, job->hp->hspThreshold.s, ctx->max_sub, ctx->xdrop8_safe, job->has_sentinel,
+                            ctx->msub64, ctx->msub8, job->hp->scoring->sub,
+                            t_v, t_cls, t_len, q_v, q_cls, q_len, s_p2_base,
+                            sub_sorted, b_len, &cur_h, local_cand);
+                    }
+                    for (uint32_t m = 0u; m < nc; m++) {
+                        CliHspCand hc = local_cand[m];
+                        uint32_t hp1, hp2, hln;
+                        score hsim;
+                        if (cli_eval_hsp_candidate(t_v, q_v, hc.pos1, hc.pos2,
+                                                   (int32_t)hc.pos1 - (int32_t)hc.pos2,
+                                                   hc.stop_l_pos, hc.stop_r_pos,
+                                                   job->hp, &hp1, &hp2, &hln, &hsim)) {
+                            uint32_t rk = sub_sorted[hc.hit_idx].key;
+                            uint64_t ord = ((uint64_t)((s_p2_base + (rk >> 4)) - tile_p2_base) << 36) |
+                                           ((uint64_t)(rk & 15u) << 32) | (uint64_t)(0xFFFFFFFFu - hc.pos1);
+                            p2_hspvec_push(my_hsps, ord, hp1, hp2, hln, hsim);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    const CliPackedHit *sub_sorted = ha;
+    if (__builtin_expect(n_in <= 64u, 0)) {
+        uint32_t w_off = 0u;
+        for (int c = 0; c < nth; c++) {
+            const MtHitVec (*c_sb)[144] = (const MtHitVec (*)[144])mt->csr_outbox[c];
+            uint32_t cl = c_sb[sb][part_id].len;
+            if (cl > 0u) {
+                memcpy(ha + w_off, c_sb[sb][part_id].data, (size_t)cl * sizeof(CliPackedHit));
+                w_off += cl;
+            }
+        }
+        if (n_in > 1u) {
+            for (uint32_t i = 1u; i < n_in; i++) {
+                CliPackedHit v = ha[i];
+                uint32_t j = i;
+                while (j > 0u && ha[j - 1u].key > v.key) {
+                    ha[j] = ha[j - 1u];
+                    j--;
+                }
+                ha[j] = v;
+            }
+        }
+    } else if (__builtin_expect(max_key_sb < (1u << 20), 1)) {
+        uint32_t cnt0[1024], cnt1[1024];
+        memset(cnt0, 0, sizeof(cnt0));
+        memset(cnt1, 0, sizeof(cnt1));
+        for (int c = 0; c < nth; c++) {
+            const MtHitVec (*c_sb)[144] = (const MtHitVec (*)[144])mt->csr_outbox[c];
+            const CliPackedHit * restrict src = c_sb[sb][part_id].data;
+            const uint32_t cl = c_sb[sb][part_id].len;
+            for (uint32_t i = 0u; i < cl; i++) {
+                uint32_t k = src[i].key;
+                cnt0[k & 1023u]++;
+                cnt1[(k >> 10) & 1023u]++;
+            }
+        }
+        uint32_t rsum = 0u;
+        for (uint32_t i = 0u; i < 1024u; i++) { uint32_t v = cnt0[i]; cnt0[i] = rsum; rsum += v; }
+        for (int c = 0; c < nth; c++) {
+            const MtHitVec (*c_sb)[144] = (const MtHitVec (*)[144])mt->csr_outbox[c];
+            const CliPackedHit * restrict src = c_sb[sb][part_id].data;
+            const uint32_t cl = c_sb[sb][part_id].len;
+            for (uint32_t i = 0u; i < cl; i++) {
+                CliPackedHit h = src[i];
+                hb[cnt0[h.key & 1023u]++] = h;
+            }
+        }
+        if (cnt1[(hb[0].key >> 10) & 1023u] == n_in) {
+            sub_sorted = hb;
+        } else {
+            rsum = 0u;
+            for (uint32_t i = 0u; i < 1024u; i++) { uint32_t v = cnt1[i]; cnt1[i] = rsum; rsum += v; }
+            for (uint32_t i = 0u; i < n_in; i++) {
+                CliPackedHit h = hb[i];
+                ha[cnt1[(h.key >> 10) & 1023u]++] = h;
+            }
+            sub_sorted = ha;
+        }
+    } else {
+        uint32_t w_off = 0u;
+        for (int c = 0; c < nth; c++) {
+            const MtHitVec (*c_sb)[144] = (const MtHitVec (*)[144])mt->csr_outbox[c];
+            uint32_t cl = c_sb[sb][part_id].len;
+            if (cl > 0u) {
+                memcpy(ha + w_off, c_sb[sb][part_id].data, (size_t)cl * sizeof(CliPackedHit));
+                w_off += cl;
+            }
+        }
+        sub_sorted = cli_radix_sort_hits(ha, hb, n_in, max_key_sb);
+    }
+
+    uint32_t cur_h = 0u;
+    while (cur_h < n_in) {
+        uint32_t nc;
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+        if (__builtin_expect(!job->has_sentinel && ctx->xdrop8_safe == 2 && (n_in - cur_h) >= 16u, 1)) {
+            nc = cli_run_xdrop_batch_b16l_avx512(
+                ctx->diag_tab, sub_sorted, n_in, &cur_h, t_cls, q_cls,
+                job->ep, seed_len, job->hp->xDrop, job->hp->hspThreshold.s, ctx->max_sub,
+                ctx->msub64, ctx->msub8, t_len, q_len, sb_p2_base, local_cand);
+        } else
+#endif
+        {
+            nc = cli_run_xdrop_batch_leaf(
+                ctx->diag_tab, job->ep, seed_len,
+                job->hp->xDrop, job->hp->hspThreshold.s, ctx->max_sub, ctx->xdrop8_safe, job->has_sentinel,
+                ctx->msub64, ctx->msub8, job->hp->scoring->sub,
+                t_v, t_cls, t_len, q_v, q_cls, q_len, sb_p2_base,
+                sub_sorted, n_in, &cur_h, local_cand);
+        }
+        for (uint32_t m = 0u; m < nc; m++) {
+            CliHspCand hc = local_cand[m];
+            uint32_t hp1, hp2, hln;
+            score hsim;
+            if (cli_eval_hsp_candidate(t_v, q_v, hc.pos1, hc.pos2,
+                                       (int32_t)hc.pos1 - (int32_t)hc.pos2,
+                                       hc.stop_l_pos, hc.stop_r_pos,
+                                       job->hp, &hp1, &hp2, &hln, &hsim)) {
+                uint32_t rk = sub_sorted[hc.hit_idx].key;
+                uint64_t ord = ((uint64_t)((sb_p2_base + (rk >> 4)) - tile_p2_base) << 36) |
+                               ((uint64_t)(rk & 15u) << 32) | (uint64_t)(0xFFFFFFFFu - hc.pos1);
+                p2_hspvec_push(my_hsps, ord, hp1, hp2, hln, hsim);
+            }
+        }
+    }
+}
+
+static __attribute__((hot, noinline)) void p2_csr_mt_worker(int tid, int nth, void *varg) {
     const P2CsrMtJobArg *job = (const P2CsrMtJobArg *)varg;
     FastCliEngine *ctx       = job->ctx;
     MtCsrShared *sh          = job->sh;
     P2MtState *mt            = job->mt;
+
+    const char *s2_b16_e  = getenv("RC_P2_S2_B16L");
+    const char *w_env1    = getenv("RC_P2_CSR_W");
+    const char *w_env2    = getenv("RC_P2_W");
+    const int use_s2_b16l = (s2_b16_e && s2_b16_e[0]) ? (s2_b16_e[0] != '0')
+                                                      : !((w_env1 && w_env1[0]) || (w_env2 && w_env2[0]));
 
     const uint32_t seed_len   = ctx->seed_len;
     const uint32_t ag_bits    = ctx->ag_bits;
@@ -3201,13 +3462,16 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
     const uint32_t max_hd_cnt = (((8192u + n_parts - 1u) / n_parts) + 1u) << 3;
 
     const uint32_t need_gwords = max_hd_cnt * grid_words;
-    if (need_gwords > mt->w_priv_gcap[tid]) {
-        free(mt->w_priv_grid[tid]);
-        mt->w_priv_grid[tid] = (uint64_t *)cli_alloc64((size_t)need_gwords * sizeof(uint64_t));
-        mt->w_priv_gcap[tid] = need_gwords;
-    }
     uint64_t * restrict my_grid = mt->w_priv_grid[tid];
-    memset(my_grid, 0, (size_t)max_hd_cnt * grid_words * sizeof(uint64_t));
+    if (!use_s2_b16l) {
+        if (need_gwords > mt->w_priv_gcap[tid]) {
+            free(mt->w_priv_grid[tid]);
+            mt->w_priv_grid[tid] = (uint64_t *)cli_alloc64((size_t)need_gwords * sizeof(uint64_t));
+            mt->w_priv_gcap[tid] = need_gwords;
+        }
+        my_grid = mt->w_priv_grid[tid];
+        memset(my_grid, 0, (size_t)max_hd_cnt * grid_words * sizeof(uint64_t));
+    }
 
     const int use_flat_ag   = (ag_bits >= 6u && ag_bits <= 12u);
     const int use_brless_13 = use_flat_ag && (with_trans == 1u && ag_bits == 12u);
@@ -3235,6 +3499,7 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
         for (uint32_t sb = 0u; sb < n_sb; sb++) {
             for (uint32_t p = 0u; p < n_parts; p++) my_out_sb[sb][p].len = 0u;
         }
+        double _mp0 = (tid == 0 && g_cli_prof_on) ? cli_now_sec() : 0.0;
 
         uint32_t c_beg = st_beg + (uint32_t)(((uint64_t)(uint32_t)tid * span) / (uint64_t)(uint32_t)nth);
         uint32_t c_end = st_beg + (uint32_t)(((uint64_t)(uint32_t)(tid + 1) * span) / (uint64_t)(uint32_t)nth);
@@ -3349,9 +3614,6 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
                                 for (uint32_t p = 0u; p < np; p++) {
                                     _mm_prefetch((const char *)(parr + pr[p + 2u].b), _MM_HINT_T0);
                                     uint32_t _b = pr[p].b, _e = pr[p].e, _kr = pr[p].kr;
-#if defined(__GNUC__) && !defined(__clang__)
-                                    #pragma GCC unroll 1
-#endif
                                     for (uint32_t _x = _b; _x < _e; _x++) {
                                         uint32_t _p1 = parr[_x];
                                         uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
@@ -3377,9 +3639,6 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
                                 CliPackedHit (*wc_sb)[8] = my_wc->slot[_sb_ix];
                                 uint8_t *wc_cnt          = my_wc->cnt[_sb_ix];
                                 uint32_t r0b = ag_off[_qag], r0e = ag_off[_qag + 1u];
-#if defined(__GNUC__) && !defined(__clang__)
-                                #pragma GCC unroll 1
-#endif
                                 for (uint32_t _x = r0b; _x < r0e; _x++) {
                                     uint32_t _p1 = parr[_x];
                                     uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
@@ -3391,9 +3650,6 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
                                         uint32_t _sl = _qag ^ (uint32_t)r2b[_r];
                                         uint32_t rtb = ag_off[_sl], rte = ag_off[_sl + 1u];
                                         uint32_t _kr = _kbase | (_r + 1u);
-#if defined(__GNUC__) && !defined(__clang__)
-                                        #pragma GCC unroll 1
-#endif
                                         for (uint32_t _x = rtb; _x < rte; _x++) {
                                             uint32_t _p1 = parr[_x];
                                             uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
@@ -3423,9 +3679,6 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
                                 if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) {
                                     uint32_t _g = cli_csr_gid(bm, rnk, _k0);
                                     uint32_t _b = coff[_g], _e = coff[_g + 1u];
-#if defined(__GNUC__) && !defined(__clang__)
-                                    #pragma GCC unroll 1
-#endif
                                     for (uint32_t _x = _b; _x < _e; _x++) {
                                         uint32_t _p1 = parr[_x];
                                         uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
@@ -3440,9 +3693,6 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
                                             uint32_t _g  = cli_csr_gid(bm, rnk, _kt);
                                             uint32_t _b  = coff[_g], _e = coff[_g + 1u];
                                             uint32_t _kr = _kbase | (_r + 1u);
-        #if defined(__GNUC__) && !defined(__clang__)
-                                    #pragma GCC unroll 1
-#endif
                                     for (uint32_t _x = _b; _x < _e; _x++) {
                                                 uint32_t _p1 = parr[_x];
                                                 uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
@@ -3501,10 +3751,7 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
                                 for (uint32_t p = 0u; p < np; p++) {
                                     _mm_prefetch((const char *)(parr + pr[p + 2u].b), _MM_HINT_T0);
                                     uint32_t _b = pr[p].b, _e = pr[p].e, _kr = pr[p].kr;
-                                    uint32_t _s = cli_csr_first_lt(parr, _b, _e, _lim1);
-#if defined(__GNUC__) && !defined(__clang__)
-                                    #pragma GCC unroll 1
-#endif
+                                    uint32_t _s = p2_csr_first_lt(parr, _b, _e, _lim1);
                                     for (uint32_t _x = _s; _x < _e; _x++) {
                                         uint32_t _p1 = parr[_x];
                                         uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
@@ -3532,10 +3779,7 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
                                 uint32_t _lim1   = cli_self_lim1(_p2, self_mode, opp_sum, seed_len, q_sp, &part_ix);
                                 uint32_t r0b = ag_off[_qag], r0e = ag_off[_qag + 1u];
                                 if (r0b < r0e) {
-                                    uint32_t _s = cli_csr_first_lt(parr, r0b, r0e, _lim1);
-#if defined(__GNUC__) && !defined(__clang__)
-                                    #pragma GCC unroll 1
-#endif
+                                    uint32_t _s = p2_csr_first_lt(parr, r0b, r0e, _lim1);
                                     for (uint32_t _x = _s; _x < r0e; _x++) {
                                         uint32_t _p1 = parr[_x];
                                         uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
@@ -3548,11 +3792,8 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
                                         uint32_t _sl = _qag ^ (uint32_t)r2b[_r];
                                         uint32_t rtb = ag_off[_sl], rte = ag_off[_sl + 1u];
                                         if (rtb < rte) {
-                                            uint32_t _s  = cli_csr_first_lt(parr, rtb, rte, _lim1);
+                                            uint32_t _s  = p2_csr_first_lt(parr, rtb, rte, _lim1);
                                             uint32_t _kr = _kbase | (_r + 1u);
-#if defined(__GNUC__) && !defined(__clang__)
-                                            #pragma GCC unroll 1
-#endif
                                             for (uint32_t _x = _s; _x < rte; _x++) {
                                                 uint32_t _p1 = parr[_x];
                                                 uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
@@ -3584,10 +3825,7 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
                                 if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) {
                                     uint32_t _g = cli_csr_gid(bm, rnk, _k0);
                                     uint32_t _b = coff[_g], _e = coff[_g + 1u];
-                                    uint32_t _s = cli_csr_first_lt(parr, _b, _e, _lim1);
-#if defined(__GNUC__) && !defined(__clang__)
-                                    #pragma GCC unroll 1
-#endif
+                                    uint32_t _s = p2_csr_first_lt(parr, _b, _e, _lim1);
                                     for (uint32_t _x = _s; _x < _e; _x++) {
                                         uint32_t _p1 = parr[_x];
                                         uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
@@ -3601,11 +3839,8 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
                                         if ((bm[_kt >> 6] >> (_kt & 63u)) & 1ULL) {
                                             uint32_t _g  = cli_csr_gid(bm, rnk, _kt);
                                             uint32_t _b  = coff[_g], _e = coff[_g + 1u];
-                                            uint32_t _s  = cli_csr_first_lt(parr, _b, _e, _lim1);
+                                            uint32_t _s  = p2_csr_first_lt(parr, _b, _e, _lim1);
                                             uint32_t _kr = _kbase | (_r + 1u);
-        #if defined(__GNUC__) && !defined(__clang__)
-                                    #pragma GCC unroll 1
-#endif
                                     for (uint32_t _x = _s; _x < _e; _x++) {
                                                 uint32_t _p1 = parr[_x];
                                                 uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK;
@@ -3631,6 +3866,8 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
         }
 
         cli_spin_barrier_wait(&mt->bar);
+        double _mp1 = (tid == 0 && g_cli_prof_on) ? cli_now_sec() : 0.0;
+        if (tid == 0 && g_cli_prof_on) g_prof_mtp1_s += (_mp1 - _mp0);
 
         if (job->use_lpt) {
             if (tid == 0) {
@@ -3708,6 +3945,11 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
                 bctx.w_size     = w_size;
                 bctx.n_bins     = n_bins;
 
+                if (use_s2_b16l) {
+                    p2_csr_stage2_b16l(job, tid, nth, part_id, sb, n_in, p2_base, sb_p2_base, sb_qs_end, my_hsps);
+                    continue;
+                }
+
                 if (n_tg <= 1u) {
                     for (int c = 0; c < nth; c++) {
                         const MtHitVec (*c_sb)[144] = (const MtHitVec (*)[144])mt->csr_outbox[c];
@@ -3776,7 +4018,6 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
                             tg_hits[tg_cur[h.pos1 >> tg_shift]++] = h;
                         }
                     }
-
                     for (int32_t tg = (int32_t)n_tg - 1; tg >= 0; tg--) {
                         uint32_t ib = tg_off[tg];
                         uint32_t ie = tg_off[tg + 1];
@@ -3959,6 +4200,10 @@ static __attribute__((hot, noinline)) P2_NO_PGO_UNROLL void p2_csr_mt_worker(int
             }
         }
         cli_spin_barrier_wait(&mt->bar);
+        if (tid == 0 && g_cli_prof_on) {
+            double _mp2 = cli_now_sec();
+            g_prof_mtp2_s += (_mp2 - _mp1);
+        }
 
         st_beg = st_end;
     }
@@ -3993,7 +4238,15 @@ static void p2_search_csr_mt(
     uint32_t l3_tile_bp = cli_get_l3_tile_bases(t_len);
     uint32_t tg_shift   = 19u;
     uint32_t n_tg       = 1u;
-    if (l3_tile_bp > 0u && t_len > l3_tile_bp) {
+    const char *tg_e    = getenv("RC_P2_TG_SHIFT");
+    if (tg_e && tg_e[0]) {
+        int ts = atoi(tg_e);
+        if (ts >= 17 && ts <= 26) {
+            tg_shift = (uint32_t)ts;
+            while (tg_shift < 30u && (t_len >> tg_shift) >= 64u) tg_shift++;
+            n_tg = ((t_len - 1u) >> tg_shift) + 1u;
+        }
+    } else if (l3_tile_bp > 0u && t_len > l3_tile_bp) {
         while (tg_shift < 30u && (t_len >> tg_shift) >= 64u) tg_shift++;
         n_tg = ((t_len - 1u) >> tg_shift) + 1u;
     }
@@ -4001,7 +4254,14 @@ static void p2_search_csr_mt(
     cli_reset_diag_hash(ctx);
     MtCsrShared *sh = cli_ensure_mt_pool(ctx, nth);
     P2MtState   *mt = p2_ensure_mt_state(ctx, nth);
-    memset(mt->part_drop_ub, 0, CLI_DIAG_HASH_SIZE * sizeof(uint32_t));
+    const char *s2_b16_e = getenv("RC_P2_S2_B16L");
+    const char *w_env1   = getenv("RC_P2_CSR_W");
+    const char *w_env2   = getenv("RC_P2_W");
+    const int use_s2_b16l = (s2_b16_e && s2_b16_e[0]) ? (s2_b16_e[0] != '0')
+                                                      : !((w_env1 && w_env1[0]) || (w_env2 && w_env2[0]));
+    if (!use_s2_b16l) {
+        memset(mt->part_drop_ub, 0, CLI_DIAG_HASH_SIZE * sizeof(uint32_t));
+    }
     cli_spin_barrier_init(&mt->bar, (uint32_t)nth);
 
     P2CsrMtJobArg job;
