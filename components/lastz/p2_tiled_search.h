@@ -3160,9 +3160,15 @@ static inline uint32_t p2_cfg_csr_parts(int nth) {
     if (nth <= 1) return 64u;
     uint32_t t = (uint32_t)nth;
     if (t <= 16u && (128u % t) == 0u) return 128u;
-    uint32_t np = t * 2u;
-    while (np < 72u) np += t;
+    uint32_t np;
+    if (t <= 72u) {
+        np = t * 2u;
+        while (np < 72u) np += t;
+    } else {
+        np = t;
+    }
     if (np > 144u) np = 144u;
+    if (np < 1u) np = 1u;
     return np;
 }
 

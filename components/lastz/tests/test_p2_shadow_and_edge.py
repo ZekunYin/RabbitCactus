@@ -212,6 +212,17 @@ def main():
         verify_case("05_mt_long_query_paf", [f"{t5}[multiple]", str(q5)] + std_paf, thread_list=(1, 4, 12))
         verify_case("05_mt_long_self_paf", [str(t5), "--self"] + std_paf, thread_list=(1, 4, 12))
 
+        # Case 6: High thread counts (-t 73, 144, 160) on p2_search_csr_mt (q_len >= 65536, n_t_seeds >= 4096)
+        # Exercises BOTH default Stage-2 b16l (no RC_P2_W override) and L3 shadow across 73..160 threads.
+        ref5 = run_lz([f"{t5}[multiple]", str(q5)] + std_paf, {"RC_LASTZ_FORCE_STOCK_REF": "1"})
+        ref5_sha = sha256_bytes(ref5)
+        for th in (73, 144, 160):
+            p2_out = run_lz([f"{t5}[multiple]", str(q5)] + std_paf + ["-t", str(th)], {"RC_P2_ENABLE": "1"})
+            assert sha256_bytes(p2_out) == ref5_sha, f"[06_high_threads_csr_mt] P2 direct mismatch at -t {th}"
+            sh_out = run_lz([f"{t5}[multiple]", str(q5)] + std_paf + ["-t", str(th)], {"RC_P2_SHADOW": "1"})
+            assert sha256_bytes(sh_out) == ref5_sha, f"[06_high_threads_csr_mt] L3 shadow mismatch at -t {th}"
+        print(f"  [PASS] 06_high_threads_csr_mt_73_144_160: default b16l + L3 shadow at -t (73, 144, 160) 0 diffs ({len(ref5)} B)", flush=True)
+
         print("=== ALL P2 L3 SHADOW & EDGE-CASE TESTS PASSED (0 DIFFS) ===")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
