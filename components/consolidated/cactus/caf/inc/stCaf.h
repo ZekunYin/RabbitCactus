@@ -145,6 +145,19 @@ stCactusGraph *stCaf_getCactusGraphForThreadSet(Flower *flower, stPinchThreadSet
  */
 void stCaf_destructCactusGraph(stCactusGraph *cactusGraph, stPinchThreadSet *threadSet);
 
+typedef struct _stCafComponentGraphs {
+    int64_t nComps;
+    stCactusGraph **graphs;
+    stCactusNode **startNodes;
+    stPinchComponent *deadEnds;
+} stCafComponentGraphs;
+
+stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchThreadSet *threadSet,
+        bool attachEndsInFlower, int64_t minLengthForChromosome, double proportionOfUnalignedBasesForNewChromosome,
+        bool breakChainsAtReverseTandems, int64_t maximumMedianSpacingBetweenLinkedEnds);
+
+void stCaf_destructComponentCactusGraphs(stCafComponentGraphs *cg);
+
 ///////////////////////////////////////////////////////////////////////////
 // Finishing: Converting a pinch graph into the flower hierarchy
 ///////////////////////////////////////////////////////////////////////////
@@ -306,5 +319,7 @@ Event *stCaf_getEvent(stPinchSegment *segment, Flower *flower);
  * the thread set was built some other way.
  */
 Cap *stCaf_getThreadCap(stPinchSegment *segment, Flower *flower);
+
+void stCaf_setLeaseRefreshHook(void (*hook)(void));
 
 #endif /* STCAF_H_ */

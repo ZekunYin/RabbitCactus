@@ -1428,9 +1428,24 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     }
 
     std::vector<int> allNodePhysCpus;
+    std::vector<int> allNodeSmtCpus;
+    int totPhysAvail = 0;
     for (const auto &sk : sockets) {
+        totPhysAvail += std::max(1, sk.numThreads);
         allNodePhysCpus.insert(allNodePhysCpus.end(), sk.cpus.begin(), sk.cpus.end());
+        const auto &svec = !sk.smtCpus.empty() ? sk.smtCpus : sk.cpus;
+        allNodeSmtCpus.insert(allNodeSmtCpus.end(), svec.begin(), svec.end());
     }
+    const char *smtBarEnv = std::getenv("RC_BAR_SMT");
+    const bool smtPolicy = smtBarEnv ? (std::atoi(smtBarEnv) != 0) : true;
+    const bool allowFullSmtBar = smtPolicy &&
+                                 (opts.consCores <= 0 || consCores >= totPhysAvail) &&
+                                 (static_cast<int>(allNodeSmtCpus.size()) > totPhysAvail);
+    const int physConsCores  = std::max(1, std::min(consCores, totPhysAvail));
+    const int fullBarThreads = allowFullSmtBar
+                                   ? std::max(consCores, static_cast<int>(allNodeSmtCpus.size()))
+                                   : physConsCores;
+    const std::vector<int> &fullBarCpus = allowFullSmtBar ? allNodeSmtCpus : allNodePhysCpus;
 
     auto logProgress = [&](const std::string &msg) {
         const double el = nowSec() - tStart;
@@ -1555,11 +1570,14 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         uint64_t estHits = 0;
     };
 
-    /* Compute bottom-up tree height of each ancestor subproblem (0 = leaf-only ingroups)
-     * so critical early ancestors & their trimIngroups stages always preempt higher-tree pre-alignments! */
+    /* Compute bottom-up tree height (0 = leaf-only ingroups) AND top-down critical-path remaining depth
+     * (`ancDistToRoot`, largest = longest spine to root) so critical-spine ancestors and their
+     * dependencies always preempt non-critical branches! */
     std::vector<size_t> ancTreeHeight(nAnc, 0);
+    std::vector<size_t> ancDistToRoot(nAnc, 0);
     {
         std::unordered_map<std::string, size_t> eventHeight;
+        std::unordered_map<std::string, size_t> eventToAncIdx;
         for (size_t ai = 0; ai < nAnc; ++ai) {
             const auto &sp = plan.subproblemsPostOrder[ai];
             size_t h = 0;
@@ -1571,6 +1589,17 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             }
             ancTreeHeight[ai] = h;
             eventHeight[sp.eventName] = h;
+            eventToAncIdx[sp.eventName] = ai;
+        }
+        for (size_t ai = nAnc; ai > 0; ) {
+            --ai;
+            const auto &sp = plan.subproblemsPostOrder[ai];
+            for (const auto &ig : sp.ingroups) {
+                auto it = eventToAncIdx.find(ig);
+                if (it != eventToAncIdx.end()) {
+                    ancDistToRoot[it->second] = std::max(ancDistToRoot[it->second], ancDistToRoot[ai] + 1u);
+                }
+            }
         }
     }
 
@@ -1580,6 +1609,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         size_t                           chunkAIdx = 0;
         std::vector<std::string>         lzArgs;
         size_t                           minTreeHeight = 0;
+        size_t                           maxDistToRoot = 0;
         size_t                           minAncIdx = 0;
         uint64_t                         totalEstHits = 0;
         std::vector<ChunkJob>            jobs;
@@ -1619,9 +1649,11 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     auto sortAlignQueueLocked = [&]() {
         std::sort(alignQueue.begin(), alignQueue.end(), [](const TargetBatchGroup &x, const TargetBatchGroup &y) {
             /* Ascending priority so alignQueue.back() pops:
-             *   1. Smallest minTreeHeight (bottom-level leaf ancestors & their trimIngroups waves first!)
-             *   2. Smallest minAncIdx (completes an ancestor early to overlap consolidated behind lastz!)
-             *   3. Largest totalEstHits (LPT straggler elimination within that ancestor!) */
+             *   1. Largest maxDistToRoot (critical-spine ancestors & dependencies first!)
+             *   2. Smallest minTreeHeight (bottom-level dependencies within equal remaining depth!)
+             *   3. Smallest minAncIdx
+             *   4. Largest totalEstHits (LPT straggler elimination!) */
+            if (x.maxDistToRoot != y.maxDistToRoot) return x.maxDistToRoot < y.maxDistToRoot;
             if (x.minTreeHeight != y.minTreeHeight) return x.minTreeHeight > y.minTreeHeight;
             if (x.minAncIdx != y.minAncIdx) return x.minAncIdx > y.minAncIdx;
             if (x.totalEstHits != y.totalEstHits) return x.totalEstHits < y.totalEstHits;
@@ -1745,8 +1777,19 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     }
                 }
                 if (allOgDone) {
-                    st.consQueued = true;
-                    newlyReadyAncs.push_back(ai);
+                    bool allSeqsReady = true;
+                    for (const auto &ig : sp.ingroups) {
+                        if (!snapReadyFasta.count(ig)) { allSeqsReady = false; break; }
+                    }
+                    if (allSeqsReady) {
+                        for (const auto &og : sp.outgroups) {
+                            if (!snapReadyFasta.count(og)) { allSeqsReady = false; break; }
+                        }
+                    }
+                    if (allSeqsReady) {
+                        st.consQueued = true;
+                        newlyReadyAncs.push_back(ai);
+                    }
                 }
             }
         }
@@ -1852,6 +1895,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 for (auto &cj : jobs) {
                     const size_t cjAnc = cj.owner->ancIdx;
                     const size_t cjH   = ancTreeHeight[cjAnc];
+                    const size_t cjD   = ancDistToRoot[cjAnc];
                     std::string cacheKey = cj.genomeA->fastaPath + "#" + std::to_string(cj.chunkAIdx);
                     for (const auto &a : cj.lzArgs) {
                         cacheKey.push_back('\x1f');
@@ -1861,7 +1905,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     auto [it, ins] = gMap.emplace(grpKey, newGroups.size());
                     if (ins) {
                         newGroups.push_back(TargetBatchGroup{
-                            cacheKey, cj.genomeA, cj.chunkAIdx, cj.lzArgs, cjH, cjAnc, 0ULL, {}
+                            cacheKey, cj.genomeA, cj.chunkAIdx, cj.lzArgs, cjH, cjD, cjAnc, 0ULL, {}
                         });
                     }
                     auto &g = newGroups[it->second];
@@ -1907,9 +1951,9 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 if (bestIdx == newGroups.size()) break;
                 TargetBatchGroup orig = std::move(newGroups[bestIdx]);
                 TargetBatchGroup gA{orig.targetCacheKey, orig.genomeA, orig.chunkAIdx, orig.lzArgs,
-                                    orig.minTreeHeight, orig.minAncIdx, 0ULL, {}};
+                                    orig.minTreeHeight, orig.maxDistToRoot, orig.minAncIdx, 0ULL, {}};
                 TargetBatchGroup gB{orig.targetCacheKey, orig.genomeA, orig.chunkAIdx, orig.lzArgs,
-                                    orig.minTreeHeight, orig.minAncIdx, 0ULL, {}};
+                                    orig.minTreeHeight, orig.maxDistToRoot, orig.minAncIdx, 0ULL, {}};
                 for (size_t k = 0; k < orig.jobs.size(); ++k) {
                     if ((k & 1u) == 0u) {
                         gA.totalEstHits += orig.jobs[k].estHits;
@@ -1935,6 +1979,13 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 for (auto &g : newGroups) alignQueue.push_back(std::move(g));
                 if (!newGroups.empty()) sortAlignQueueLocked();
                 for (size_t ai : newlyReadyAncs) readyAncQueue.push_back(ai);
+                if (!newlyReadyAncs.empty() && readyAncQueue.size() > 1) {
+                    std::sort(readyAncQueue.begin(), readyAncQueue.end(), [&](size_t a, size_t b) {
+                        if (ancDistToRoot[a] != ancDistToRoot[b]) return ancDistToRoot[a] > ancDistToRoot[b];
+                        if (ancTreeHeight[a] != ancTreeHeight[b]) return ancTreeHeight[a] < ancTreeHeight[b];
+                        return a < b;
+                    });
+                }
                 dagCv.notify_all();
             }
         }
@@ -1959,9 +2010,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         bool        trimExhausted = false;
 
         if (!ow->isIngroupPair && config.trimIngroups) {
+            const int helperT = (totalCores >= 16) ? std::min(32, std::max(8, totalCores / 2)) : std::min(8, totalCores);
             mappedToOrig = combined;
             for (size_t d = 0; d < ow->ogStage && !mappedToOrig.empty(); ++d) {
-                mappedToOrig = dechunkQueryOnlyMem(mappedToOrig, std::min(8, totalCores));
+                mappedToOrig = dechunkQueryOnlyMem(mappedToOrig, helperT);
             }
             if (ow->ogStage + 1 < sp.outgroups.size()) {
                 const std::string &igName = sp.ingroups[ow->slotIdx];
@@ -1969,7 +2021,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 size_t subLen = 0;
                 int trc = rc_paffy_trim_ingroups_extract_mem(
                     combined.data(), combined.size(), ow->queryFasta.c_str(),
-                    config.trimMinSize, config.trimFlanking, std::min(16, totalCores),
+                    config.trimMinSize, config.trimFlanking, helperT,
                     &subBuf, &subLen);
                 if (trc != 0) {
                     std::free(subBuf);
@@ -2010,7 +2062,9 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             }
         }
 
-        const int midHelperThreads = std::max(1, std::min(8, totalCores / 4));
+        const int midHelperThreads = (totalCores >= 16)
+                                           ? std::min(32, std::max(4, totalCores / 2))
+                                           : std::max(1, std::min(8, totalCores / 2));
         discoverAndEnqueueLocked(midHelperThreads);
     };
 
@@ -2260,12 +2314,43 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         int32_t granted_threads = 0;
         int32_t num_cpus        = 0;
         int32_t cpus[256]       = {0};
+        int32_t post_threads    = 0;
+        int32_t post_num_cpus   = 0;
+        int32_t post_cpus[256]  = {0};
+    };
+
+    struct RcConsLiveLeaseWire {
+        uint32_t seq            = 0;
+        int32_t  caf_threads    = 0;
+        int32_t  caf_num_cpus   = 0;
+        int32_t  caf_cpus[256]  = {0};
+        int32_t  post_threads   = 0;
+        int32_t  post_num_cpus  = 0;
+        int32_t  post_cpus[256] = {0};
+    };
+
+    auto writeLiveLease = [](RcConsLiveLeaseWire *lw,
+                             int32_t cafT, const std::vector<int> &cafCpus,
+                             int32_t postT, const std::vector<int> &postCpus) {
+        if (!lw) return;
+        uint32_t s = __atomic_load_n(&lw->seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&lw->seq, s + 1u, __ATOMIC_RELEASE);
+        lw->caf_threads = cafT;
+        const int nc = std::min<int>(256, static_cast<int>(cafCpus.size()));
+        lw->caf_num_cpus = nc;
+        for (int i = 0; i < nc; ++i) lw->caf_cpus[i] = cafCpus[static_cast<size_t>(i)];
+        lw->post_threads = postT;
+        const int np = std::min<int>(256, static_cast<int>(postCpus.size()));
+        lw->post_num_cpus = np;
+        for (int i = 0; i < np; ++i) lw->post_cpus[i] = postCpus[static_cast<size_t>(i)];
+        __atomic_store_n(&lw->seq, s + 2u, __ATOMIC_RELEASE);
     };
 
     auto buildOneAncestorFn = [&](size_t ai,
                                   const CpuSocketInfo &slot,
                                   int targetPhysSock,
                                   bool pinnedSocket,
+                                  bool isFullNode,
                                   bool deferredBarLease,
                                   bool &outAcquiredSock,
                                   bool &outAcquiredFullNode) -> double {
@@ -2543,7 +2628,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             consCmd.push_back(conPaf.string());
         }
 
-        if (deferredBarLease) {
+        const bool useHandshake = deferredBarLease || (isFullNode && allowFullSmtBar);
+        if (useHandshake) {
             int notifyPipe[2] = {-1, -1};
             int ackPipe[2]    = {-1, -1};
             if (::pipe2(notifyPipe, O_CLOEXEC) != 0) throw std::runtime_error("pipe2(notifyPipe) failed");
@@ -2558,32 +2644,131 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             };
             std::vector<int> passFds = {notifyPipe[1], ackPipe[0]};
 
+            /* Shared live lease page so elastic CAF scales immediately when LASTZ drains */
+            int leaseFd = -1;
+            RcConsLiveLeaseWire *leasePtr = nullptr;
+            {
+                fs::path lp = ancDir / ".rc_live_lease";
+                leaseFd = ::open(lp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+                if (leaseFd >= 0) {
+                    (void)::unlink(lp.c_str());
+                    if (::ftruncate(leaseFd, 4096) == 0) {
+                        void *mp = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, leaseFd, 0);
+                        if (mp != MAP_FAILED) {
+                            leasePtr = static_cast<RcConsLiveLeaseWire *>(mp);
+                            std::memset(leasePtr, 0, sizeof(*leasePtr));
+                            writeLiveLease(leasePtr, initConsThreads, slot.cpus, 0, {});
+                            consEnv.emplace_back("RC_CONS_LEASE_FD", std::to_string(leaseFd));
+                            passFds.push_back(leaseFd);
+                        } else {
+                            ::close(leaseFd);
+                            leaseFd = -1;
+                        }
+                    } else {
+                        ::close(leaseFd);
+                        leaseFd = -1;
+                    }
+                }
+            }
+
+            bool leaseStop = false;
+            std::thread leaseWatcher;
+            if (leasePtr != nullptr && deferredBarLease) {
+                leaseWatcher = std::thread([&]() {
+                    std::unique_lock<std::mutex> lk(dagMtx);
+                    while (!leaseStop) {
+                        bool upgradedToFull = false;
+                        bool upgradedToSock = false;
+                        if (!outAcquiredFullNode &&
+                            alignQueue.empty() && inFlightAlignCount == 0 &&
+                            inFlightConsCount == 1 && readyAncQueue.empty() &&
+                            !fullNodeAlignBusy && !fullNodeConsBusy) {
+                            fullNodeConsBusy    = true;
+                            outAcquiredFullNode = true;
+                            upgradedToFull      = true;
+                            writeLiveLease(leasePtr, physConsCores, allNodePhysCpus,
+                                           physConsCores, allNodePhysCpus);
+                            dagCv.notify_all();
+                        } else if (!outAcquiredFullNode && !outAcquiredSock &&
+                                   targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks &&
+                                   alignQueue.empty() && !anyAlignBusyOnPhysSockLocked(static_cast<size_t>(targetPhysSock))) {
+                            const size_t tps = static_cast<size_t>(targetPhysSock);
+                            physSockConsReserved[tps] = true;
+                            outAcquiredSock           = true;
+                            upgradedToSock            = true;
+                            writeLiveLease(leasePtr, std::max(1, slot.numThreads), slot.cpus,
+                                           std::max(1, slot.numThreads), slot.cpus);
+                            dagCv.notify_all();
+                        }
+                        if (upgradedToFull || upgradedToSock) {
+                            std::lock_guard<std::mutex> llk(logMutex);
+                            logProgress("Elastic CAF live lease upgrade for " + sp.eventName + ": " +
+                                        (upgradedToFull
+                                             ? ("expanded to full node (" + std::to_string(physConsCores) + "C)")
+                                             : ("expanded to socket " + std::to_string(targetPhysSock) + " (" +
+                                                std::to_string(std::max(1, slot.numThreads)) + "C)")));
+                        }
+                        if (outAcquiredFullNode) break;
+                        dagCv.wait(lk, [&]() {
+                            if (leaseStop) return true;
+                            if (!outAcquiredFullNode &&
+                                alignQueue.empty() && inFlightAlignCount == 0 &&
+                                inFlightConsCount == 1 && readyAncQueue.empty() &&
+                                !fullNodeAlignBusy && !fullNodeConsBusy) {
+                                return true;
+                            }
+                            if (!outAcquiredFullNode && !outAcquiredSock &&
+                                targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks &&
+                                alignQueue.empty() && !anyAlignBusyOnPhysSockLocked(static_cast<size_t>(targetPhysSock))) {
+                                return true;
+                            }
+                            return false;
+                        });
+                    }
+                });
+            }
+
             std::thread barLeaseWaiter([&, rfd = notifyPipe[0], wfd = ackPipe[1]]() {
                 uint8_t tag = 0;
                 if (readPipeExact(rfd, &tag, 1) && tag == static_cast<uint8_t>('B')) {
                     RcConsBarGrantWire grant{};
                     int grantedT = std::max(1, slot.numThreads);
                     bool upgradedFull = false;
+                    bool usedSmtBar   = false;
                     {
                         std::unique_lock<std::mutex> lk(dagMtx);
-                        if (alignQueue.empty() && inFlightAlignCount == 0 &&
-                            inFlightConsCount == 1 && readyAncQueue.empty() &&
-                            !fullNodeAlignBusy && !fullNodeConsBusy) {
-                            /* LASTZ drained while CAF was running! Expand BAR + Reference to full-node 72 cores! */
-                            fullNodeConsBusy    = true;
-                            outAcquiredFullNode = true;
+                        if (isFullNode || outAcquiredFullNode ||
+                            (alignQueue.empty() && inFlightAlignCount == 0 &&
+                             inFlightConsCount == 1 && readyAncQueue.empty() &&
+                             !fullNodeAlignBusy && !fullNodeConsBusy)) {
+                            /* Full-node critical path BAR! Expand up to 144T SMT when unrestricted! */
+                            if (!isFullNode && !outAcquiredFullNode) {
+                                fullNodeConsBusy    = true;
+                                outAcquiredFullNode = true;
+                            }
                             upgradedFull        = true;
-                            grantedT            = std::max(1, consCores);
+                            usedSmtBar          = allowFullSmtBar;
+                            grantedT            = fullBarThreads;
                             grant.granted_threads = grantedT;
-                            const int ncp = std::min<int>(256, static_cast<int>(allNodePhysCpus.size()));
+                            const int ncp = std::min<int>(256, static_cast<int>(fullBarCpus.size()));
                             grant.num_cpus = ncp;
-                            for (int i = 0; i < ncp; ++i) grant.cpus[i] = allNodePhysCpus[static_cast<size_t>(i)];
+                            for (int i = 0; i < ncp; ++i) grant.cpus[i] = fullBarCpus[static_cast<size_t>(i)];
+                            if (usedSmtBar) {
+                                grant.post_threads = physConsCores;
+                                const int npp = std::min<int>(256, static_cast<int>(allNodePhysCpus.size()));
+                                grant.post_num_cpus = npp;
+                                for (int i = 0; i < npp; ++i) grant.post_cpus[i] = allNodePhysCpus[static_cast<size_t>(i)];
+                            }
+                            writeLiveLease(leasePtr, physConsCores, allNodePhysCpus,
+                                           physConsCores, allNodePhysCpus);
                         } else if (targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks) {
                             /* Preempt LASTZ on Socket `targetPhysSock` (~4-8s) while Socket 0 keeps aligning! */
                             const size_t tps = static_cast<size_t>(targetPhysSock);
-                            physSockConsReserved[tps] = true;
-                            outAcquiredSock           = true;
-                            dagCv.notify_all();
+                            if (!outAcquiredSock) {
+                                physSockConsReserved[tps] = true;
+                                outAcquiredSock           = true;
+                                dagCv.notify_all();
+                            }
                             dagCv.wait(lk, [&]() {
                                 return !fatalErr.empty() || !anyAlignBusyOnPhysSockLocked(tps);
                             });
@@ -2599,8 +2784,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     {
                         std::lock_guard<std::mutex> lk(logMutex);
                         logProgress("BAR phase lease for " + sp.eventName + ": granted " +
-                                    std::to_string(grantedT) + " cores" +
-                                    (upgradedFull ? " (expanded to full node!)" : ""));
+                                    std::to_string(grantedT) + (usedSmtBar ? " SMT threads" : " cores") +
+                                    (upgradedFull ? " (full node critical path!)" : ""));
                     }
                     (void)writePipeExact(wfd, &grant, sizeof(grant));
                 }
@@ -2608,13 +2793,23 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 ::close(wfd);
             });
 
+            std::exception_ptr subEx;
             try {
                 runSubprocess(consCmd, ancDir.string(), consEnv, nullptr, "", false, true, pinPtr, &passFds);
             } catch (...) {
-                barLeaseWaiter.join();
-                throw;
+                subEx = std::current_exception();
             }
+            {
+                std::lock_guard<std::mutex> lk(dagMtx);
+                leaseStop = true;
+                dagCv.notify_all();
+            }
+            if (leaseWatcher.joinable()) leaseWatcher.join();
             barLeaseWaiter.join();
+            if (leasePtr != nullptr) {
+                ::munmap(leasePtr, 4096);
+            }
+            if (subEx) std::rethrow_exception(subEx);
         } else {
             runSubprocess(consCmd, ancDir.string(), {}, nullptr, "", false, true, pinPtr);
         }
@@ -2649,11 +2844,12 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
 
                     /* Prefer a queued batch matching this socket's warm NUMA target index within the active tree height! */
                     size_t pickIdx = alignQueue.size() - 1u;
+                    const size_t topD = alignQueue.back().maxDistToRoot;
                     const size_t topH = alignQueue.back().minTreeHeight;
                     if (!workerWarmTargetKey[s].empty()) {
                         for (size_t qi = alignQueue.size(); qi > 0; ) {
                             --qi;
-                            if (alignQueue[qi].minTreeHeight != topH) break;
+                            if (alignQueue[qi].maxDistToRoot != topD || alignQueue[qi].minTreeHeight != topH) break;
                             if (alignQueue[qi].targetCacheKey == workerWarmTargetKey[s]) {
                                 pickIdx = qi;
                                 break;
@@ -2739,6 +2935,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 elapsed = buildOneAncestorFn(
                     ai, slot, assignedPhysSock,
                     assignedPhysSock >= 0 && !isFullNode,
+                    isFullNode,
                     deferredBarLease,
                     dynAcquiredSock, dynAcquiredFullNode);
                 ok = true;
@@ -2782,7 +2979,9 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     }
                     {
                         std::lock_guard<std::mutex> dlk(discoverMtx);
-                        const int midThreads = std::max(1, std::min(16, totalCores));
+                        const int midThreads = (totalCores >= 16)
+                                                   ? std::min(32, std::max(8, totalCores / 2))
+                                                   : std::max(1, std::min(16, totalCores));
                         discoverAndEnqueueLocked(midThreads);
                     }
                 } catch (const std::exception &e) {
@@ -2879,7 +3078,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                             readyAncQueue.pop_front();
                             CpuSocketInfo fullSlot{};
                             fullSlot.nodeId     = 0;
-                            fullSlot.numThreads = std::max(1, consCores);
+                            fullSlot.numThreads = physConsCores;
                             fullSlot.cpus       = allNodePhysCpus;
                             spawnAsyncAncestor(a0, fullSlot, -1, true, false);
                             launchedAny = true;

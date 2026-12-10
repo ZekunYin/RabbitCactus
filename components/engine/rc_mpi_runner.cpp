@@ -1799,7 +1799,18 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                 if (!sp.outgroups.empty() && !oc.exhausted && oc.nextOgIdx < sp.outgroups.size()) { allOg = false; break; }
                 if (oc.inFlight) { allOg = false; break; }
             }
-            if (allOg) readyAncIdxs.push_back(ai);
+            if (allOg) {
+                bool allSeqsReady = true;
+                for (const auto &ig : sp.ingroups) {
+                    if (!readyFasta.count(ig)) { allSeqsReady = false; break; }
+                }
+                if (allSeqsReady) {
+                    for (const auto &og : sp.outgroups) {
+                        if (!readyFasta.count(og)) { allSeqsReady = false; break; }
+                    }
+                }
+                if (allSeqsReady) readyAncIdxs.push_back(ai);
+            }
         }
 
         if (readyAncIdxs.empty()) {

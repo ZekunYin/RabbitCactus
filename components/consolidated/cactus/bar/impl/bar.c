@@ -513,35 +513,66 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
 
                 int64_t wLen = wEnd - wStart;
                 stHash **precomputed = st_calloc(wLen, sizeof(stHash *));
-                int64_t taskCap = 256;
+                int64_t *flowerTaskCounts = st_calloc(wLen, sizeof(int64_t));
+                int64_t *flowerTaskOffsets = st_malloc(wLen * sizeof(int64_t));
+                typedef struct {
+                    End *end;
+                    int64_t adjLen;
+                } LocalBarEndItem;
+                LocalBarEndItem **perFlowerItems = st_calloc(wLen, sizeof(LocalBarEndItem *));
                 int64_t nTasks = 0;
-                BarEndTask *endTasks = st_malloc(sizeof(BarEndTask) * taskCap);
-                BarEndSchedKey *sched = st_malloc(sizeof(BarEndSchedKey) * taskCap);
 
+#if defined(_OPENMP)
+                #pragma omp parallel for schedule(dynamic, 1) if(wLen >= 4 && omp_get_max_threads() > 1)
+#endif
                 for (int64_t p = 0; p < wLen; p++) {
                     int64_t j = largeOrder[wStart + p].idx;
                     Flower *flower = stList_get(flowers, j);
                     stSortedSet *endsToAlign = getEndsToAlignForBar(flower, maximumLength);
-                    Flower_EndIterator *endIt = flower_getEndIterator(flower);
-                    End *end;
-                    while ((end = flower_getNextEnd(endIt)) != NULL) {
-                        if (stSortedSet_search(endsToAlign, end) != NULL) {
-                            if (nTasks == taskCap) {
-                                taskCap *= 2;
-                                endTasks = st_realloc(endTasks, sizeof(BarEndTask) * taskCap);
-                                sched = st_realloc(sched, sizeof(BarEndSchedKey) * taskCap);
+                    int64_t cap = stSortedSet_size(endsToAlign);
+                    if (cap > 0) {
+                        LocalBarEndItem *items = st_malloc(sizeof(LocalBarEndItem) * (size_t)cap);
+                        int64_t cnt = 0;
+                        Flower_EndIterator *endIt = flower_getEndIterator(flower);
+                        End *end;
+                        while ((end = flower_getNextEnd(endIt)) != NULL) {
+                            if (stSortedSet_search(endsToAlign, end) != NULL) {
+                                items[cnt].end = end;
+                                items[cnt].adjLen = getTotalAdjacencyLength(end);
+                                cnt++;
                             }
-                            endTasks[nTasks].flowerLocalIdx = p;
-                            endTasks[nTasks].end = end;
-                            endTasks[nTasks].alignment = NULL;
-                            sched[nTasks].adjLen = getTotalAdjacencyLength(end);
-                            sched[nTasks].idx = nTasks;
-                            nTasks++;
                         }
+                        flower_destructEndIterator(endIt);
+                        perFlowerItems[p] = items;
+                        flowerTaskCounts[p] = cnt;
                     }
-                    flower_destructEndIterator(endIt);
                     stSortedSet_destruct(endsToAlign);
                 }
+
+                for (int64_t p = 0; p < wLen; p++) {
+                    flowerTaskOffsets[p] = nTasks;
+                    nTasks += flowerTaskCounts[p];
+                }
+                BarEndTask *endTasks = nTasks > 0 ? st_malloc(sizeof(BarEndTask) * (size_t)nTasks) : NULL;
+                BarEndSchedKey *sched = nTasks > 0 ? st_malloc(sizeof(BarEndSchedKey) * (size_t)nTasks) : NULL;
+#if defined(_OPENMP)
+                #pragma omp parallel for schedule(dynamic, 16) if(nTasks >= 1024 && wLen >= 8 && omp_get_max_threads() > 1)
+#endif
+                for (int64_t p = 0; p < wLen; p++) {
+                    int64_t base = flowerTaskOffsets[p];
+                    int64_t cnt = flowerTaskCounts[p];
+                    LocalBarEndItem *items = perFlowerItems[p];
+                    for (int64_t k = 0; k < cnt; k++) {
+                        int64_t idx = base + k;
+                        endTasks[idx].flowerLocalIdx = p;
+                        endTasks[idx].end = items[k].end;
+                        endTasks[idx].alignment = NULL;
+                        sched[idx].adjLen = items[k].adjLen;
+                        sched[idx].idx = idx;
+                    }
+                    free(items);
+                }
+                free(perFlowerItems);
 
                 if (nTasks > 0) {
                     extern void cpecan_set_allow_inner_tasks(int allow);
@@ -669,15 +700,24 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
                         }
 #endif
                     }
-                    for (int64_t t = 0; t < nTasks; t++) {
-                        int64_t loc = endTasks[t].flowerLocalIdx;
-                        if (precomputed[loc] == NULL) {
-                            precomputed[loc] = stHash_construct2(NULL, (void(*)(void *)) stSortedSet_destruct);
+#if defined(_OPENMP)
+                    #pragma omp parallel for schedule(dynamic, 16) if(wLen >= 8 && nTasks >= 256 && omp_get_max_threads() > 1)
+#endif
+                    for (int64_t p = 0; p < wLen; p++) {
+                        int64_t cnt = flowerTaskCounts[p];
+                        if (cnt <= 0) continue;
+                        int64_t base = flowerTaskOffsets[p];
+                        stHash *h = stHash_construct2(NULL, (void(*)(void *)) stSortedSet_destruct);
+                        for (int64_t k = 0; k < cnt; k++) {
+                            int64_t t = base + k;
+                            stHash_insert(h, endTasks[t].end, endTasks[t].alignment);
                         }
-                        stHash_insert(precomputed[loc], endTasks[t].end, endTasks[t].alignment);
+                        precomputed[p] = h;
                     }
                 }
 
+                free(flowerTaskCounts);
+                free(flowerTaskOffsets);
                 free(endTasks);
                 free(sched);
 
@@ -699,17 +739,20 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
         }
     }
 
+    {
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic, 64)
+        int barChunk = (flowerNumber >= 20000) ? 32 : 4;
+#pragma omp parallel for schedule(dynamic, barChunk)
 #endif
-    for (int64_t j = 0; j < flowerNumber; j++) {
-        if (flowerDone[j]) {
-            continue;
+        for (int64_t j = 0; j < flowerNumber; j++) {
+            if (flowerDone[j]) {
+                continue;
+            }
+            Flower *flower = stList_get(flowers, j);
+            bar_finishOneFlower(&runCtx, j, flower,
+                                reportProgress ? flowerBaseLengths[j] : 0,
+                                NULL);
         }
-        Flower *flower = stList_get(flowers, j);
-        bar_finishOneFlower(&runCtx, j, flower,
-                            reportProgress ? flowerBaseLengths[j] : 0,
-                            NULL);
     }
 
     if (barCoordOutFd >= 0) {
