@@ -740,7 +740,7 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
     }
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic, 8)
+#pragma omp parallel for schedule(dynamic, 64)
 #endif
     for (int64_t j = 0; j < flowerNumber; j++) {
         if (flowerDone[j]) {
