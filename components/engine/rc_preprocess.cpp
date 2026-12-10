@@ -539,13 +539,9 @@ std::unordered_map<std::string, PreprocessedGenomeInfo> preprocessInputGenomes(
     if (allowForkParallel && nGenomes > 1) {
         const uint64_t availRam = queryMemAvailableBytesPp();
         const int ramCap = (availRam > 0) ? std::max<int>(1, static_cast<int>(availRam / (6500ULL << 20))) : 4;
-        if (effTotal >= 36) maxConcurrent = std::min({nGenomes, ramCap, std::max(4, effTotal / 7)});
+        if (effTotal >= 36) maxConcurrent = std::min({nGenomes, ramCap, std::max(4, effTotal / 8)});
         else if (effTotal >= 12) maxConcurrent = std::min({nGenomes, ramCap, std::max(2, effTotal / 4)});
         else if (effTotal >= 8) maxConcurrent = std::min({nGenomes, ramCap, 2});
-        if (maxConcurrent > 1 && nGenomes > maxConcurrent) {
-            const int waves = (nGenomes + maxConcurrent - 1) / maxConcurrent;
-            maxConcurrent = std::max(1, (nGenomes + waves - 1) / waves);
-        }
     }
     const int childThreads = std::max(1, effTotal / maxConcurrent);
 

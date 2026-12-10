@@ -1437,8 +1437,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         allNodeSmtCpus.insert(allNodeSmtCpus.end(), svec.begin(), svec.end());
     }
     const char *smtBarEnv = std::getenv("RC_BAR_SMT");
-    const bool smtPolicy = smtBarEnv ? (std::atoi(smtBarEnv) != 0)
-                                     : (sockets.size() == 1 && totPhysAvail <= 32);
+    const bool smtPolicy = smtBarEnv ? (std::atoi(smtBarEnv) != 0) : true;
     const bool allowFullSmtBar = smtPolicy &&
                                  (opts.consCores <= 0 || consCores >= totPhysAvail) &&
                                  (static_cast<int>(allNodeSmtCpus.size()) > totPhysAvail);
