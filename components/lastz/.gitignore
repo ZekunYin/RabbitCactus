@@ -12,6 +12,7 @@
 /bench_1core
 /alnfill_fast
 /fast_lastz
+/tests/test_p2_inproc_lib
 /dropin/
 
 # Local manuscript workspace mirror

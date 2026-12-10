@@ -1054,9 +1054,13 @@ typedef struct {
     uint32_t  b_rc_cap;
     u8       *b_qcls_arena;
     uint32_t  b_qcls_cap;
+    void     *p2_target;
+    void     *p2_mt;
 } FastCliEngine;
 
 static FastCliEngine g_cli = { 0 };
+static void p2_free_target_tiles(FastCliEngine *ctx);
+static void p2_free_mt_state(FastCliEngine *ctx);
 
 static inline uint32_t cli_next_pow2(uint32_t x) {
     if (x <= 1u) return 1u;
@@ -2525,6 +2529,8 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
     FastCliEngine *ctx = &g_cli;
     cli_ensure_init(ctx);
     cli_unmap_shm_target(ctx);
+    p2_free_target_tiles(ctx);
+    p2_free_mt_state(ctx);
 
     if (!parse_seed_masks_and_ranks(p->hitSeed,
                                     &ctx->mask_ry, &ctx->mask_ag,
@@ -8117,6 +8123,8 @@ static void cli_search_direct(
 #undef CLI_DIRECT_LIM1
 }
 
+#include "p2_tiled_search.h"
+
 static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *p, void *hitProcInfo) {
     FastCliEngine *ctx = &g_cli;
     if (!ctx->active || ctx->n_t_seeds == 0u) return;
@@ -8160,6 +8168,39 @@ static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *
                             (ctx->shm_hit ? 64 : 0);
     }
 
+    int p2_set = p2_mode_setting();
+    int p2_want_nth = fast_lastz_cli_get_threads();
+    if (p2_want_nth > CLI_MAX_THREADS) p2_want_nth = CLI_MAX_THREADS;
+    if (q_len > ctx->seed_len && (uint32_t)p2_want_nth > (q_len - ctx->seed_len + 1u) / 4096u) {
+        p2_want_nth = (int)((q_len - ctx->seed_len + 1u) / 4096u);
+    }
+    const int use_p2_shadow = p2_shadow_enabled() && !g_cli_stats_on &&
+                              (ctx->ry_bits <= 15u && ctx->ag_bits <= 15u);
+    const int p2_auto_ok = (ctx->use_csr && p2_want_nth > 1 && q_len >= 65536u &&
+                            t_len >= 65536u && t_cls != NULL && ctx->n_t_seeds >= 4096u);
+    const int use_p2_direct = !use_p2_shadow && !g_cli_stats_on &&
+                              (ctx->ry_bits <= 15u && ctx->ag_bits <= 15u) &&
+                              ((p2_set == 1) || (p2_set == 2 && p2_auto_ok));
+    if (use_p2_direct) {
+        if (p2_want_nth > 1 && (p2_set == 1 || q_len >= 65536u) && t_cls != NULL) {
+            p2_search_strand_mt(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp,
+                                p2_want_nth, self_mode, opp_sum, &query->partition, NULL);
+        } else {
+            p2_search_strand_st(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp,
+                                self_mode, opp_sum, &query->partition, NULL);
+        }
+        return;
+    }
+    P2HspVec p2_sh_ref = { NULL, 0u, 0u };
+    P2ShadowSink p2_sink = { &p2_sh_ref, hp, 1 };
+    hitprocinfo hp_shadow;
+    if (use_p2_shadow) {
+        hp_shadow = *hp;
+        hp_shadow.reporter     = p2_shadow_reporter_cb;
+        hp_shadow.reporterInfo = &p2_sink;
+        hp = &hp_shadow;
+    }
+
     // 1. Succinct CSR zero-sort streaming mode (all <=24-bit seeds on >= 128 kbp targets)
     if (ctx->use_csr) {
         int want_nth = fast_lastz_cli_get_threads();
@@ -8175,7 +8216,7 @@ static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *
             cli_search_csr_st_self(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp,
                                    self_mode, opp_sum, &query->partition);
         }
-        return;
+        goto strand_done_check_shadow;
     }
 
     // 2. Bounded-memory L1/L2 query-tiled RY-bucket join (for >24-bit heavy seeds like 14of22 or medium targets)
@@ -8187,7 +8228,7 @@ static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *
         if (want_nth > 1 && q_len >= 65536u && t_cls != NULL) {
             cli_search_mt(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp,
                           want_nth, 1, self_mode, opp_sum, &query->partition);
-            return;
+            goto strand_done_check_shadow;
         }
 
         cli_reset_diag_hash(ctx);
@@ -8259,12 +8300,27 @@ static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *
                 }
             }
         }
-        return;
+        goto strand_done_check_shadow;
     }
 
     // 3. Direct search for small windows (< 4096 target seeds or < 2048 bp query)
     cli_search_direct(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp,
                       self_mode, opp_sum, &query->partition);
+
+strand_done_check_shadow:
+    if (use_p2_shadow) {
+        P2HspVec p2_sh_got = { NULL, 0u, 0u };
+        if (p2_want_nth > 1 && q_len >= 65536u && t_cls != NULL) {
+            p2_search_strand_mt(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len,
+                                p2_sink.inner_hp, p2_want_nth, self_mode, opp_sum, &query->partition, &p2_sh_got);
+        } else {
+            p2_search_strand_st(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len,
+                                p2_sink.inner_hp, self_mode, opp_sum, &query->partition, &p2_sh_got);
+        }
+        p2_verify_shadow_hsps("strand", t_len, q_len, self_mode, &p2_sh_ref, &p2_sh_got);
+        free(p2_sh_got.data);
+        free(p2_sh_ref.data);
+    }
 }
 
 int fast_lastz_cli_can_batch_short_queries(const control *p, const seq *query) {
@@ -8485,7 +8541,46 @@ void fast_lastz_cli_presearch_short_batch(
     if (cat_len > ctx->seed_len && (uint32_t)want_nth > (cat_len - ctx->seed_len + 1u) / 4096u) {
         want_nth = (int)((cat_len - ctx->seed_len + 1u) / 4096u);
     }
-    if (want_nth > 1 && cat_len >= 16384u && t_cls != NULL) {
+    int p2_set = p2_mode_setting();
+    const int use_p2_shadow = p2_shadow_enabled() && !g_cli_stats_on &&
+                              (ctx->ry_bits <= 15u && ctx->ag_bits <= 15u);
+    const int p2_auto_ok = (ctx->use_csr && want_nth > 1 && cat_len >= 16384u &&
+                            target->len >= 65536u && t_cls != NULL && ctx->n_t_seeds >= 4096u);
+    const int use_p2_direct = !use_p2_shadow && !g_cli_stats_on &&
+                              (ctx->ry_bits <= 15u && ctx->ag_bits <= 15u) &&
+                              ((p2_set == 1) || (p2_set == 2 && p2_auto_ok));
+    if (use_p2_direct) {
+        if (want_nth > 1 && (p2_set == 1 || cat_len >= 16384u) && t_cls != NULL) {
+            p2_search_strand_mt(ctx, target->v, t_cls, target->len, q_cat, q_cat_cls, cat_len,
+                                &hp_wrap, want_nth, 0, 0, NULL, NULL);
+        } else {
+            p2_search_strand_st(ctx, target->v, t_cls, target->len, q_cat, q_cat_cls, cat_len,
+                                &hp_wrap, 0, 0, NULL, NULL);
+        }
+    } else if (use_p2_shadow) {
+        P2HspVec p2_sh_ref = { NULL, 0u, 0u };
+        P2ShadowSink p2_sink = { &p2_sh_ref, &hp_wrap, 1 };
+        hitprocinfo hp_shadow = hp_wrap;
+        hp_shadow.reporter     = p2_shadow_reporter_cb;
+        hp_shadow.reporterInfo = &p2_sink;
+        if (want_nth > 1 && cat_len >= 16384u && t_cls != NULL) {
+            cli_search_mt(ctx, target->v, t_cls, target->len, q_cat, q_cat_cls, cat_len,
+                          &hp_shadow, want_nth, 0, 0, 0, NULL);
+        } else {
+            cli_search_csr_st(ctx, target->v, t_cls, target->len, q_cat, q_cat_cls, cat_len, &hp_shadow);
+        }
+        P2HspVec p2_sh_got = { NULL, 0u, 0u };
+        if (want_nth > 1 && cat_len >= 16384u && t_cls != NULL) {
+            p2_search_strand_mt(ctx, target->v, t_cls, target->len, q_cat, q_cat_cls, cat_len,
+                                &hp_wrap, want_nth, 0, 0, NULL, &p2_sh_got);
+        } else {
+            p2_search_strand_st(ctx, target->v, t_cls, target->len, q_cat, q_cat_cls, cat_len,
+                                &hp_wrap, 0, 0, NULL, &p2_sh_got);
+        }
+        p2_verify_shadow_hsps("Q_cat", target->len, cat_len, 0, &p2_sh_ref, &p2_sh_got);
+        free(p2_sh_got.data);
+        free(p2_sh_ref.data);
+    } else if (want_nth > 1 && cat_len >= 16384u && t_cls != NULL) {
         cli_search_mt(ctx, target->v, t_cls, target->len, q_cat, q_cat_cls, cat_len,
                       &hp_wrap, want_nth, 0, 0, 0, NULL);
     } else {
@@ -8537,6 +8632,8 @@ void fast_lastz_cli_cleanup(void) {
     ctx->batch_active_slot = -1;
     cli_destroy_mt_pool(ctx);
     cli_unmap_shm_target(ctx);
+    p2_free_target_tiles(ctx);
+    p2_free_mt_state(ctx);
     if (tls_ge_tb) { free_traceback(tls_ge_tb); tls_ge_tb = NULL; tls_ge_tb_bytes = 0; }
     gapped_extend_tls_cleanup();
     if (ctx->b_rc_cap > 0u)     { free(ctx->b_rc_arena);   ctx->b_rc_arena   = NULL; ctx->b_rc_cap   = 0; }
