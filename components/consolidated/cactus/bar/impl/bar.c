@@ -739,17 +739,20 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
         }
     }
 
+    {
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic, 64)
+        int barChunk = (flowerNumber >= 20000) ? 32 : 4;
+#pragma omp parallel for schedule(dynamic, barChunk)
 #endif
-    for (int64_t j = 0; j < flowerNumber; j++) {
-        if (flowerDone[j]) {
-            continue;
+        for (int64_t j = 0; j < flowerNumber; j++) {
+            if (flowerDone[j]) {
+                continue;
+            }
+            Flower *flower = stList_get(flowers, j);
+            bar_finishOneFlower(&runCtx, j, flower,
+                                reportProgress ? flowerBaseLengths[j] : 0,
+                                NULL);
         }
-        Flower *flower = stList_get(flowers, j);
-        bar_finishOneFlower(&runCtx, j, flower,
-                            reportProgress ? flowerBaseLengths[j] : 0,
-                            NULL);
     }
 
     if (barCoordOutFd >= 0) {
