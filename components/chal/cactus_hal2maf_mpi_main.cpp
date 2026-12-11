@@ -174,7 +174,7 @@ int main(int argc, char **argv) {
         /* Share raw .chal bytes once per physical node via MPI_Win_allocate_shared, or open directly!
          * Note: ChalAlignment::open already uses parallel ZSTD decompression into compact arrays (~4 MB on pilot2),
          * and each rank only needs threadsPerRank OpenMP threads! */
-        ChalAlignment aln = ChalAlignment::open(halPath, /*loadAll=*/true, threadsPerRank);
+        ChalAlignment aln = ChalAlignment::open(halPath, /*loadAll=*/false, threadsPerRank);
         if (refGenome.empty()) {
             refGenome = aln.genomes[static_cast<size_t>(aln.rootGenomeIdx)].name;
         }
@@ -262,53 +262,63 @@ int main(int argc, char **argv) {
             ChalMafBatchExporter batchExporter(aln, baseMafOpts, threadsPerRank);
             std::vector<std::vector<uint8_t>> localParts(myCount);
 
-            #pragma omp parallel num_threads(threadsPerRank)
-            {
-                std::vector<char> rawMaf;
-                std::vector<char> normMaf;
+            const size_t waveSize = batchExporter.isStreamingMode()
+                ? std::max<size_t>(1, static_cast<size_t>(threadsPerRank) * 2)
+                : std::max<size_t>(1, myCount);
 
-                #pragma omp for schedule(dynamic, 1)
-                for (size_t loc = 0; loc < myCount; ++loc) {
-                    const size_t ci = cBegin + loc;
-                    const ChunkRange &cr = chunks[ci];
-                    batchExporter.exportChunkToBuffer(cr.seqName, cr.start,
-                                                      static_cast<hal_size_t>(cr.end - cr.start),
-                                                      1, rawMaf);
-                    if (outType == "raw") {
-                        const char *p   = rawMaf.data();
-                        const char *end = p + rawMaf.size();
-                        if (ci > 0) {
-                            while (p < end) {
-                                const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
-                                const char *next = nl ? (nl + 1) : end;
-                                if (p[0] != '#') break;
-                                p = next;
+            for (size_t wBase = 0; wBase < myCount; wBase += waveSize) {
+                const size_t wEnd = std::min(myCount, wBase + waveSize);
+                #pragma omp parallel num_threads(threadsPerRank)
+                {
+                    std::vector<char> rawMaf;
+                    std::vector<char> normMaf;
+
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t loc = wBase; loc < wEnd; ++loc) {
+                        const size_t ci = cBegin + loc;
+                        const ChunkRange &cr = chunks[ci];
+                        batchExporter.exportChunkToBuffer(cr.seqName, cr.start,
+                                                          static_cast<hal_size_t>(cr.end - cr.start),
+                                                          1, rawMaf);
+                        if (outType == "raw") {
+                            const char *p   = rawMaf.data();
+                            const char *end = p + rawMaf.size();
+                            if (ci > 0) {
+                                while (p < end) {
+                                    const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                                    const char *next = nl ? (nl + 1) : end;
+                                    if (p[0] != '#') break;
+                                    p = next;
+                                }
+                            }
+                            size_t rem = static_cast<size_t>(end - p);
+                            if (isGzip) {
+                                compressBgzfBlocks(p, rem, 6, localParts[loc]);
+                            } else {
+                                localParts[loc].assign(reinterpret_cast<const uint8_t *>(p),
+                                                       reinterpret_cast<const uint8_t *>(end));
+                            }
+                        } else {
+                            MafNormOptions normOpts;
+                            normOpts.maxBlockLengthToMerge = maxBlockMerge;
+                            normOpts.maxGapLength          = maxGapLen;
+                            normOpts.fractionSharedRows    = fracSharedRows;
+                            normOpts.filterGapCausingDupes = filterGapDupes;
+                            normOpts.emitHeader            = ((static_cast<int64_t>(ci) % effBatchSize) == 0);
+
+                            normalizeAndSortMafChunkInMemory(aln, rawMaf.data(), rawMaf.size(),
+                                                             genomeList, normOpts, normMaf);
+                            if (isGzip) {
+                                compressBgzfBlocks(normMaf.data(), normMaf.size(), 6, localParts[loc]);
+                            } else {
+                                localParts[loc].assign(reinterpret_cast<const uint8_t *>(normMaf.data()),
+                                                       reinterpret_cast<const uint8_t *>(normMaf.data() + normMaf.size()));
                             }
                         }
-                        size_t rem = static_cast<size_t>(end - p);
-                        if (isGzip) {
-                            compressBgzfBlocks(p, rem, 6, localParts[loc]);
-                        } else {
-                            localParts[loc].assign(reinterpret_cast<const uint8_t *>(p),
-                                                   reinterpret_cast<const uint8_t *>(end));
-                        }
-                    } else {
-                        MafNormOptions normOpts;
-                        normOpts.maxBlockLengthToMerge = maxBlockMerge;
-                        normOpts.maxGapLength          = maxGapLen;
-                        normOpts.fractionSharedRows    = fracSharedRows;
-                        normOpts.filterGapCausingDupes = filterGapDupes;
-                        normOpts.emitHeader            = ((static_cast<int64_t>(ci) % effBatchSize) == 0);
-
-                        normalizeAndSortMafChunkInMemory(aln, rawMaf.data(), rawMaf.size(),
-                                                         genomeList, normOpts, normMaf);
-                        if (isGzip) {
-                            compressBgzfBlocks(normMaf.data(), normMaf.size(), 6, localParts[loc]);
-                        } else {
-                            localParts[loc].assign(reinterpret_cast<const uint8_t *>(normMaf.data()),
-                                                   reinterpret_cast<const uint8_t *>(normMaf.data() + normMaf.size()));
-                        }
                     }
+                }
+                if (batchExporter.isStreamingMode()) {
+                    batchExporter.evictStreamingCachesIfNeeded();
                 }
             }
 

@@ -22,6 +22,7 @@
 #include <mutex>
 #include <omp.h>
 #include <sched.h>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <sys/mman.h>
@@ -1195,6 +1196,8 @@ static void validateChalGenomes(const std::string &chalPath,
         if (checkedSeqs != cg.sequences.size()) {
             throw std::runtime_error("HAL validation failed: sequence count mismatch in " + evName);
         }
+        std::vector<uint8_t>().swap(aln.genomes[static_cast<size_t>(gIdx)].dnaPacked);
+        aln.genomes[static_cast<size_t>(gIdx)].dnaLoaded = false;
     }
 }
 
@@ -1474,6 +1477,23 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     /* 3. Progressive Cross-Layer Barrier-Free DAG Execution */
     const double tDag0 = nowSec();
     const size_t nAnc  = plan.subproblemsPostOrder.size();
+    const bool wantMonolithicHal = !opts.noMonolithicHal && !opts.outputHalPath.empty() &&
+                                   (opts.shardSubtreesDir.empty() || opts.outputHalPath != opts.shardSubtreesDir);
+    if (!opts.shardSubtreesDir.empty()) {
+        fs::create_directories(opts.shardSubtreesDir);
+    }
+
+    /* Static consumer reference counts across all progressive subproblems for exact sequence & shm/cache GC */
+    std::unordered_map<std::string, int> remainingConsumers;
+    for (const auto &sp : plan.subproblemsPostOrder) {
+        std::set<std::string> usedBySubproblem;
+        for (const auto &ig : sp.ingroups) usedBySubproblem.insert(ig);
+        for (const auto &og : sp.outgroups) usedBySubproblem.insert(og);
+        for (const auto &ev : usedBySubproblem) {
+            ++remainingConsumers[ev];
+        }
+    }
+    std::atomic<size_t> reclaimedSeqEventsAtomic{0};
 
     /* Genome readiness map: eventName -> fastaPath */
     std::unordered_map<std::string, std::string> readyFasta;
@@ -2964,13 +2984,101 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     const auto &sp = plan.subproblemsPostOrder[ai];
                     auto &st = ancStates[ai];
                     const uint64_t refBytes = fs::file_size(st.refFaPath);
+
+                    if (!opts.shardSubtreesDir.empty()) {
+                        chal::ChalAlignment shardAln;
+                        chal::appendCactusSubtree(shardAln,
+                                                  st.c2hPath.string(),
+                                                  st.c2hFaPath.string(),
+                                                  st.halNwPath.string(),
+                                                  sp.outgroups,
+                                                  std::max(1, slot.numThreads));
+                        if (sp.eventName == plan.rootEvent) {
+                            shardAln.metaData["CACTUS_COMMIT"] = "94b1d5b6";
+                            shardAln.metaData["CACTUS_CONFIG"] = base64Encode(serializeXml(*config.root));
+                        }
+                        fs::path shardOut = fs::path(opts.shardSubtreesDir) / (sp.eventName + ".chal");
+                        shardAln.save(shardOut.string(), false, std::max(1, slot.numThreads), 3);
+                        if (!wantMonolithicHal) {
+                            std::error_code ec;
+                            fs::remove(st.c2hPath, ec);
+                            fs::remove(st.c2hFaPath, ec);
+                            fs::remove(st.halNwPath, ec);
+                        }
+                    }
+
                     size_t doneNow = 0;
+                    bool selfHasConsumers = true;
+                    std::vector<std::pair<std::string, std::string>> newlyDeadEvents;
+                    std::vector<std::string> unmaskedScratchPaths;
                     {
                         std::lock_guard<std::mutex> lk(dagMtx);
-                        readyFasta[sp.eventName]      = st.refFaPath.string();
+                        auto itSelf = remainingConsumers.find(sp.eventName);
+                        selfHasConsumers = (itSelf != remainingConsumers.end() && itSelf->second > 0);
                         genomeFileBytes[sp.eventName] = refBytes;
-                        st.consolidatedDone           = true;
-                        doneNow                       = ++completedAncestors;
+                        if (selfHasConsumers) {
+                            readyFasta[sp.eventName] = st.refFaPath.string();
+                        }
+
+                        for (const auto &[ig, umFa] : st.effectiveIngroupFasta) {
+                            auto itR = readyFasta.find(ig);
+                            if (itR == readyFasta.end() || umFa != itR->second) {
+                                unmaskedScratchPaths.push_back(umFa);
+                            }
+                        }
+                        st.effectiveIngroupFasta.clear();
+
+                        std::set<std::string> consumedBySp;
+                        for (const auto &ig : sp.ingroups) consumedBySp.insert(ig);
+                        for (const auto &og : sp.outgroups) consumedBySp.insert(og);
+                        for (const auto &ev : consumedBySp) {
+                            auto itRc = remainingConsumers.find(ev);
+                            if (itRc != remainingConsumers.end() && itRc->second > 0) {
+                                --itRc->second;
+                                if (itRc->second == 0) {
+                                    auto itFa = readyFasta.find(ev);
+                                    std::string deadPath = (itFa != readyFasta.end()) ? itFa->second : std::string();
+                                    const bool keepForVal = opts.validateHal && (leafInfos.count(ev) > 0);
+                                    if (!keepForVal) {
+                                        readyFasta.erase(ev);
+                                    }
+                                    newlyDeadEvents.emplace_back(ev, std::move(deadPath));
+                                }
+                            }
+                        }
+
+                        st.consolidatedDone = true;
+                        doneNow             = ++completedAncestors;
+                    }
+
+                    /* Reclaim dead virtual chunks and temporary .ref.fa files immediately outside dagMtx */
+                    if (!selfHasConsumers) {
+                        std::error_code ec;
+                        fs::remove(st.refFaPath, ec);
+                        reclaimedSeqEventsAtomic.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    {
+                        std::error_code ec;
+                        fs::remove_all(stageRoot / ("unmask_" + sp.eventName), ec);
+                    }
+                    if (!unmaskedScratchPaths.empty() || !newlyDeadEvents.empty()) {
+                        std::lock_guard<std::mutex> clk(chunkCacheMutex);
+                        for (const auto &up : unmaskedScratchPaths) {
+                            chunkCache.erase(up);
+                        }
+                        for (const auto &[ev, deadPath] : newlyDeadEvents) {
+                            if (!deadPath.empty()) {
+                                chunkCache.erase(deadPath);
+                            }
+                        }
+                    }
+                    for (const auto &[ev, deadPath] : newlyDeadEvents) {
+                        const bool keepForVal = opts.validateHal && (leafInfos.count(ev) > 0);
+                        if (!keepForVal && !deadPath.empty()) {
+                            std::error_code ec;
+                            fs::remove(deadPath, ec);
+                        }
+                        reclaimedSeqEventsAtomic.fetch_add(1, std::memory_order_relaxed);
                     }
                     {
                         std::lock_guard<std::mutex> lk(logMutex);
@@ -3149,11 +3257,28 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
 
     stats.totalChunkPairsAligned = totalAlignedJobsAtomic.load(std::memory_order_relaxed);
     stats.totalAncestorsBuilt    = completedAncestors;
+    stats.reclaimedSeqEvents     = reclaimedSeqEventsAtomic.load(std::memory_order_relaxed);
     stats.alignAndConsSeconds    = nowSec() - tDag0;
 
-    /* 4. Single-pass in-memory CHAL0001 assembly + metadata + optional validation! */
+    /* 4. Clade-shard manifest + optional single-pass in-memory CHAL0001 assembly + validation! */
     const double tHal0 = nowSec();
-    {
+    if (!opts.shardSubtreesDir.empty()) {
+        fs::path mfPath = fs::path(opts.shardSubtreesDir) / "manifest.json";
+        std::ostringstream mjs;
+        mjs << "{\n  \"root\": \"" << plan.rootEvent << "\",\n"
+            << "  \"tree\": \"" << plan.origTree.toNewick() << "\",\n"
+            << "  \"shards\": [\n";
+        for (size_t i = 0; i < plan.bfsOrderIndices.size(); ++i) {
+            const auto &sp = plan.subproblemsPostOrder[plan.bfsOrderIndices[i]];
+            mjs << "    {\"ancestor\": \"" << sp.eventName << "\", \"file\": \"" << sp.eventName << ".chal\"}"
+                << (i + 1 < plan.bfsOrderIndices.size() ? "," : "") << "\n";
+        }
+        mjs << "  ]\n}\n";
+        std::string ms = mjs.str();
+        writeBytesToFile(mfPath.string(), ms.data(), ms.size());
+    }
+
+    if (wantMonolithicHal) {
         fs::path outHal(opts.outputHalPath);
         if (outHal.has_parent_path()) {
             fs::create_directories(outHal.parent_path());
@@ -3180,7 +3305,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     }
 
     if (opts.validateHal) {
-        validateChalGenomes(opts.outputHalPath, leafInfos, totalCores);
+        const std::string &valTarget = wantMonolithicHal ? opts.outputHalPath : opts.shardSubtreesDir;
+        if (!valTarget.empty()) {
+            validateChalGenomes(valTarget, leafInfos, totalCores);
+        }
     }
     stats.halExportSeconds = nowSec() - tHal0;
     stats.totalWallSeconds = nowSec() - tStart;

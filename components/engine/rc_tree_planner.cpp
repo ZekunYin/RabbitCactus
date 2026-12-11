@@ -61,48 +61,90 @@ std::vector<int> PhyloTree::breadthFirstTraversal(int startNode) const {
 
 namespace {
 
-static void postOrderRec(const PhyloTree &t, int u, std::vector<int> &out) {
-    if (u < 0 || !t.nodes[u].alive) return;
-    for (int c : t.nodes[u].children) {
-        postOrderRec(t, c, out);
+static void postOrderRec(const PhyloTree &t, int startU, std::vector<int> &out) {
+    if (startU < 0 || !t.nodes[startU].alive) return;
+    struct Frame { int u; size_t nextChild; };
+    std::vector<Frame> st;
+    st.push_back({startU, 0});
+    while (!st.empty()) {
+        auto &f = st.back();
+        const auto &ch = t.nodes[f.u].children;
+        bool pushed = false;
+        while (f.nextChild < ch.size()) {
+            int c = ch[f.nextChild++];
+            if (c >= 0 && t.nodes[c].alive) {
+                st.push_back({c, 0});
+                pushed = true;
+                break;
+            }
+        }
+        if (!pushed) {
+            out.push_back(f.u);
+            st.pop_back();
+        }
     }
-    out.push_back(u);
 }
 
-static void preOrderRec(const PhyloTree &t, int u, std::vector<int> &out) {
-    if (u < 0 || !t.nodes[u].alive) return;
-    out.push_back(u);
-    for (int c : t.nodes[u].children) {
-        preOrderRec(t, c, out);
+static void preOrderRec(const PhyloTree &t, int startU, std::vector<int> &out) {
+    if (startU < 0 || !t.nodes[startU].alive) return;
+    std::vector<int> st;
+    st.push_back(startU);
+    while (!st.empty()) {
+        int u = st.back();
+        st.pop_back();
+        if (u < 0 || !t.nodes[u].alive) continue;
+        out.push_back(u);
+        const auto &ch = t.nodes[u].children;
+        for (size_t i = ch.size(); i > 0; --i) {
+            int c = ch[i - 1];
+            if (c >= 0 && t.nodes[c].alive) st.push_back(c);
+        }
     }
 }
 
-static void writeNewickRec(const PhyloTree &t, int u, bool isRoot, std::string &out) {
-    const auto &nd = t.nodes[u];
-    std::vector<int> liveChildren;
-    for (int c : nd.children) {
-        if (t.nodes[c].alive) liveChildren.push_back(c);
-    }
-    if (!liveChildren.empty()) {
-        out.push_back('(');
-        for (size_t i = 0; i < liveChildren.size(); ++i) {
-            if (i > 0) out.push_back(',');
-            writeNewickRec(t, liveChildren[i], false, out);
+static void writeNewickRec(const PhyloTree &t, int startU, bool startIsRoot, std::string &out) {
+    struct Frame {
+        int u;
+        bool isRoot;
+        size_t nextChild;
+        std::vector<int> liveChildren;
+    };
+    std::vector<Frame> st;
+    auto makeFrame = [&](int u, bool isRoot) -> Frame {
+        Frame f{u, isRoot, 0, {}};
+        for (int c : t.nodes[u].children) {
+            if (t.nodes[c].alive) f.liveChildren.push_back(c);
         }
-        out.push_back(')');
-    }
-    if (!nd.name.empty()) {
-        bool hasWs = false;
-        for (char ch : nd.name) {
-            if (std::isspace(static_cast<unsigned char>(ch))) { hasWs = true; break; }
+        return f;
+    };
+    st.push_back(makeFrame(startU, startIsRoot));
+    while (!st.empty()) {
+        auto &f = st.back();
+        if (!f.liveChildren.empty() && f.nextChild < f.liveChildren.size()) {
+            if (f.nextChild == 0) out.push_back('(');
+            else out.push_back(',');
+            int c = f.liveChildren[f.nextChild++];
+            st.push_back(makeFrame(c, false));
+            continue;
         }
-        if (hasWs) out.push_back('"');
-        out += nd.name;
-        if (hasWs) out.push_back('"');
-    }
-    if (!isRoot && nd.weightToParent.has_value()) {
-        out.push_back(':');
-        out += formatPythonFloat(*nd.weightToParent);
+        if (!f.liveChildren.empty()) {
+            out.push_back(')');
+        }
+        const auto &nd = t.nodes[f.u];
+        if (!nd.name.empty()) {
+            bool hasWs = false;
+            for (char ch : nd.name) {
+                if (std::isspace(static_cast<unsigned char>(ch))) { hasWs = true; break; }
+            }
+            if (hasWs) out.push_back('"');
+            out += nd.name;
+            if (hasWs) out.push_back('"');
+        }
+        if (!f.isRoot && nd.weightToParent.has_value()) {
+            out.push_back(':');
+            out += formatPythonFloat(*nd.weightToParent);
+        }
+        st.pop_back();
     }
 }
 
@@ -221,7 +263,7 @@ PhyloTree PhyloTree::parseNewick(const std::string &newickStr, bool addImpliedRo
         throw std::runtime_error("Invalid Newick string (must end with ';'): " + newickStr);
     }
 
-    std::unordered_map<size_t, size_t> bracketMatch;
+    std::vector<size_t> bracketMatch(s.size(), 0);
     std::vector<size_t> st;
     for (size_t i = 0; i + 1 < s.size(); ++i) {
         if (s[i] == '(') st.push_back(i);
@@ -234,10 +276,24 @@ PhyloTree PhyloTree::parseNewick(const std::string &newickStr, bool addImpliedRo
     if (!st.empty()) throw std::runtime_error("Unmatched '(' in Newick: " + newickStr);
 
     PhyloTree tree;
-    auto addNodeRec = [&](auto &self, size_t start, size_t len, int parentId) -> int {
+    struct ParseTask {
+        size_t start;
+        size_t len;
+        int parentId;
+    };
+    std::vector<ParseTask> tasks;
+    tasks.push_back({0, s.size() - 1, -1});
+
+    while (!tasks.empty()) {
+        ParseTask cur = tasks.back();
+        tasks.pop_back();
+        size_t start = cur.start;
+        size_t len = cur.len;
+        int parentId = cur.parentId;
+
         std::vector<std::pair<size_t, size_t>> childRanges;
         if (len > 0 && s[start] == '(') {
-            size_t closeIdx = bracketMatch.at(start);
+            size_t closeIdx = bracketMatch[start];
             size_t chLen    = closeIdx - start - 1;
             size_t curStart = start + 1;
             size_t end      = start + 1 + chLen;
@@ -246,7 +302,7 @@ PhyloTree PhyloTree::parseNewick(const std::string &newickStr, bool addImpliedRo
                     childRanges.emplace_back(curStart, i - curStart);
                     curStart = i + 1;
                 } else if (s[i] == '(') {
-                    i = bracketMatch.at(i);
+                    i = bracketMatch[i];
                 }
             }
             start = closeIdx + 1;
@@ -284,120 +340,167 @@ PhyloTree PhyloTree::parseNewick(const std::string &newickStr, bool addImpliedRo
             tree.rootId = root;
         }
 
-        for (const auto &cr : childRanges) {
-            self(self, cr.first, cr.second, id);
+        for (size_t i = childRanges.size(); i > 0; --i) {
+            tasks.push_back({childRanges[i - 1].first, childRanges[i - 1].second, id});
         }
-        return id;
-    };
-
-    addNodeRec(addNodeRec, 0, s.size() - 1, -1);
+    }
     tree.rebuildNameMap();
     return tree;
 }
 
 namespace {
 
-/* Compute all-pairs undirected tree path, distance, hop count, and LCA */
-struct TreeMetrics {
+/* O(N log N) Binary-Lifting & Euler-Tour Tree Metrics (0-ULP identical distances to legacy O(N^2) TreeMetrics) */
+struct FastTreeMetrics {
     int n = 0;
-    std::vector<std::vector<double>> dist;
-    std::vector<std::vector<int>>    hops;
-    std::vector<std::vector<int>>    lca;
-    std::vector<int>                 depth;
+    int logN = 1;
+    bool allNonNegativeWeights = true;
+    std::vector<int> depth;
+    std::vector<double> rootDist;
+    std::vector<int> tin;
+    std::vector<int> tout;
+    std::vector<int> childOrderInParent;
+    std::vector<std::vector<int>> up;
 
-    explicit TreeMetrics(const PhyloTree &t) : n(static_cast<int>(t.nodes.size())) {
-        dist.assign(n, std::vector<double>(n, std::numeric_limits<double>::infinity()));
-        hops.assign(n, std::vector<int>(n, 1000000));
-        lca.assign(n, std::vector<int>(n, -1));
+    explicit FastTreeMetrics(const PhyloTree &t) : n(static_cast<int>(t.nodes.size())) {
+        while ((1 << logN) <= std::max(1, n)) ++logN;
         depth.assign(n, 0);
+        rootDist.assign(n, 0.0);
+        tin.assign(n, 0);
+        tout.assign(n, 0);
+        childOrderInParent.assign(n, 0);
+        up.assign(static_cast<size_t>(logN), std::vector<int>(n, 0));
+        if (n == 0) return;
 
-        std::vector<double> rootDist(n, 0.0);
-        std::vector<std::vector<int>> anc(n);
+        for (int i = 0; i < n; ++i) {
+            up[0][i] = i;
+        }
         for (int u : t.breadthFirstTraversal()) {
-            if (t.nodes[u].parent >= 0) {
+            if (t.nodes[u].parent >= 0 && t.nodes[t.nodes[u].parent].alive) {
                 int p = t.nodes[u].parent;
+                double w = t.nodes[u].weightToParent.value_or(0.0);
+                if (w < 0.0) allNonNegativeWeights = false;
                 depth[u]    = depth[p] + 1;
-                rootDist[u] = rootDist[p] + t.nodes[u].weightToParent.value_or(0.0);
-                anc[u]      = anc[p];
+                rootDist[u] = rootDist[p] + w;
+                up[0][u]    = p;
+            } else {
+                up[0][u] = u;
             }
-            anc[u].push_back(u);
-        }
-
-        auto allNodes = t.breadthFirstTraversal();
-        for (int u : allNodes) {
-            for (int v : allNodes) {
-                size_t k = 0;
-                size_t lim = std::min(anc[u].size(), anc[v].size());
-                while (k < lim && anc[u][k] == anc[v][k]) ++k;
-                int w = anc[u][k - 1];
-                lca[u][v]  = w;
-                dist[u][v] = (rootDist[u] - rootDist[w]) + (rootDist[v] - rootDist[w]);
-                hops[u][v] = (depth[u] - depth[w]) + (depth[v] - depth[w]);
+            for (size_t ci = 0; ci < t.nodes[u].children.size(); ++ci) {
+                int c = t.nodes[u].children[ci];
+                if (c >= 0 && c < n) {
+                    childOrderInParent[c] = static_cast<int>(ci);
+                }
             }
         }
-    }
 
-    bool isAncestorOrSame(int u, int v) const {
-        return lca[u][v] == u;
-    }
-
-    bool onSamePath(int u, int v) const {
-        return lca[u][v] == u || lca[u][v] == v;
-    }
-
-    std::vector<std::pair<int, int>> getUndirectedPathEdges(const PhyloTree &t, int u, int v) const {
-        int w = lca[u][v];
-        std::vector<int> leftPath, rightPath;
-        for (int x = u; x != w; x = t.nodes[x].parent) leftPath.push_back(x);
-        leftPath.push_back(w);
-        for (int x = v; x != w; x = t.nodes[x].parent) rightPath.push_back(x);
-        std::reverse(rightPath.begin(), rightPath.end());
-        leftPath.insert(leftPath.end(), rightPath.begin(), rightPath.end());
-
-        std::vector<std::pair<int, int>> edges;
-        for (size_t i = 0; i + 1 < leftPath.size(); ++i) {
-            int a = std::min(leftPath[i], leftPath[i + 1]);
-            int b = std::max(leftPath[i], leftPath[i + 1]);
-            edges.emplace_back(a, b);
+        for (int k = 1; k < logN; ++k) {
+            const auto &prev = up[static_cast<size_t>(k - 1)];
+            auto &cur = up[static_cast<size_t>(k)];
+            for (int u = 0; u < n; ++u) {
+                cur[u] = prev[prev[u]];
+            }
         }
-        return edges;
+
+        /* Iterative Euler tour for O(1) ancestor/same-path checks */
+        int timer = 0;
+        if (t.rootId >= 0 && t.rootId < n && t.nodes[t.rootId].alive) {
+            struct Frame { int u; size_t nextIdx; };
+            std::vector<Frame> st;
+            st.push_back({t.rootId, 0});
+            tin[t.rootId] = ++timer;
+            while (!st.empty()) {
+                auto &f = st.back();
+                const auto &ch = t.nodes[f.u].children;
+                bool pushed = false;
+                while (f.nextIdx < ch.size()) {
+                    int c = ch[f.nextIdx++];
+                    if (c >= 0 && t.nodes[c].alive) {
+                        tin[c] = ++timer;
+                        st.push_back({c, 0});
+                        pushed = true;
+                        break;
+                    }
+                }
+                if (!pushed) {
+                    tout[f.u] = timer;
+                    st.pop_back();
+                }
+            }
+        }
+    }
+
+    inline bool isAncestorOrSame(int u, int v) const {
+        return tin[u] <= tin[v] && tout[v] <= tout[u];
+    }
+
+    inline bool onSamePath(int u, int v) const {
+        return isAncestorOrSame(u, v) || isAncestorOrSame(v, u);
+    }
+
+    inline int lca(int u, int v) const {
+        if (isAncestorOrSame(u, v)) return u;
+        if (isAncestorOrSame(v, u)) return v;
+        int cur = u;
+        for (int k = logN - 1; k >= 0; --k) {
+            int cand = up[static_cast<size_t>(k)][cur];
+            if (!isAncestorOrSame(cand, v)) {
+                cur = cand;
+            }
+        }
+        return up[0][cur];
+    }
+
+    inline double distWithLca(int u, int v, int w) const {
+        return (rootDist[u] - rootDist[w]) + (rootDist[v] - rootDist[w]);
+    }
+
+    inline double dist(int u, int v) const {
+        return distWithLca(u, v, lca(u, v));
+    }
+
+    inline int hopsWithLca(int u, int v, int w) const {
+        return (depth[u] - depth[w]) + (depth[v] - depth[w]);
+    }
+
+    inline int hops(int u, int v) const {
+        return hopsWithLca(u, v, lca(u, v));
+    }
+
+    /* Returns lower (child) endpoint of each undirected edge along u -> ... -> lca -> ... -> v in exact path order */
+    std::vector<int> getUndirectedPathEdgeChildren(const PhyloTree &t, int u, int v) const {
+        int w = lca(u, v);
+        std::vector<int> edgeChildren;
+        for (int x = u; x != w; x = t.nodes[x].parent) {
+            edgeChildren.push_back(x);
+        }
+        size_t rightBegin = edgeChildren.size();
+        for (int x = v; x != w; x = t.nodes[x].parent) {
+            edgeChildren.push_back(x);
+        }
+        std::reverse(edgeChildren.begin() + static_cast<ptrdiff_t>(rightBegin), edgeChildren.end());
+        return edgeChildren;
     }
 };
 
-static bool isDagWithExtraEdges(int numNodes, const std::vector<std::vector<int>> &adj) {
-    std::vector<int> state(numNodes, 0); /* 0 = unvisited, 1 = visiting, 2 = done */
-    auto dfs = [&](auto &self, int u) -> bool {
-        state[u] = 1;
-        for (int v : adj[u]) {
-            if (state[v] == 1) return false;
-            if (state[v] == 0 && !self(self, v)) return false;
-        }
-        state[u] = 2;
-        return true;
-    };
-    for (int i = 0; i < numNodes; ++i) {
-        if (state[i] == 0 && !dfs(dfs, i)) return false;
-    }
-    return true;
-}
-
-/* Exact replica of GreedyOutgroup in cactus/progressive/outgroup.py */
+/* Exact replica of GreedyOutgroup in cactus/progressive/outgroup.py, upgraded to O(N log N) */
 class CppGreedyOutgroup {
 public:
     CppGreedyOutgroup(const PhyloTree &tree, int subRootId, const std::string &chromInfoPath)
         : t_(tree), metrics_(tree), n_(static_cast<int>(tree.nodes.size())) {
         dagAdj_.resize(n_);
+        invalidMask_.assign(n_, 0);
         for (int u : t_.breadthFirstTraversal()) {
             for (int c : t_.nodes[u].children) {
                 dagAdj_[u].push_back(c);
             }
         }
         if (subRootId >= 0 && subRootId != t_.rootId) {
-            std::unordered_set<int> good;
-            for (int x : t_.postOrderTraversal(subRootId)) good.insert(x);
+            std::vector<uint8_t> good(n_, 0);
+            for (int x : t_.postOrderTraversal(subRootId)) good[x] = 1;
             for (int x : t_.postOrderTraversal()) {
-                if (!t_.isLeaf(x) && good.find(x) == good.end()) {
-                    invalidSet_.insert(x);
+                if (!t_.isLeaf(x) && !good[x]) {
+                    invalidMask_[x] = 1;
                 }
             }
         }
@@ -414,53 +517,98 @@ public:
                 double overlapPenalty,
                 double cladeDiscount) {
         (void)extraChromOutgroups;
+        if (n_ <= 0) return;
+
+        auto postOrderAll = t_.postOrderTraversal();
+
+        /* 1. Iterative post-order DAG height table (exact match to original computeH) */
         std::vector<int> htable(n_, 0);
-        auto computeH = [&](auto &self, int u, std::vector<bool> &vis) -> void {
-            vis[u] = true;
-            int mx = -1;
-            for (int c : dagAdj_[u]) {
-                if (!vis[c]) self(self, c, vis);
-                if (htable[c] > mx) mx = htable[c];
-            }
-            htable[u] = (dagAdj_[u].empty()) ? 0 : (mx + 1);
-        };
         {
-            std::vector<bool> vis(n_, false);
-            computeH(computeH, t_.rootId, vis);
+            std::vector<uint8_t> state(n_, 0);
+            struct HFrame { int u; size_t idx; };
+            std::vector<HFrame> st;
+            if (t_.rootId >= 0 && t_.rootId < n_) {
+                st.push_back({t_.rootId, 0});
+                state[t_.rootId] = 1;
+            }
+            while (!st.empty()) {
+                auto &f = st.back();
+                const auto &adj = dagAdj_[f.u];
+                bool pushed = false;
+                while (f.idx < adj.size()) {
+                    int c = adj[f.idx++];
+                    if (!state[c]) {
+                        state[c] = 1;
+                        st.push_back({c, 0});
+                        pushed = true;
+                        break;
+                    }
+                }
+                if (!pushed) {
+                    int mx = -1;
+                    for (int c : adj) {
+                        if (htable[c] > mx) mx = htable[c];
+                    }
+                    htable[f.u] = adj.empty() ? 0 : (mx + 1);
+                    st.pop_back();
+                }
+            }
         }
 
         const double cladeFactor = (cladeDiscount > 0.0) ? (1.0 - std::min(cladeDiscount, 0.9999)) : 1.0;
-        auto cladeScale = [&](int source, int sink) -> double {
+        auto cladeScaleWithLca = [&](int source, int w) -> double {
             if (cladeDiscount <= 0.0) return 1.0;
-            int w = metrics_.lca[source][sink];
             if (w < 0 || w == source) return 1.0;
-            int tier = metrics_.hops[source][w];
+            int tier = metrics_.depth[source] - metrics_.depth[w];
             if (tier <= 1) return 1.0;
             return 1.0 / std::pow(cladeFactor, tier - 1);
         };
-
-        auto inCandidateSet = [&](int node) -> bool {
-            if (!candidateSet || candidateSet->empty()) return true;
-            const std::string &nm = t_.nodes[node].name;
-            if (candidateSet->count(nm)) return true;
-            auto leaves = t_.getLeaves(node);
-            if (leaves.empty()) return false;
-            int hit = 0;
-            for (int lf : leaves) {
-                if (candidateSet->count(t_.nodes[lf].name)) ++hit;
-            }
-            return (static_cast<double>(hit) / static_cast<double>(leaves.size())) >= candidateChildFrac;
+        auto cladeScale = [&](int source, int sink) -> double {
+            if (cladeDiscount <= 0.0) return 1.0;
+            return cladeScaleWithLca(source, metrics_.lca(source, sink));
         };
 
-        /* Build node_chroms union bottom-up */
-        std::vector<std::set<std::string>> nodeChroms(n_);
+        /* 2. O(N) bottom-up candidateSet qualification (replaces O(N) getLeaves per candidate test) */
+        std::vector<uint8_t> isCandSink(n_, 1);
+        if (candidateSet && !candidateSet->empty()) {
+            std::vector<int> subLeaves(n_, 0);
+            std::vector<int> subHits(n_, 0);
+            for (int u : postOrderAll) {
+                bool liveChild = false;
+                for (int c : t_.nodes[u].children) {
+                    if (t_.nodes[c].alive) {
+                        liveChild = true;
+                        subLeaves[u] += subLeaves[c];
+                        subHits[u]   += subHits[c];
+                    }
+                }
+                if (!liveChild) {
+                    subLeaves[u] = 1;
+                    subHits[u]   = candidateSet->count(t_.nodes[u].name) ? 1 : 0;
+                }
+                if (candidateSet->count(t_.nodes[u].name)) {
+                    isCandSink[u] = 1;
+                } else if (subLeaves[u] == 0) {
+                    isCandSink[u] = 0;
+                } else {
+                    isCandSink[u] = ((static_cast<double>(subHits[u]) / static_cast<double>(subLeaves[u])) >=
+                                     candidateChildFrac)
+                                        ? 1
+                                        : 0;
+                }
+            }
+        }
+
+        /* 3. Build node_chroms union bottom-up when --chromInfo is provided */
+        std::vector<std::set<std::string>> nodeChroms;
         bool anyChroms = !chromMap_.empty();
         if (anyChroms) {
+            nodeChroms.resize(n_);
             for (const auto &kv : chromMap_) {
                 int id = t_.getNodeId(kv.first);
                 nodeChroms[id].insert(kv.second.begin(), kv.second.end());
             }
-            for (int u : t_.postOrderTraversal()) {
+            for (int u : postOrderAll) {
                 if (t_.nodes[u].parent >= 0 && !nodeChroms[u].empty()) {
                     int p = t_.nodes[u].parent;
                     nodeChroms[p].insert(nodeChroms[u].begin(), nodeChroms[u].end());
@@ -469,7 +617,7 @@ public:
         }
 
         auto checkChromSatisfied = [&](int nodeId) -> bool {
-            if (nodeChroms[nodeId].empty()) return true;
+            if (!anyChroms || nodeChroms[nodeId].empty()) return true;
             std::set<std::string> cov;
             auto it = ogMap_.find(t_.nodes[nodeId].name);
             if (it != ogMap_.end()) {
@@ -482,124 +630,301 @@ public:
                                  nodeChroms[nodeId].begin(), nodeChroms[nodeId].end());
         };
 
-        std::vector<bool> sourceSatisfied(n_, true);
-        for (int u : t_.postOrderTraversal()) {
-            if (!nodeChroms[u].empty() && !t_.isLeaf(u)) {
-                sourceSatisfied[u] = false;
-            }
-        }
-
-        /* Build orderedPairs per source in exact BFS node insertion order (matching NetworkX dm.items()) */
-        auto allBfs = t_.breadthFirstTraversal();
-        /* Note: NXNewick assigns node IDs 0..N-1 in pre-order DFS! Let's iterate 0..n_-1 to match nxDg node dict order! */
-        struct CandPair {
-            double dist;
-            int    source;
-            int    sink;
-        };
-        std::vector<CandPair> globalPairs;
-        for (int s = 0; s < n_; ++s) {
-            if (!t_.nodes[s].alive || s == t_.rootId) continue;
-            for (int k = 0; k < n_; ++k) {
-                if (!t_.nodes[k].alive || k == t_.rootId) continue;
-                globalPairs.push_back({metrics_.dist[s][k], s, k});
-            }
-        }
-        std::stable_sort(globalPairs.begin(), globalPairs.end(), [&](const CandPair &a, const CandPair &b) {
-            return (a.dist * cladeScale(a.source, a.sink)) < (b.dist * cladeScale(b.source, b.sink));
-        });
-
-        std::vector<std::vector<CandPair>> pairsBySource(n_);
-        for (const auto &cp : globalPairs) {
-            pairsBySource[cp.source].push_back(cp);
-        }
-
-        std::unordered_set<int> finished;
-        std::vector<std::map<std::pair<int, int>, double>> edgeScales(n_);
-
-        auto getAdjustedDist = [&](int source, int sink) -> double {
-            double base = 0.0;
-            if (edgeScales[source].empty()) {
-                base = metrics_.dist[source][sink];
-            } else {
-                for (auto [a, b] : metrics_.getUndirectedPathEdges(t_, source, sink)) {
-                    int child = (t_.nodes[a].parent == b) ? a : b;
-                    double w = t_.nodes[child].weightToParent.value_or(0.0);
-                    auto itS = edgeScales[source].find({a, b});
-                    double sc = (itS != edgeScales[source].end()) ? itS->second : 1.0;
-                    base += w * sc;
+        std::vector<uint8_t> sourceSatisfied(n_, 1);
+        if (anyChroms) {
+            for (int u : postOrderAll) {
+                if (!nodeChroms[u].empty() && !t_.isLeaf(u)) {
+                    sourceSatisfied[u] = 0;
                 }
             }
-            if (cladeDiscount > 0.0) base *= cladeScale(source, sink);
+        }
+
+        /* 4. Fast incremental DAG cycle detector: adding (source -> sink) forms a cycle iff sink reaches source.
+         *    For leaf sinks (dagAdj_[sink].empty()), returns false in O(1) (1 instruction)! */
+        std::vector<uint32_t> reachVis(n_, 0);
+        uint32_t reachStamp = 0;
+        std::vector<int> reachStack;
+        auto wouldCreateCycle = [&](int source, int sink) -> bool {
+            if (sink == source) return true;
+            if (dagAdj_[sink].empty()) return false;
+            if (++reachStamp == 0) {
+                std::fill(reachVis.begin(), reachVis.end(), 0);
+                reachStamp = 1;
+            }
+            reachStack.clear();
+            reachVis[sink] = reachStamp;
+            reachStack.push_back(sink);
+            while (!reachStack.empty()) {
+                int u = reachStack.back();
+                reachStack.pop_back();
+                for (int v : dagAdj_[u]) {
+                    if (v == source) return true;
+                    if (!dagAdj_[v].empty() && reachVis[v] != reachStamp) {
+                        reachVis[v] = reachStamp;
+                        reachStack.push_back(v);
+                    }
+                }
+            }
+            return false;
+        };
+
+        /* Reusable per-source scratch buffers for O(log N) best-first tree Dijkstra */
+        std::vector<double> edgeWeight(n_, 0.0);
+        for (int u = 0; u < n_; ++u) {
+            edgeWeight[u] = t_.nodes[u].weightToParent.value_or(0.0);
+        }
+        std::vector<double> edgeScaleOnChild(n_, 1.0);
+        std::vector<int> dirtyScaleEdges;
+        std::vector<uint32_t> dijkstraVis(n_, 0);
+        std::vector<uint32_t> consumedVis(n_, 0);
+        uint32_t dijkstraStamp = 0;
+        uint32_t consumedStamp = 0;
+
+        struct ScaleSnapshot {
+            std::vector<std::pair<int, double>> overrides; /*empty => initial unpenalized key0*/
+        };
+
+        auto evalHistoricalKey = [&](int source, int sink, const ScaleSnapshot &snap) -> double {
+            int w = metrics_.lca(source, sink);
+            double base = 0.0;
+            if (snap.overrides.empty()) {
+                base = metrics_.distWithLca(source, sink, w);
+            } else {
+                for (int ch : metrics_.getUndirectedPathEdgeChildren(t_, source, sink)) {
+                    double sc = 1.0;
+                    for (const auto &ov : snap.overrides) {
+                        if (ov.first == ch) { sc = ov.second; break; }
+                    }
+                    base += edgeWeight[ch] * sc;
+                }
+            }
+            if (cladeDiscount > 0.0) base *= cladeScaleWithLca(source, w);
             return base;
         };
 
-        for (int node : t_.postOrderTraversal()) {
-            auto &ordered = pairsBySource[node];
-            bool needsResort = false;
-            size_t idx = 0;
-            while (idx < ordered.size()) {
-                int source = ordered[idx].source;
-                if (needsResort && overlapPenalty > 0.0) {
-                    std::stable_sort(ordered.begin() + static_cast<ptrdiff_t>(idx), ordered.end(),
-                                     [&](const CandPair &a, const CandPair &b) {
-                                         return getAdjustedDist(source, a.sink) < getAdjustedDist(source, b.sink);
-                                     });
-                    needsResort = false;
-                }
+        auto tryAcceptCandidate = [&](int source,
+                                      int sink,
+                                      double rawDist,
+                                      bool &sourceFinished,
+                                      bool &triggeredResort) {
+            const std::string &sourceName = t_.nodes[source].name;
+            const std::string &sinkName   = t_.nodes[sink].name;
 
-                CandPair cand = ordered[idx++];
-                source = cand.source;
-                int sink = cand.sink;
-                const std::string &sourceName = t_.nodes[source].name;
-                const std::string &sinkName   = t_.nodes[sink].name;
-                double dist = cand.dist;
+            if (dagAdj_[source].empty()) sourceFinished = true;
+            auto itExisting = ogMap_.find(sourceName);
+            if (itExisting != ogMap_.end() && sourceSatisfied[source] &&
+                static_cast<int>(itExisting->second.size()) >= maxNumOutgroups) {
+                sourceFinished = true;
+            }
+            if (invalidMask_[sink]) return;
+            if (!isCandSink[sink]) return;
+            if (threshold.has_value() && !t_.isLeaf(sink) &&
+                (htable[sink] - htable[source] + 1 > *threshold)) {
+                return;
+            }
 
-                if (dagAdj_[source].empty()) finished.insert(source);
-                if (ogMap_.count(sourceName) && sourceSatisfied[source] &&
-                    static_cast<int>(ogMap_[sourceName].size()) >= maxNumOutgroups) {
-                    finished.insert(source);
+            for (int x : dagAdj_[source]) {
+                if (metrics_.onSamePath(x, sink)) {
+                    return;
                 }
-                if (invalidSet_.count(sink)) continue;
-                if (!inCandidateSet(sink)) continue;
-                if (threshold.has_value() && !t_.isLeaf(sink) &&
-                    (htable[sink] - htable[source] + 1 > *threshold)) {
-                    continue;
-                }
+            }
 
-                bool samePathWithSucc = false;
-                for (int x : dagAdj_[source]) {
-                    if (metrics_.onSamePath(x, sink)) {
-                        samePathWithSucc = true;
-                        break;
-                    }
-                }
-                if (samePathWithSucc) continue;
-
-                if (!finished.count(source) && !metrics_.onSamePath(source, sink)) {
+            if (!sourceFinished && !metrics_.onSamePath(source, sink)) {
+                if (!wouldCreateCycle(source, sink)) {
                     dagAdj_[source].push_back(sink);
-                    if (isDagWithExtraEdges(n_, dagAdj_)) {
-                        htable[source] = std::max(htable[source], htable[sink] + 1);
-                        bool already = false;
-                        for (const auto &ex : ogMap_[sourceName]) {
-                            if (ex.first == sinkName) { already = true; break; }
-                        }
-                        if (already) continue;
-                        ogMap_[sourceName].emplace_back(sinkName, dist);
-                        if (overlapPenalty > 0.0) {
-                            for (auto ek : metrics_.getUndirectedPathEdges(t_, source, sink)) {
-                                double cur = edgeScales[source].count(ek) ? edgeScales[source][ek] : 1.0;
-                                edgeScales[source][ek] = cur * overlapPenalty;
-                            }
-                            needsResort = true;
-                        }
-                        sourceSatisfied[source] = checkChromSatisfied(source);
-                        if (static_cast<int>(ogMap_[sourceName].size()) >= maxNumOutgroups && sourceSatisfied[source]) {
-                            finished.insert(source);
-                        }
-                    } else {
-                        dagAdj_[source].pop_back();
+                    htable[source] = std::max(htable[source], htable[sink] + 1);
+                    auto &ogVec = ogMap_[sourceName];
+                    for (const auto &ex : ogVec) {
+                        if (ex.first == sinkName) return;
                     }
+                    ogVec.emplace_back(sinkName, rawDist);
+                    if (overlapPenalty > 0.0) {
+                        for (int ch : metrics_.getUndirectedPathEdgeChildren(t_, source, sink)) {
+                            if (edgeScaleOnChild[ch] == 1.0) {
+                                dirtyScaleEdges.push_back(ch);
+                            }
+                            edgeScaleOnChild[ch] *= overlapPenalty;
+                        }
+                        triggeredResort = true;
+                    }
+                    sourceSatisfied[source] = checkChromSatisfied(source) ? 1 : 0;
+                    if (static_cast<int>(ogVec.size()) >= maxNumOutgroups && sourceSatisfied[source]) {
+                        sourceFinished = true;
+                    }
+                }
+            }
+        };
+
+        const bool canUseMonotoneTreeDijkstra =
+            metrics_.allNonNegativeWeights && (cladeDiscount >= 0.0) && (overlapPenalty >= 0.0);
+
+        struct HeapItem {
+            double key;
+            int node;
+            int lca;
+            double pathAcc;
+            bool operator>(const HeapItem &o) const {
+                if (key != o.key) return key > o.key;
+                return node > o.node;
+            }
+        };
+        std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> minHeap;
+        std::vector<HeapItem> tieBucket;
+
+        for (int source : postOrderAll) {
+            if (!t_.nodes[source].alive || source == t_.rootId) continue;
+            /* Leaves never take outgroups (dagAdj_[leaf] is empty -> immediately finished) */
+            if (dagAdj_[source].empty()) continue;
+
+            const std::string &sourceName = t_.nodes[source].name;
+            auto itPre = ogMap_.find(sourceName);
+            if (itPre != ogMap_.end() && sourceSatisfied[source] &&
+                static_cast<int>(itPre->second.size()) >= maxNumOutgroups) {
+                continue;
+            }
+
+            /* Reset sparse edgeScales from previous source in O(|dirty|) */
+            for (int ch : dirtyScaleEdges) edgeScaleOnChild[ch] = 1.0;
+            dirtyScaleEdges.clear();
+
+            if (!canUseMonotoneTreeDijkstra) {
+                /* Fallback for non-standard negative branch weights: exact O(N log N) per-source vector sort */
+                struct FallbackCand { double rawDist; int sink; };
+                std::vector<FallbackCand> ordered;
+                ordered.reserve(static_cast<size_t>(n_));
+                for (int k = 0; k < n_; ++k) {
+                    if (!t_.nodes[k].alive || k == t_.rootId) continue;
+                    ordered.push_back({metrics_.dist(source, k), k});
+                }
+                auto curKey = [&](int sink, double rawD) -> double {
+                    double base = dirtyScaleEdges.empty() ? rawD : 0.0;
+                    if (!dirtyScaleEdges.empty()) {
+                        for (int ch : metrics_.getUndirectedPathEdgeChildren(t_, source, sink)) {
+                            base += edgeWeight[ch] * edgeScaleOnChild[ch];
+                        }
+                    }
+                    return (cladeDiscount > 0.0) ? (base * cladeScale(source, sink)) : base;
+                };
+                std::stable_sort(ordered.begin(), ordered.end(), [&](const FallbackCand &a, const FallbackCand &b) {
+                    return (a.rawDist * cladeScale(source, a.sink)) < (b.rawDist * cladeScale(source, b.sink));
+                });
+                bool sourceFinished = false;
+                bool needsResort = false;
+                size_t idx = 0;
+                while (idx < ordered.size() && !sourceFinished) {
+                    if (needsResort && overlapPenalty > 0.0) {
+                        std::stable_sort(ordered.begin() + static_cast<ptrdiff_t>(idx), ordered.end(),
+                                         [&](const FallbackCand &a, const FallbackCand &b) {
+                                             return curKey(a.sink, a.rawDist) < curKey(b.sink, b.rawDist);
+                                         });
+                        needsResort = false;
+                    }
+                    FallbackCand cand = ordered[idx++];
+                    tryAcceptCandidate(source, cand.sink, cand.rawDist, sourceFinished, needsResort);
+                }
+                continue;
+            }
+
+            /* Fast exact O(log N) best-first tree search from `source` */
+            if (++consumedStamp == 0) {
+                std::fill(consumedVis.begin(), consumedVis.end(), 0);
+                consumedStamp = 1;
+            }
+            std::vector<ScaleSnapshot> scaleHistory;
+            bool sourceFinished = false;
+
+            while (!sourceFinished) {
+                const bool useEdgeScales = !dirtyScaleEdges.empty();
+                if (++dijkstraStamp == 0) {
+                    std::fill(dijkstraVis.begin(), dijkstraVis.end(), 0);
+                    dijkstraStamp = 1;
+                }
+                while (!minHeap.empty()) minHeap.pop();
+
+                auto makeItem = [&](int v, int wLca, double pathAcc) -> HeapItem {
+                    double base = useEdgeScales ? pathAcc : metrics_.distWithLca(source, v, wLca);
+                    double key  = (cladeDiscount > 0.0) ? (base * cladeScaleWithLca(source, wLca)) : base;
+                    return HeapItem{key, v, wLca, pathAcc};
+                };
+
+                auto expandNeighbors = [&](const HeapItem &cur) {
+                    int u = cur.node;
+                    int p = t_.nodes[u].parent;
+                    if (p >= 0 && t_.nodes[p].alive && dijkstraVis[p] != dijkstraStamp) {
+                        dijkstraVis[p] = dijkstraStamp;
+                        /* Stepping up to parent(u) only occurs while u is an ancestor-or-same of source => new LCA is p */
+                        double nextAcc = cur.pathAcc + edgeWeight[u] * edgeScaleOnChild[u];
+                        minHeap.push(makeItem(p, p, nextAcc));
+                    }
+                    for (int c : t_.nodes[u].children) {
+                        if (c >= 0 && t_.nodes[c].alive && dijkstraVis[c] != dijkstraStamp) {
+                            dijkstraVis[c] = dijkstraStamp;
+                            double nextAcc = cur.pathAcc + edgeWeight[c] * edgeScaleOnChild[c];
+                            minHeap.push(makeItem(c, cur.lca, nextAcc));
+                        }
+                    }
+                };
+
+                dijkstraVis[source] = dijkstraStamp;
+                minHeap.push(makeItem(source, source, 0.0));
+
+                bool restartForResort = false;
+                while (!minHeap.empty() && !sourceFinished && !restartForResort) {
+                    const double minK = minHeap.top().key;
+                    tieBucket.clear();
+                    while (!minHeap.empty() && minHeap.top().key == minK) {
+                        HeapItem top = minHeap.top();
+                        minHeap.pop();
+                        tieBucket.push_back(top);
+                        expandNeighbors(top);
+                    }
+
+                    if (tieBucket.size() > 1) {
+                        if (scaleHistory.empty()) {
+                            std::sort(tieBucket.begin(), tieBucket.end(),
+                                      [](const HeapItem &a, const HeapItem &b) { return a.node < b.node; });
+                        } else {
+                            std::sort(tieBucket.begin(), tieBucket.end(),
+                                      [&](const HeapItem &a, const HeapItem &b) {
+                                          for (size_t r = scaleHistory.size(); r > 0; --r) {
+                                              double ka = evalHistoricalKey(source, a.node, scaleHistory[r - 1]);
+                                              double kb = evalHistoricalKey(source, b.node, scaleHistory[r - 1]);
+                                              if (ka != kb) return ka < kb;
+                                          }
+                                          return a.node < b.node;
+                                      });
+                        }
+                    }
+
+                    for (const HeapItem &hn : tieBucket) {
+                        if (hn.node == t_.rootId) continue;
+                        if (consumedVis[hn.node] == consumedStamp) continue;
+                        consumedVis[hn.node] = consumedStamp;
+
+                        ScaleSnapshot preSnap;
+                        if (overlapPenalty > 0.0) {
+                            preSnap.overrides.reserve(dirtyScaleEdges.size());
+                            for (int ch : dirtyScaleEdges) {
+                                preSnap.overrides.emplace_back(ch, edgeScaleOnChild[ch]);
+                            }
+                        }
+
+                        bool triggeredResort = false;
+                        double rawDist = metrics_.distWithLca(source, hn.node, hn.lca);
+                        tryAcceptCandidate(source, hn.node, rawDist, sourceFinished, triggeredResort);
+
+                        if (sourceFinished) break;
+                        if (triggeredResort && overlapPenalty > 0.0) {
+                            scaleHistory.push_back(std::move(preSnap));
+                            restartForResort = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!restartForResort) {
+                    /* Heap exhausted without finding more valid outgroups */
+                    break;
                 }
             }
         }
@@ -626,10 +951,10 @@ public:
 
 private:
     const PhyloTree &t_;
-    TreeMetrics metrics_;
+    FastTreeMetrics metrics_;
     int n_;
     std::vector<std::vector<int>> dagAdj_;
-    std::unordered_set<int> invalidSet_;
+    std::vector<uint8_t> invalidMask_;
     std::unordered_map<std::string, std::vector<std::string>> chromMap_;
     std::unordered_map<std::string, std::vector<std::pair<std::string, double>>> ogMap_;
 
@@ -654,7 +979,7 @@ private:
     }
 };
 
-/* Exact replica of get_ancestor_scaled_tree in progressive_decomposition.py */
+/* Exact replica of get_ancestor_scaled_tree in progressive_decomposition.py (O(N) bottom-up height) */
 static PhyloTree buildAncestorScaledTree(const PhyloTree &orig,
                                          const std::string &rootName,
                                          std::optional<double> maxDiv,
@@ -672,30 +997,31 @@ static PhyloTree buildAncestorScaledTree(const PhyloTree &orig,
     }
 
     if (upweightAncestors && maxDiv.has_value()) {
-        std::unordered_map<std::string, double> heightMap;
-        for (int leaf : scaled.breadthFirstTraversal(rId)) {
-            if (!scaled.isLeaf(leaf)) continue;
-            double dist = 0.0;
-            int cur = leaf;
-            for (;;) {
-                const std::string &nm = scaled.nodes[cur].name;
-                if (dist >= heightMap[nm]) {
-                    heightMap[nm] = dist;
-                } else {
-                    break;
+        const size_t n = scaled.nodes.size();
+        std::vector<double> subHeight(n, 0.0);
+        std::vector<uint8_t> hasLeaf(n, 0);
+        for (int u : scaled.postOrderTraversal(rId)) {
+            if (scaled.isLeaf(u)) {
+                hasLeaf[static_cast<size_t>(u)] = 1;
+                subHeight[static_cast<size_t>(u)] = 0.0;
+            } else {
+                for (int c : scaled.nodes[u].children) {
+                    if (c >= 0 && scaled.nodes[c].alive && hasLeaf[static_cast<size_t>(c)]) {
+                        hasLeaf[static_cast<size_t>(u)] = 1;
+                        double cand = subHeight[static_cast<size_t>(c)] + scaled.nodes[c].weightToParent.value_or(0.0);
+                        if (cand > subHeight[static_cast<size_t>(u)]) {
+                            subHeight[static_cast<size_t>(u)] = cand;
+                        }
+                    }
                 }
-                if (scaled.nodes[cur].parent < 0 || nm == rootName) break;
-                dist += scaled.nodes[cur].weightToParent.value_or(0.0);
-                cur = scaled.nodes[cur].parent;
             }
         }
         for (int u : scaled.breadthFirstTraversal(rId)) {
-            const std::string &nm = scaled.nodes[u].name;
-            if (u != rId && scaled.nodes[u].parent >= 0 && heightMap.count(nm) &&
+            if (u != rId && scaled.nodes[u].parent >= 0 && hasLeaf[static_cast<size_t>(u)] &&
                 scaled.nodes[u].weightToParent.has_value()) {
                 double len = *scaled.nodes[u].weightToParent;
                 if (len < *maxDiv) {
-                    scaled.nodes[u].weightToParent = std::min(*maxDiv, len + heightMap[nm]);
+                    scaled.nodes[u].weightToParent = std::min(*maxDiv, len + subHeight[static_cast<size_t>(u)]);
                 }
             }
         }
@@ -719,61 +1045,134 @@ static PhyloTree extractImmediateStarSubtree(const PhyloTree &mcTree, const std:
     return sub;
 }
 
-/* Exact replica of get_spanning_subtree(scaledTree, eventName, outgroupMap) */
+struct SpanExtractScratch {
+    std::vector<uint32_t> incMark;
+    std::vector<uint32_t> targetMark;
+    std::vector<int> oldToLocal;
+    uint32_t curGen = 0;
+
+    explicit SpanExtractScratch(size_t n) : incMark(n, 0), targetMark(n, 0), oldToLocal(n, -1) {}
+
+    void nextGen() {
+        if (++curGen == 0) {
+            std::fill(incMark.begin(), incMark.end(), 0);
+            std::fill(targetMark.begin(), targetMark.end(), 0);
+            curGen = 1;
+        }
+    }
+};
+
+/* Exact O(|path|) replica of get_spanning_subtree(scaledTree, eventName, outgroupMap) */
 static PhyloTree extractSpanningSubtree(const PhyloTree &scaledTree,
+                                        const FastTreeMetrics &tm,
+                                        SpanExtractScratch &scratch,
                                         const std::string &eventName,
                                         const std::vector<std::string> &outgroups) {
-    int rootId = scaledTree.getNodeId(eventName);
-    TreeMetrics tm(scaledTree);
+    const int rootId = scaledTree.getNodeId(eventName);
+    scratch.nextGen();
+    const uint32_t gen = scratch.curGen;
 
     std::vector<int> targetNodes;
+    targetNodes.reserve(scaledTree.nodes[rootId].children.size() + outgroups.size());
     for (int c : scaledTree.nodes[rootId].children) {
-        if (scaledTree.nodes[c].alive) targetNodes.push_back(c);
+        if (scaledTree.nodes[c].alive) {
+            targetNodes.push_back(c);
+            scratch.targetMark[static_cast<size_t>(c)] = gen;
+        }
     }
     for (const auto &og : outgroups) {
-        targetNodes.push_back(scaledTree.getNodeId(og));
+        int ogId = scaledTree.getNodeId(og);
+        targetNodes.push_back(ogId);
+        scratch.targetMark[static_cast<size_t>(ogId)] = gen;
     }
-    std::unordered_set<int> targetSet(targetNodes.begin(), targetNodes.end());
 
     /* Mark all nodes on undirected paths between targetNodes[0] and targetNodes[1..] */
-    std::unordered_set<int> included;
+    std::vector<int> includedVec;
+    auto markInc = [&](int x) {
+        if (scratch.incMark[static_cast<size_t>(x)] != gen) {
+            scratch.incMark[static_cast<size_t>(x)] = gen;
+            includedVec.push_back(x);
+        }
+    };
+
     if (outgroups.empty()) {
-        included.insert(rootId);
-        for (int c : targetNodes) included.insert(c);
+        markInc(rootId);
+        for (int c : targetNodes) markInc(c);
     } else if (!targetNodes.empty()) {
         int s0 = targetNodes[0];
-        included.insert(s0);
+        markInc(s0);
         for (size_t i = 1; i < targetNodes.size(); ++i) {
             int t = targetNodes[i];
-            int w = tm.lca[s0][t];
-            for (int x = s0; x != w; x = scaledTree.nodes[x].parent) included.insert(x);
-            included.insert(w);
-            for (int x = t; x != w; x = scaledTree.nodes[x].parent) included.insert(x);
+            int w = tm.lca(s0, t);
+            for (int x = s0; x != w; x = scaledTree.nodes[x].parent) markInc(x);
+            markInc(w);
+            for (int x = t; x != w; x = scaledTree.nodes[x].parent) markInc(x);
         }
     }
 
-    /* Copy induced directed subgraph and contract degree-2 (in_degree==1 && out_degree==1) non-target nodes */
-    PhyloTree span = scaledTree;
-    for (size_t i = 0; i < span.nodes.size(); ++i) {
-        if (!included.count(static_cast<int>(i))) {
-            span.nodes[i].alive = false;
+    const bool origRootIncluded = (scaledTree.rootId >= 0 &&
+                                   scratch.incMark[static_cast<size_t>(scaledTree.rootId)] == gen);
+    if (!origRootIncluded && scaledTree.rootId >= 0) {
+        includedVec.push_back(scaledTree.rootId); /* dead placeholder at local index so root contraction matches 100% */
+    }
+    std::sort(includedVec.begin(), includedVec.end());
+
+    /* Build compact local subgraph `span` containing ONLY `includedVec` in ascending original ID order */
+    const int M = static_cast<int>(includedVec.size());
+    PhyloTree span;
+    span.nodes.resize(static_cast<size_t>(M));
+    for (int k = 0; k < M; ++k) {
+        int oldU = includedVec[static_cast<size_t>(k)];
+        scratch.oldToLocal[static_cast<size_t>(oldU)] = k;
+        bool isAlive = (scratch.incMark[static_cast<size_t>(oldU)] == gen) && scaledTree.nodes[oldU].alive;
+        span.nodes[static_cast<size_t>(k)] = PhyloTree::Node{
+            k,
+            -1,
+            scaledTree.nodes[oldU].name,
+            scaledTree.nodes[oldU].weightToParent,
+            {},
+            isAlive
+        };
+    }
+    span.rootId = (scaledTree.rootId >= 0) ? scratch.oldToLocal[static_cast<size_t>(scaledTree.rootId)] : 0;
+
+    for (int k = 0; k < M; ++k) {
+        int oldU = includedVec[static_cast<size_t>(k)];
+        int oldP = scaledTree.nodes[oldU].parent;
+        if (oldP >= 0) {
+            int locP = scratch.oldToLocal[static_cast<size_t>(oldP)];
+            if (locP >= 0) {
+                span.nodes[static_cast<size_t>(k)].parent = locP;
+                if (span.nodes[static_cast<size_t>(k)].alive) {
+                    span.nodes[static_cast<size_t>(locP)].children.push_back(k);
+                }
+            }
         }
     }
-    for (auto &nd : span.nodes) {
-        std::vector<int> kept;
-        for (int c : nd.children) {
-            if (span.nodes[c].alive) kept.push_back(c);
+    for (int k = 0; k < M; ++k) {
+        auto &ch = span.nodes[static_cast<size_t>(k)].children;
+        if (ch.size() > 1) {
+            std::sort(ch.begin(), ch.end(), [&](int a, int b) {
+                return tm.childOrderInParent[includedVec[static_cast<size_t>(a)]] <
+                       tm.childOrderInParent[includedVec[static_cast<size_t>(b)]];
+            });
         }
-        nd.children = std::move(kept);
     }
-    /* Find top-most alive root in `span` */
+
+    const int locEventRootId = (rootId >= 0) ? scratch.oldToLocal[static_cast<size_t>(rootId)] : -1;
+    auto isLocTarget = [&](int locU) -> bool {
+        int oldU = includedVec[static_cast<size_t>(locU)];
+        return scratch.targetMark[static_cast<size_t>(oldU)] == gen;
+    };
+
+    /* Find top-most alive root in `span` (exact match to legacy lines 770-790) */
     while (!span.nodes[span.rootId].alive ||
-           (span.nodes[span.rootId].children.size() == 1 && !targetSet.count(span.rootId) && span.rootId != rootId)) {
+           (span.nodes[span.rootId].children.size() == 1 && !isLocTarget(span.rootId) &&
+            span.rootId != locEventRootId)) {
         if (!span.nodes[span.rootId].alive) {
-            /* Find unique alive node with no alive parent */
-            for (size_t i = 0; i < span.nodes.size(); ++i) {
+            for (int i = 0; i < M; ++i) {
                 if (span.nodes[i].alive && (span.nodes[i].parent < 0 || !span.nodes[span.nodes[i].parent].alive)) {
-                    span.rootId = static_cast<int>(i);
+                    span.rootId = i;
                     span.nodes[i].parent = -1;
                     span.nodes[i].weightToParent = std::nullopt;
                     break;
@@ -782,22 +1181,21 @@ static PhyloTree extractSpanningSubtree(const PhyloTree &scaledTree,
             break;
         } else {
             int onlyChild = span.nodes[span.rootId].children[0];
-            span.nodes[ span.rootId ].alive = false;
+            span.nodes[span.rootId].alive = false;
             span.rootId = onlyChild;
             span.nodes[onlyChild].parent = -1;
             span.nodes[onlyChild].weightToParent = std::nullopt;
         }
     }
 
-    /* Contract internal unary nodes (in_degree == 1 && out_degree == 1 && node not in targetSet && node != rootId) */
+    /* Contract internal unary nodes in ascending-ID order (0-ULP identical left-associative d1 + d2) */
     bool modified = true;
     while (modified) {
         modified = false;
-        for (size_t i = 0; i < span.nodes.size(); ++i) {
-            int u = static_cast<int>(i);
+        for (int u = 0; u < M; ++u) {
             if (!span.nodes[u].alive || u == span.rootId) continue;
             if (span.nodes[u].parent >= 0 && span.nodes[u].children.size() == 1 &&
-                !targetSet.count(u) && u != rootId) {
+                !isLocTarget(u) && u != locEventRootId) {
                 int p = span.nodes[u].parent;
                 int c = span.nodes[u].children[0];
                 double d1 = span.nodes[u].weightToParent.value_or(0.0);
@@ -815,45 +1213,59 @@ static PhyloTree extractSpanningSubtree(const PhyloTree &scaledTree,
         }
     }
 
-    /* Strip any children below `targetSet` (e.g. if an ancestral outgroup was selected, it acts as a leaf in this subproblem!) */
-    for (int tNode : targetNodes) {
-        if (span.nodes[tNode].alive) {
-            auto markDeadBelow = [&](auto &self, int x) -> void {
+    /* Strip any children below `targetSet` */
+    std::vector<int> deadStack;
+    for (int oldT : targetNodes) {
+        int locT = scratch.oldToLocal[static_cast<size_t>(oldT)];
+        if (locT >= 0 && span.nodes[locT].alive) {
+            deadStack.push_back(locT);
+            while (!deadStack.empty()) {
+                int x = deadStack.back();
+                deadStack.pop_back();
                 for (int ch : span.nodes[x].children) {
                     span.nodes[ch].alive = false;
-                    self(self, ch);
+                    deadStack.push_back(ch);
                 }
                 span.nodes[x].children.clear();
-            };
-            markDeadBelow(markDeadBelow, tNode);
+            }
         }
     }
 
-    /* Compact alive nodes so TreeMetrics works cleanly on 0..M-1 */
+    /* Reset scratch mapping in O(M) */
+    for (int oldU : includedVec) {
+        scratch.oldToLocal[static_cast<size_t>(oldU)] = -1;
+    }
+
+    /* Compact alive nodes into 0..K-1 */
     PhyloTree clean;
-    auto compactRec = [&](auto &self, int oldU, int newParent) -> int {
+    struct CompactFrame { int oldU; int newParent; };
+    std::vector<CompactFrame> cst;
+    cst.push_back({span.rootId, -1});
+    while (!cst.empty()) {
+        CompactFrame f = cst.back();
+        cst.pop_back();
         int newId = static_cast<int>(clean.nodes.size());
         clean.nodes.push_back(PhyloTree::Node{
             newId,
-            newParent,
-            span.nodes[oldU].name,
-            (newParent < 0) ? std::nullopt : span.nodes[oldU].weightToParent,
+            f.newParent,
+            span.nodes[f.oldU].name,
+            (f.newParent < 0) ? std::nullopt : span.nodes[f.oldU].weightToParent,
             {},
             true
         });
-        if (newParent >= 0) {
-            clean.nodes[newParent].children.push_back(newId);
+        if (f.newParent >= 0) {
+            clean.nodes[f.newParent].children.push_back(newId);
         } else {
             clean.rootId = newId;
         }
-        for (int oldC : span.nodes[oldU].children) {
+        const auto &ch = span.nodes[f.oldU].children;
+        for (size_t i = ch.size(); i > 0; --i) {
+            int oldC = ch[i - 1];
             if (span.nodes[oldC].alive) {
-                self(self, oldC, newId);
+                cst.push_back({oldC, newId});
             }
         }
-        return newId;
-    };
-    compactRec(compactRec, span.rootId, -1);
+    }
     clean.nameUnlabeledInternalNodes("thisPrefixShouldNeverAppear");
     clean.rebuildNameMap();
     return clean;
@@ -1003,6 +1415,9 @@ ProgressivePlan buildProgressivePlan(const std::string &seqFilePath,
         }
     }
 
+    const FastTreeMetrics scaledMetrics(plan.scaledTree);
+    SpanExtractScratch spanScratch(plan.scaledTree.nodes.size());
+
     int poRank = 0;
     for (int u : plan.scaledTree.postOrderTraversal(plan.scaledTree.getNodeId(plan.rootEvent))) {
         if (plan.scaledTree.isLeaf(u)) continue;
@@ -1019,19 +1434,19 @@ ProgressivePlan buildProgressivePlan(const std::string &seqFilePath,
             rawOgs = plan.outgroupMap.at(sp.eventName);
         }
 
-        PhyloTree spanTree = extractSpanningSubtree(plan.scaledTree, sp.eventName, rawOgs);
+        PhyloTree spanTree = extractSpanningSubtree(plan.scaledTree, scaledMetrics, spanScratch, sp.eventName, rawOgs);
         sp.scaledSpanningNewick     = spanTree.toNewick();
         sp.unscaledHalSubtreeNewick = extractImmediateStarSubtree(plan.origTree, sp.eventName).toNewick();
 
-        TreeMetrics spanMetrics(spanTree);
+        FastTreeMetrics spanMetrics(spanTree);
         int ancSpanId = spanTree.getNodeId(sp.eventName);
 
         /* Sort outgroups from closest to furthest in `spanTree` (matches local_alignment.py:100) */
         sp.outgroups = rawOgs;
         std::stable_sort(sp.outgroups.begin(), sp.outgroups.end(),
                          [&](const std::string &a, const std::string &b) {
-                             return spanMetrics.dist[ancSpanId][spanTree.getNodeId(a)] <
-                                    spanMetrics.dist[ancSpanId][spanTree.getNodeId(b)];
+                             return spanMetrics.dist(ancSpanId, spanTree.getNodeId(a)) <
+                                    spanMetrics.dist(ancSpanId, spanTree.getNodeId(b));
                          });
 
         /* Ingroup pairwise distances in `spanTree` (matches get_event_pairs(ancestor_event, ingroup_events)) */
@@ -1039,7 +1454,7 @@ ProgressivePlan buildProgressivePlan(const std::string &seqFilePath,
             for (size_t j = i + 1; j < sp.ingroups.size(); ++j) {
                 int idA = spanTree.getNodeId(sp.ingroups[i]);
                 int idB = spanTree.getNodeId(sp.ingroups[j]);
-                sp.ingroupPairs.push_back({sp.ingroups[i], sp.ingroups[j], spanMetrics.dist[idA][idB]});
+                sp.ingroupPairs.push_back({sp.ingroups[i], sp.ingroups[j], spanMetrics.dist(idA, idB)});
             }
         }
 
@@ -1049,7 +1464,7 @@ ProgressivePlan buildProgressivePlan(const std::string &seqFilePath,
             auto &vec = sp.ingroupOutgroupChains[ig];
             for (const auto &og : sp.outgroups) {
                 int idOg = spanTree.getNodeId(og);
-                vec.push_back({ig, og, spanMetrics.dist[idIg][idOg]});
+                vec.push_back({ig, og, spanMetrics.dist(idIg, idOg)});
             }
         }
 

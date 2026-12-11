@@ -5,6 +5,7 @@
 #include <climits>
 #include <deque>
 #include <fcntl.h>
+#include <fstream>
 #include <omp.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -963,9 +964,10 @@ void ChalAlignment::loadGenomeDna(int32_t gIdx, int numThreads) {
         g.dnaLoaded = true;
         return;
     }
-    int fd = ::open(filePath.c_str(), O_RDONLY);
+    const std::string &srcPath = g.dnaShardPath.empty() ? filePath : g.dnaShardPath;
+    int fd = ::open(srcPath.c_str(), O_RDONLY);
     if (fd < 0) {
-        throw chal_exception("Unable to open " + filePath + ": " + std::strerror(errno));
+        throw chal_exception("Unable to open " + srcPath + ": " + std::strerror(errno));
     }
     try {
         readCompressedBlob(fd, g.dnaBlob, g.dnaPacked, numThreads);
@@ -980,15 +982,23 @@ void ChalAlignment::loadGenomeDna(int32_t gIdx, int numThreads) {
 void ChalAlignment::loadGenomeTop(int32_t gIdx, int numThreads) {
     ChalGenome &g = genomes[static_cast<size_t>(gIdx)];
     if (g.topLoaded) {
+        if (g.needsParseCrossLink && g.botLoaded) {
+            updateGenomeParseInfo(g, numThreads);
+            g.topDirty = false;
+            g.botDirty = false;
+            g.needsParseCrossLink = false;
+        }
         return;
     }
     if (g.numTopSegs == 0 || g.topBlob.rawSize == 0) {
         g.topLoaded = true;
+        g.needsParseCrossLink = false;
         return;
     }
-    int fd = ::open(filePath.c_str(), O_RDONLY);
+    const std::string &srcPath = g.topShardPath.empty() ? filePath : g.topShardPath;
+    int fd = ::open(srcPath.c_str(), O_RDONLY);
     if (fd < 0) {
-        throw chal_exception("Unable to open " + filePath + ": " + std::strerror(errno));
+        throw chal_exception("Unable to open " + srcPath + ": " + std::strerror(errno));
     }
     std::vector<uint8_t> raw;
     try {
@@ -1000,20 +1010,34 @@ void ChalAlignment::loadGenomeTop(int32_t gIdx, int numThreads) {
     ::close(fd);
     deserializeTopSoA(g, raw);
     g.topLoaded = true;
+    if (g.needsParseCrossLink && g.botLoaded) {
+        updateGenomeParseInfo(g, numThreads);
+        g.topDirty = false;
+        g.botDirty = false;
+        g.needsParseCrossLink = false;
+    }
 }
 
 void ChalAlignment::loadGenomeBot(int32_t gIdx, int numThreads) {
     ChalGenome &g = genomes[static_cast<size_t>(gIdx)];
     if (g.botLoaded) {
+        if (g.needsParseCrossLink && g.topLoaded) {
+            updateGenomeParseInfo(g, numThreads);
+            g.topDirty = false;
+            g.botDirty = false;
+            g.needsParseCrossLink = false;
+        }
         return;
     }
     if (g.numBotSegs == 0 || g.botBlob.rawSize == 0) {
         g.botLoaded = true;
+        g.needsParseCrossLink = false;
         return;
     }
-    int fd = ::open(filePath.c_str(), O_RDONLY);
+    const std::string &srcPath = g.botShardPath.empty() ? filePath : g.botShardPath;
+    int fd = ::open(srcPath.c_str(), O_RDONLY);
     if (fd < 0) {
-        throw chal_exception("Unable to open " + filePath + ": " + std::strerror(errno));
+        throw chal_exception("Unable to open " + srcPath + ": " + std::strerror(errno));
     }
     std::vector<uint8_t> raw;
     try {
@@ -1025,10 +1049,25 @@ void ChalAlignment::loadGenomeBot(int32_t gIdx, int numThreads) {
     ::close(fd);
     deserializeBotSoA(g, raw);
     g.botLoaded = true;
+    if (g.needsParseCrossLink && g.topLoaded) {
+        updateGenomeParseInfo(g, numThreads);
+        g.topDirty = false;
+        g.botDirty = false;
+        g.needsParseCrossLink = false;
+    }
 }
 
 void ChalAlignment::loadAllArrays(int numThreads) {
-    if (filePath.empty()) {
+    if (filePath.empty() && !isSharded) {
+        return;
+    }
+    if (isSharded) {
+        for (size_t i = 0; i < genomes.size(); ++i) {
+            int32_t gIdx = static_cast<int32_t>(i);
+            loadGenomeDna(gIdx, numThreads);
+            loadGenomeTop(gIdx, numThreads);
+            loadGenomeBot(gIdx, numThreads);
+        }
         return;
     }
     int fd = ::open(filePath.c_str(), O_RDONLY);
@@ -1069,11 +1108,14 @@ void ChalAlignment::loadAllArrays(int numThreads) {
 }
 
 void ChalAlignment::save(const std::string &outPath, bool updateInPlace, int numThreads, int zstdLevel) {
-    bool canAppendInPlace = updateInPlace && (outPath == filePath) && (existingTocOffset >= sizeof(FileHeader)) &&
+    struct stat outSt{};
+    const bool outIsRegularFile = (::stat(outPath.c_str(), &outSt) == 0 && S_ISREG(outSt.st_mode));
+    bool canAppendInPlace = updateInPlace && !isSharded && outIsRegularFile && (outPath == filePath) &&
+                            (existingTocOffset >= sizeof(FileHeader)) &&
                             (detectAlignmentFormat(outPath) == AlignmentFileFormat::CHAL);
 
-    if (!canAppendInPlace && !filePath.empty()) {
-        // Writing to a new file: ensure any unloaded blobs from source file are loaded first
+    if (!canAppendInPlace && (!filePath.empty() || isSharded)) {
+        // Writing to a new file: ensure any unloaded blobs from source file/shards are loaded first
         loadAllArrays(numThreads);
     }
 
@@ -1165,6 +1207,12 @@ void ChalAlignment::save(const std::string &outPath, bool updateInPlace, int num
         pwriteFull(fd, &hdr, sizeof(hdr), 0);
 
         filePath = outPath;
+        isSharded = false;
+        for (ChalGenome &g : genomes) {
+            g.dnaShardPath.clear();
+            g.topShardPath.clear();
+            g.botShardPath.clear();
+        }
         existingTocOffset = tocOffset;
     } catch (...) {
         ::close(fd);
@@ -1176,7 +1224,87 @@ void ChalAlignment::save(const std::string &outPath, bool updateInPlace, int num
     }
 }
 
-ChalAlignment ChalAlignment::open(const std::string &inPath, bool loadAll, int numThreads) {
+namespace {
+
+std::string dirnameOfPath(const std::string &p) {
+    size_t slash = p.find_last_of('/');
+    return (slash == std::string::npos) ? "." : p.substr(0, slash);
+}
+
+bool resolveShardedManifestPath(const std::string &inPath, std::string &outManifestPath) {
+    struct stat st{};
+    if (::stat(inPath.c_str(), &st) != 0) {
+        return false;
+    }
+    std::string cand = inPath;
+    if (S_ISDIR(st.st_mode)) {
+        while (cand.size() > 1 && cand.back() == '/') cand.pop_back();
+        cand += "/manifest.json";
+        if (::stat(cand.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+            return false;
+        }
+    } else if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
+        return false;
+    }
+
+    int fd = ::open(cand.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    char head[1024];
+    ssize_t n = ::read(fd, head, sizeof(head) - 1);
+    ::close(fd);
+    if (n <= 0) return false;
+    head[n] = '\0';
+    size_t i = 0;
+    while (i < static_cast<size_t>(n) && std::isspace(static_cast<unsigned char>(head[i]))) ++i;
+    if (i >= static_cast<size_t>(n) || head[i] != '{') return false;
+    std::string_view sv(head + i, static_cast<size_t>(n) - i);
+    if (sv.find("\"shards\"") == std::string_view::npos) return false;
+    outManifestPath = cand;
+    return true;
+}
+
+std::vector<std::string> parseManifestShardFiles(const std::string &manifestPath) {
+    std::ifstream ifs(manifestPath);
+    if (!ifs) {
+        throw chal_exception("Unable to open sharded CHAL manifest: " + manifestPath);
+    }
+    std::string json((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    size_t shPos = json.find("\"shards\"");
+    if (shPos == std::string::npos) {
+        throw chal_exception("Invalid sharded CHAL manifest (missing \"shards\"): " + manifestPath);
+    }
+    size_t arrBeg = json.find('[', shPos);
+    size_t arrEnd = (arrBeg == std::string::npos) ? std::string::npos : json.find(']', arrBeg);
+    if (arrBeg == std::string::npos || arrEnd == std::string::npos || arrEnd <= arrBeg) {
+        throw chal_exception("Invalid sharded CHAL manifest (malformed shards array): " + manifestPath);
+    }
+
+    const std::string baseDir = dirnameOfPath(manifestPath);
+    std::vector<std::string> shardPaths;
+    size_t cur = arrBeg + 1;
+    while (cur < arrEnd) {
+        size_t fKey = json.find("\"file\"", cur);
+        if (fKey == std::string::npos || fKey >= arrEnd) break;
+        size_t colon = json.find(':', fKey + 6);
+        if (colon == std::string::npos || colon >= arrEnd) break;
+        size_t q1 = json.find('"', colon + 1);
+        if (q1 == std::string::npos || q1 >= arrEnd) break;
+        size_t q2 = json.find('"', q1 + 1);
+        if (q2 == std::string::npos || q2 >= arrEnd) break;
+        std::string rel = json.substr(q1 + 1, q2 - (q1 + 1));
+        if (!rel.empty()) {
+            if (rel[0] == '/') shardPaths.push_back(rel);
+            else shardPaths.push_back(baseDir + "/" + rel);
+        }
+        cur = q2 + 1;
+    }
+    if (shardPaths.empty()) {
+        throw chal_exception("Sharded CHAL manifest contains 0 shard files: " + manifestPath);
+    }
+    return shardPaths;
+}
+
+ChalAlignment openSingleChalToc(const std::string &inPath, int numThreads) {
     int fd = ::open(inPath.c_str(), O_RDONLY);
     if (fd < 0) {
         throw chal_exception("Unable to open " + inPath + ": " + std::strerror(errno));
@@ -1247,7 +1375,115 @@ ChalAlignment ChalAlignment::open(const std::string &inPath, bool loadAll, int n
         throw;
     }
     ::close(fd);
+    return aln;
+}
 
+ChalAlignment openShardedChalManifest(const std::string &inPath,
+                                      const std::string &manifestPath,
+                                      bool loadAll,
+                                      int numThreads) {
+    const std::vector<std::string> shardFiles = parseManifestShardFiles(manifestPath);
+
+    ChalAlignment aln;
+    aln.filePath = inPath;
+    aln.isSharded = true;
+    aln.existingTocOffset = 0;
+    aln.genomes.reserve(shardFiles.size() * 2 + 1);
+    aln.genomeNameMap.reserve(shardFiles.size() * 4 + 1);
+
+    for (const std::string &shardPath : shardFiles) {
+        ChalAlignment sub = openSingleChalToc(shardPath, 1);
+        if (sub.rootGenomeIdx < 0 || sub.genomes.empty()) {
+            throw chal_exception("Empty shard CHAL archive: " + shardPath);
+        }
+        for (const auto &kv : sub.metaData) {
+            if (!aln.metaData.count(kv.first)) {
+                aln.metaData.emplace(kv.first, kv.second);
+            }
+        }
+
+        const ChalGenome &subRoot = sub.genomes[static_cast<size_t>(sub.rootGenomeIdx)];
+        int32_t mainRootIdx = -1;
+        if (aln.genomes.empty()) {
+            mainRootIdx = aln.addRootGenome(subRoot.name);
+            ChalGenome &rg = aln.genomes[static_cast<size_t>(mainRootIdx)];
+            rg.totalSequenceLength = subRoot.totalSequenceLength;
+            rg.sequences = subRoot.sequences;
+            rg.rebuildSequenceIndex();
+            rg.metaData = subRoot.metaData;
+            rg.numTopSegs = subRoot.numTopSegs;
+            rg.numBotSegs = subRoot.numBotSegs;
+            rg.botNumChildren = subRoot.botNumChildren;
+            rg.dnaBlob = subRoot.dnaBlob;
+            rg.dnaShardPath = shardPath;
+            rg.botBlob = subRoot.botBlob;
+            rg.botShardPath = shardPath;
+            rg.needsParseCrossLink = false;
+        } else {
+            mainRootIdx = aln.getGenomeIdx(subRoot.name);
+            if (mainRootIdx < 0) {
+                throw chal_exception("Sharded CHAL stitch error: internal ancestor '" + subRoot.name +
+                                     "' in " + shardPath + " was not introduced by any parent shard");
+            }
+            ChalGenome &rg = aln.genomes[static_cast<size_t>(mainRootIdx)];
+            if (rg.totalSequenceLength != subRoot.totalSequenceLength) {
+                throw chal_exception("Sharded CHAL sequence length mismatch on ancestor " + subRoot.name);
+            }
+            std::unordered_map<std::string, hal_size_t> botCounts;
+            botCounts.reserve(subRoot.sequences.size() * 2 + 1);
+            for (const ChalSequence &s : subRoot.sequences) {
+                botCounts[s.name] = s.numBotSegs;
+            }
+            hal_index_t botCursor = 0;
+            for (size_t neIdx : rg.nonEmptySeqIdxs) {
+                ChalSequence &seq = rg.sequences[neIdx];
+                seq.botSegStart = botCursor;
+                auto bit = botCounts.find(seq.name);
+                if (bit != botCounts.end()) {
+                    seq.numBotSegs = bit->second;
+                }
+                botCursor += static_cast<hal_index_t>(seq.numBotSegs);
+            }
+            rg.numBotSegs = subRoot.numBotSegs;
+            rg.botNumChildren = subRoot.botNumChildren;
+            rg.botBlob = subRoot.botBlob;
+            rg.botShardPath = shardPath;
+            rg.needsParseCrossLink = (rg.numTopSegs > 0 && rg.numBotSegs > 0);
+        }
+
+        for (int32_t scIdx : subRoot.childGenomeIdxs) {
+            const ChalGenome &sc = sub.genomes[static_cast<size_t>(scIdx)];
+            int32_t cIdx = aln.addLeafGenome(sc.name, subRoot.name, sc.branchLength);
+            ChalGenome &cg = aln.genomes[static_cast<size_t>(cIdx)];
+            cg.totalSequenceLength = sc.totalSequenceLength;
+            cg.sequences = sc.sequences;
+            cg.rebuildSequenceIndex();
+            cg.metaData = sc.metaData;
+            cg.numTopSegs = sc.numTopSegs;
+            cg.numBotSegs = 0;
+            cg.botNumChildren = 0;
+            cg.dnaBlob = sc.dnaBlob;
+            cg.dnaShardPath = shardPath;
+            cg.topBlob = sc.topBlob;
+            cg.topShardPath = shardPath;
+            cg.needsParseCrossLink = false;
+        }
+    }
+
+    if (loadAll) {
+        aln.loadAllArrays(numThreads);
+    }
+    return aln;
+}
+
+} // namespace
+
+ChalAlignment ChalAlignment::open(const std::string &inPath, bool loadAll, int numThreads) {
+    std::string manifestPath;
+    if (resolveShardedManifestPath(inPath, manifestPath)) {
+        return openShardedChalManifest(inPath, manifestPath, loadAll, numThreads);
+    }
+    ChalAlignment aln = openSingleChalToc(inPath, numThreads);
     if (loadAll) {
         aln.loadAllArrays(numThreads);
     }
@@ -1261,6 +1497,13 @@ AlignmentFileFormat detectAlignmentFormat(const std::string &path) {
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) {
         return AlignmentFileFormat::MISSING;
+    }
+    std::string mf;
+    if (resolveShardedManifestPath(path, mf)) {
+        return AlignmentFileFormat::CHAL;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        return AlignmentFileFormat::UNKNOWN;
     }
     if (st.st_size == 0) {
         return AlignmentFileFormat::EMPTY;

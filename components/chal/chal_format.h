@@ -104,15 +104,19 @@ struct ChalGenome {
 
     std::map<std::string, std::string> metaData;
 
-    // On-disk payload locations
+    // On-disk payload locations (optional per-aspect shard paths when opened from --shardSubtrees directory)
     BlobLoc dnaBlob;
     BlobLoc topBlob;
     BlobLoc botBlob;
+    std::string dnaShardPath;
+    std::string topShardPath;
+    std::string botShardPath;
 
     // Loaded flags & dirty flags (for fast incremental append without rewriting untouched genomes)
     bool dnaLoaded = false;
     bool topLoaded = false;
     bool botLoaded = false;
+    bool needsParseCrossLink = false;
     bool dnaDirty = false;
     bool topDirty = false;
     bool botDirty = false;
@@ -278,6 +282,7 @@ std::unique_ptr<NewickNode> parseNewick(const std::string &newickStr);
 
 struct ChalAlignment {
     std::string filePath;
+    bool isSharded = false;
     int32_t rootGenomeIdx = -1;
     std::vector<ChalGenome> genomes;
     std::unordered_map<std::string, int32_t> genomeNameMap;

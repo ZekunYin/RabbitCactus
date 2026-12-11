@@ -87,6 +87,14 @@ static char *extractChalFragment(const chal::ChalAlignment &aln,
     if (!foundGenome->dnaAscii.empty()) {
         std::memcpy(out, foundGenome->dnaAscii.data() + globalStart, static_cast<size_t>(length));
     } else {
+        if (!foundGenome->dnaLoaded) {
+            static std::mutex s_lazyDnaLocks[64];
+            int32_t gIdx = foundGenome->genomeIdx;
+            std::lock_guard<std::mutex> lk(s_lazyDnaLocks[static_cast<uint32_t>(gIdx) & 63u]);
+            if (!foundGenome->dnaLoaded) {
+                const_cast<chal::ChalAlignment &>(aln).loadGenomeDna(gIdx, 1);
+            }
+        }
         chal::unpackDnaSlice(foundGenome->dnaPacked.data(), globalStart, static_cast<chal::hal_size_t>(length), out);
     }
     out[length] = '\0';
@@ -274,7 +282,7 @@ stSet *load_sequences_from_hal_file(char *hal_file, int *hal_handle) {
         st_errAbort(const_cast<char *>("taffy in RabbitCactus expects a CHAL0001 archive (got non-CHAL file: %s).\n"),
                     hal_file);
     }
-    auto ptr = std::make_unique<chal::ChalAlignment>(chal::ChalAlignment::open(hal_file, /*loadAll=*/true, /*numThreads=*/4));
+    auto ptr = std::make_unique<chal::ChalAlignment>(chal::ChalAlignment::open(hal_file, /*loadAll=*/false, /*numThreads=*/4));
     stSet *speciesSet = stSet_construct3(stHash_stringKey, stHash_stringEqualKey, std::free);
     for (const chal::ChalGenome &g : ptr->genomes) {
         stSet_insert(speciesSet, stString_copy(g.name.c_str()));

@@ -41,6 +41,8 @@ static void printHelp() {
               << "  --root <event>          Subtree ancestor root to reconstruct\n"
               << "  --maxCores <N>          Total CPU threads to use [default: all hardware threads]\n"
               << "  --consCores <N>         Threads for cactus_consolidated [default: maxCores]\n"
+              << "  --shardSubtrees <dir>   Write B10K per-ancestor .chal shards + manifest.json\n"
+              << "  --noMonolithicHal       Skip monolithic .hal merge when --shardSubtrees is set\n"
               << "  --workDir <dir>         Scratch directory when /dev/shm is insufficient\n"
               << "  --maxOutgroups <N>      Override max_num_outgroups\n"
               << "  --chromInfo <tsv>       Sex chromosome specification file\n"
@@ -79,6 +81,8 @@ int main(int argc, char **argv) {
             else if (arg == "--root")             opts.rootEvent     = nextVal();
             else if (arg == "--chromInfo")        opts.chromInfoPath = nextVal();
             else if (arg == "--workDir")          opts.workDir       = nextVal();
+            else if (arg == "--shardSubtrees")    opts.shardSubtreesDir = nextVal();
+            else if (arg == "--noMonolithicHal")  opts.noMonolithicHal = true;
             else if (arg == "--logFile")          opts.logFilePath   = nextVal();
             else if (arg == "--maxCores" || arg == "--threads") opts.maxCores = std::stoi(nextVal());
             else if (arg == "--consCores")        opts.consCores     = std::stoi(nextVal());
@@ -114,7 +118,12 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (posArgs.size() == 2) {
+        if (opts.noMonolithicHal && !opts.shardSubtreesDir.empty() && !posArgs.empty()) {
+            opts.seqFilePath = (posArgs.size() == 1) ? posArgs[0] : posArgs[1];
+            opts.outputHalPath.clear();
+        } else if (posArgs.size() == 1 && !opts.shardSubtreesDir.empty()) {
+            opts.seqFilePath = posArgs[0];
+        } else if (posArgs.size() == 2) {
             opts.seqFilePath   = posArgs[0];
             opts.outputHalPath = posArgs[1];
         } else if (posArgs.size() >= 3) {
@@ -124,6 +133,9 @@ int main(int argc, char **argv) {
         } else {
             printHelp();
             return 1;
+        }
+        if (opts.noMonolithicHal && !opts.shardSubtreesDir.empty()) {
+            opts.outputHalPath.clear();
         }
 
         EngineBinPaths bins = EngineBinPaths::discover(argv[0]);

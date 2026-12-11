@@ -221,7 +221,7 @@ int main(int argc, char *argv[]) {
 
     try {
         int threads = resolveThreadCount(maxCores);
-        ChalAlignment aln = ChalAlignment::open(halPath, /*loadAll=*/true, threads);
+        ChalAlignment aln = ChalAlignment::open(halPath, /*loadAll=*/false, threads);
         if (aln.genomes.empty()) {
             throw chal_exception("Empty .chal archive: " + halPath);
         }
@@ -297,51 +297,61 @@ int main(int argc, char *argv[]) {
         std::vector<std::vector<uint8_t>> compressedChunks(isGzip ? nChunks : 0);
         std::vector<std::vector<char>>    plainChunks(isGzip ? 0 : nChunks);
 
-        #pragma omp parallel num_threads(threads)
-        {
-            std::vector<char> rawMaf;
-            std::vector<char> normMaf;
+        const size_t waveSize = batchExporter.isStreamingMode()
+            ? std::max<size_t>(1, static_cast<size_t>(threads) * 2)
+            : std::max<size_t>(1, nChunks);
 
-            #pragma omp for schedule(dynamic, 1)
-            for (size_t ci = 0; ci < nChunks; ++ci) {
-                const ChunkRange &cr = chunks[ci];
-                batchExporter.exportChunkToBuffer(cr.seqName, cr.start,
-                                                  static_cast<hal_size_t>(cr.end - cr.start),
-                                                  1, rawMaf);
-                if (outType == "raw") {
-                    const char *p   = rawMaf.data();
-                    const char *end = p + rawMaf.size();
-                    if (ci > 0) {
-                        /* Strip leading '#' lines on chunks > 0 */
-                        while (p < end) {
-                            const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
-                            const char *next = nl ? (nl + 1) : end;
-                            if (p[0] != '#') break;
-                            p = next;
+        for (size_t wBase = 0; wBase < nChunks; wBase += waveSize) {
+            const size_t wEnd = std::min(nChunks, wBase + waveSize);
+            #pragma omp parallel num_threads(threads)
+            {
+                std::vector<char> rawMaf;
+                std::vector<char> normMaf;
+
+                #pragma omp for schedule(dynamic, 1)
+                for (size_t ci = wBase; ci < wEnd; ++ci) {
+                    const ChunkRange &cr = chunks[ci];
+                    batchExporter.exportChunkToBuffer(cr.seqName, cr.start,
+                                                      static_cast<hal_size_t>(cr.end - cr.start),
+                                                      1, rawMaf);
+                    if (outType == "raw") {
+                        const char *p   = rawMaf.data();
+                        const char *end = p + rawMaf.size();
+                        if (ci > 0) {
+                            /* Strip leading '#' lines on chunks > 0 */
+                            while (p < end) {
+                                const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                                const char *next = nl ? (nl + 1) : end;
+                                if (p[0] != '#') break;
+                                p = next;
+                            }
+                        }
+                        const size_t rem = static_cast<size_t>(end - p);
+                        if (isGzip) {
+                            compressBgzfBlocks(p, rem, 6, compressedChunks[ci]);
+                        } else {
+                            plainChunks[ci].assign(p, end);
+                        }
+                    } else {
+                        MafNormOptions normOpts;
+                        normOpts.maxBlockLengthToMerge = maxBlockMerge;
+                        normOpts.maxGapLength          = maxGapLen;
+                        normOpts.fractionSharedRows    = fracSharedRows;
+                        normOpts.filterGapCausingDupes = filterGapDupes;
+                        normOpts.emitHeader            = ((static_cast<int64_t>(ci) % effBatchSize) == 0);
+
+                        normalizeAndSortMafChunkInMemory(aln, rawMaf.data(), rawMaf.size(),
+                                                         genomeList, normOpts, normMaf);
+                        if (isGzip) {
+                            compressBgzfBlocks(normMaf.data(), normMaf.size(), 6, compressedChunks[ci]);
+                        } else {
+                            plainChunks[ci] = std::move(normMaf);
                         }
                     }
-                    const size_t rem = static_cast<size_t>(end - p);
-                    if (isGzip) {
-                        compressBgzfBlocks(p, rem, 6, compressedChunks[ci]);
-                    } else {
-                        plainChunks[ci].assign(p, end);
-                    }
-                } else {
-                    MafNormOptions normOpts;
-                    normOpts.maxBlockLengthToMerge = maxBlockMerge;
-                    normOpts.maxGapLength          = maxGapLen;
-                    normOpts.fractionSharedRows    = fracSharedRows;
-                    normOpts.filterGapCausingDupes = filterGapDupes;
-                    normOpts.emitHeader            = ((static_cast<int64_t>(ci) % effBatchSize) == 0);
-
-                    normalizeAndSortMafChunkInMemory(aln, rawMaf.data(), rawMaf.size(),
-                                                     genomeList, normOpts, normMaf);
-                    if (isGzip) {
-                        compressBgzfBlocks(normMaf.data(), normMaf.size(), 6, compressedChunks[ci]);
-                    } else {
-                        plainChunks[ci] = std::move(normMaf);
-                    }
                 }
+            }
+            if (batchExporter.isStreamingMode()) {
+                batchExporter.evictStreamingCachesIfNeeded();
             }
         }
 

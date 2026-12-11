@@ -1,14 +1,17 @@
 #include "chal_maf_export.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <omp.h>
 #include <sstream>
 #include <sys/stat.h>
@@ -65,8 +68,94 @@ struct MafContext {
     std::vector<std::vector<uint32_t>> genomeSeqToSortKey; // [gIdx][seqIdx] -> sortKey
     hal_index_t effectiveMaxBlockLen = 1000;
 
+    // On-demand / streaming shard state (activated automatically for large B10K sharded trees or RC_CHAL_STREAM_SHARDS=1)
+    bool streamingShards = false;
+    uint64_t dnaCacheBudgetBytes = 8ULL << 30;
+    uint64_t segCacheBudgetBytes = 24ULL << 30;
+    mutable std::atomic<uint64_t> loadedDnaBytes{0};
+    mutable std::atomic<uint64_t> loadedSegBytes{0};
+    mutable std::unique_ptr<std::atomic<uint8_t>[]> segState;
+    mutable std::unique_ptr<std::atomic<uint8_t>[]> dnaState;
+    mutable std::mutex segLocks[64];
+    mutable std::mutex dnaLocks[64];
+
     MafContext(ChalAlignment &a, const ChalMafOptions &o) : aln(a), opts(o) {
         effectiveMaxBlockLen = (opts.maxBlockLen <= 0) ? std::numeric_limits<hal_index_t>::max() : opts.maxBlockLen;
+    }
+
+    inline void ensureGenomeSegs(int32_t gIdx) const {
+        const size_t idx = static_cast<size_t>(gIdx);
+        if (__builtin_expect(segState[idx].load(std::memory_order_acquire) == 2, 1)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(segLocks[idx & 63u]);
+        if (segState[idx].load(std::memory_order_relaxed) != 2) {
+            aln.loadGenomeTop(gIdx, 1);
+            aln.loadGenomeBot(gIdx, 1);
+            const ChalGenome &g = aln.genomes[idx];
+            loadedSegBytes.fetch_add(g.topBlob.rawSize + g.botBlob.rawSize, std::memory_order_relaxed);
+            segState[idx].store(2, std::memory_order_release);
+        }
+    }
+
+    inline void ensureGenomeDna(int32_t gIdx, int numThreads = 1) const {
+        const size_t idx = static_cast<size_t>(gIdx);
+        if (__builtin_expect(dnaState[idx].load(std::memory_order_acquire) == 2, 1)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(dnaLocks[idx & 63u]);
+        if (dnaState[idx].load(std::memory_order_relaxed) != 2) {
+            aln.loadGenomeDna(gIdx, numThreads);
+            const ChalGenome &g = aln.genomes[idx];
+            loadedDnaBytes.fetch_add(g.dnaPacked.size(), std::memory_order_relaxed);
+            dnaState[idx].store(2, std::memory_order_release);
+        }
+    }
+
+    // Must ONLY be called at synchronized chunk/wave boundaries when zero worker threads are traversing `aln`!
+    void evictStreamingCachesIfNeeded() {
+        if (!streamingShards) {
+            return;
+        }
+        const size_t nGen = aln.genomes.size();
+        if (loadedDnaBytes.load(std::memory_order_relaxed) > dnaCacheBudgetBytes) {
+            for (size_t i = 0; i < nGen; ++i) {
+                if (static_cast<int32_t>(i) == refGenomeIdx) continue;
+                if (dnaState[i].load(std::memory_order_relaxed) == 2) {
+                    ChalGenome &g = aln.genomes[i];
+                    const uint64_t sz = g.dnaPacked.size();
+                    std::vector<uint8_t>().swap(g.dnaPacked);
+                    g.dnaLoaded = false;
+                    dnaState[i].store(0, std::memory_order_relaxed);
+                    uint64_t cur = loadedDnaBytes.load(std::memory_order_relaxed);
+                    loadedDnaBytes.store((cur >= sz) ? (cur - sz) : 0ULL, std::memory_order_relaxed);
+                }
+            }
+        }
+        if (loadedSegBytes.load(std::memory_order_relaxed) > segCacheBudgetBytes) {
+            for (size_t i = 0; i < nGen; ++i) {
+                if (static_cast<int32_t>(i) == refGenomeIdx) continue;
+                if (segState[i].load(std::memory_order_relaxed) == 2) {
+                    ChalGenome &g = aln.genomes[i];
+                    const uint64_t sz = g.topBlob.rawSize + g.botBlob.rawSize;
+                    std::vector<hal_index_t>().swap(g.topStart);
+                    std::vector<hal_index_t>().swap(g.topBottomParse);
+                    std::vector<hal_index_t>().swap(g.topNextParalogy);
+                    std::vector<hal_index_t>().swap(g.topParent);
+                    std::vector<uint8_t>().swap(g.topParentRev);
+                    std::vector<hal_index_t>().swap(g.botStart);
+                    std::vector<hal_index_t>().swap(g.botTopParse);
+                    std::vector<hal_index_t>().swap(g.botChildIdx);
+                    std::vector<uint8_t>().swap(g.botChildRev);
+                    g.topLoaded = false;
+                    g.botLoaded = false;
+                    g.needsParseCrossLink = (g.numTopSegs > 0 && g.numBotSegs > 0);
+                    segState[i].store(0, std::memory_order_relaxed);
+                    uint64_t cur = loadedSegBytes.load(std::memory_order_relaxed);
+                    loadedSegBytes.store((cur >= sz) ? (cur - sz) : 0ULL, std::memory_order_relaxed);
+                }
+            }
+        }
     }
 
     void init() {
@@ -133,35 +222,68 @@ struct MafContext {
             }
         }
 
-        // Load required segment & DNA arrays and unpack DNA in parallel across genomes
-        int outerThreads = std::max(1, std::min(opts.numThreads, static_cast<int>(nGen)));
-        int innerThreads = std::max(1, opts.numThreads / outerThreads);
-        bool loadErr = false;
-        std::string loadErrMsg;
-#pragma omp parallel for num_threads(outerThreads) schedule(dynamic, 1) if (outerThreads > 1)
+        segState = std::make_unique<std::atomic<uint8_t>[]>(nGen);
+        dnaState = std::make_unique<std::atomic<uint8_t>[]>(nGen);
+        uint64_t estEmitDnaBytes = 0;
+        uint64_t estScopeSegBytes = 0;
         for (size_t i = 0; i < nGen; ++i) {
-            try {
-                if (scopeMask[i] || opts.global) {
-                    aln.loadGenomeTop(static_cast<int32_t>(i), innerThreads);
-                    aln.loadGenomeBot(static_cast<int32_t>(i), innerThreads);
-                }
-                if (emitMask[i] || opts.printTree) {
-                    aln.loadGenomeDna(static_cast<int32_t>(i), innerThreads);
-                    ChalGenome &g = aln.genomes[i];
-                    if (g.dnaAscii.size() != g.totalSequenceLength) {
-                        unpackFullGenomeDna(g.dnaPacked.data(), g.totalSequenceLength, g.dnaAscii, innerThreads);
-                    }
-                }
-            } catch (const std::exception &e) {
-#pragma omp critical
-                {
-                    loadErr = true;
-                    loadErrMsg = e.what();
-                }
+            segState[i].store(0, std::memory_order_relaxed);
+            dnaState[i].store(0, std::memory_order_relaxed);
+            if (emitMask[i] || opts.printTree) {
+                estEmitDnaBytes += aln.genomes[i].totalSequenceLength;
+            }
+            if (scopeMask[i] || opts.global) {
+                estScopeSegBytes += aln.genomes[i].topBlob.rawSize + aln.genomes[i].botBlob.rawSize;
             }
         }
-        if (loadErr) {
-            throw chal_exception(loadErrMsg);
+
+        const char *forceStreamEnv = std::getenv("RC_CHAL_STREAM_SHARDS");
+        const bool forceStream = (forceStreamEnv != nullptr && forceStreamEnv[0] == '1');
+        if (const char *capEnv = std::getenv("RC_CHAL_STREAM_CACHE_BYTES")) {
+            uint64_t cap = std::strtoull(capEnv, nullptr, 10);
+            dnaCacheBudgetBytes = cap;
+            segCacheBudgetBytes = cap;
+        }
+        streamingShards = forceStream ||
+                          (aln.isSharded && (estEmitDnaBytes > (16ULL << 30) || estScopeSegBytes > (32ULL << 30))) ||
+                          (estEmitDnaBytes > (32ULL << 30));
+
+        if (streamingShards) {
+            /* Preload ONLY the reference genome's segment tables; all other shards load lazily on demand! */
+            ensureGenomeSegs(refGenomeIdx);
+        } else {
+            // Load required segment & DNA arrays and unpack DNA in parallel across genomes
+            int outerThreads = std::max(1, std::min(opts.numThreads, static_cast<int>(nGen)));
+            int innerThreads = std::max(1, opts.numThreads / outerThreads);
+            bool loadErr = false;
+            std::string loadErrMsg;
+#pragma omp parallel for num_threads(outerThreads) schedule(dynamic, 1) if (outerThreads > 1)
+            for (size_t i = 0; i < nGen; ++i) {
+                try {
+                    if (scopeMask[i] || opts.global) {
+                        aln.loadGenomeTop(static_cast<int32_t>(i), innerThreads);
+                        aln.loadGenomeBot(static_cast<int32_t>(i), innerThreads);
+                        segState[i].store(2, std::memory_order_release);
+                    }
+                    if (emitMask[i] || opts.printTree) {
+                        aln.loadGenomeDna(static_cast<int32_t>(i), innerThreads);
+                        ChalGenome &g = aln.genomes[i];
+                        if (g.dnaAscii.size() != g.totalSequenceLength) {
+                            unpackFullGenomeDna(g.dnaPacked.data(), g.totalSequenceLength, g.dnaAscii, innerThreads);
+                        }
+                        dnaState[i].store(2, std::memory_order_release);
+                    }
+                } catch (const std::exception &e) {
+#pragma omp critical
+                    {
+                        loadErr = true;
+                        loadErrMsg = e.what();
+                    }
+                }
+            }
+            if (loadErr) {
+                throw chal_exception(loadErrMsg);
+            }
         }
 
         // Sort genomes by name to assign global SequenceLess sortKey
@@ -241,6 +363,7 @@ class IntervalRunExtractor {
         if (pBotIdx == NULL_INDEX || g.parentGenomeIdx < 0) {
             return false;
         }
+        ctx.ensureGenomeSegs(g.parentGenomeIdx);
         const ChalGenome &pg = ctx.aln.genomes[static_cast<size_t>(g.parentGenomeIdx)];
         int32_t slot = pg.getChildSlot(gIdx);
         return slot >= 0 && pg.botChildIndex(pBotIdx, static_cast<uint32_t>(slot)) == tIdx;
@@ -249,6 +372,7 @@ class IntervalRunExtractor {
     uint32_t extractAt(int32_t startGenomeIdx, hal_index_t startGenomePos, hal_index_t maxAllowedLen) {
         tempHits.clear();
         _runLen = maxAllowedLen;
+        ctx.ensureGenomeSegs(startGenomeIdx);
         const ChalGenome &rg = ctx.aln.genomes[static_cast<size_t>(startGenomeIdx)];
 
         if (rg.numTopSegs > 0) {
@@ -326,6 +450,7 @@ class IntervalRunExtractor {
             return;
         }
 
+        ctx.ensureGenomeSegs(pGIdx);
         const ChalGenome &pg = ctx.aln.genomes[static_cast<size_t>(pGIdx)];
         hal_index_t tStart = g.topStart[static_cast<size_t>(tIdx)];
         hal_index_t tEnd = g.topStart[static_cast<size_t>(tIdx) + 1];
@@ -360,6 +485,7 @@ class IntervalRunExtractor {
             return;
         }
 
+        ctx.ensureGenomeSegs(cGIdx);
         const ChalGenome &cg = ctx.aln.genomes[static_cast<size_t>(cGIdx)];
         hal_index_t bStart = g.botStart[static_cast<size_t>(bIdx)];
         hal_index_t bEnd = g.botStart[static_cast<size_t>(bIdx) + 1];
@@ -762,14 +888,27 @@ void formatSingleBlock(const MafContext &ctx,
             }
 
             char *dst = seqScratch.data() + static_cast<size_t>(rowIdx) * W + colOff;
-            const char *seqAscii = ctx.seqMetaByKey[key].dnaAscii;
-            if (!hits[h].rev) {
-                const char *src = seqAscii + hits[h].seqRelPos + sl.offsetInRun;
-                std::memcpy(dst, src, len);
+            const SeqMeta &rowSm = ctx.seqMetaByKey[key];
+            const char *seqAscii = rowSm.dnaAscii;
+            if (seqAscii != nullptr) {
+                if (!hits[h].rev) {
+                    const char *src = seqAscii + hits[h].seqRelPos + sl.offsetInRun;
+                    std::memcpy(dst, src, len);
+                } else {
+                    const char *src = seqAscii + (hits[h].seqRelPos - static_cast<hal_index_t>(sl.offsetInRun));
+                    for (uint32_t k = 0; k < len; ++k) {
+                        dst[k] = static_cast<char>(kRevCompAscii[static_cast<uint8_t>(src[-static_cast<ptrdiff_t>(k)])]);
+                    }
+                }
             } else {
-                const char *src = seqAscii + (hits[h].seqRelPos - static_cast<hal_index_t>(sl.offsetInRun));
-                for (uint32_t k = 0; k < len; ++k) {
-                    dst[k] = static_cast<char>(kRevCompAscii[static_cast<uint8_t>(src[-static_cast<ptrdiff_t>(k)])]);
+                const uint8_t *packed = ctx.aln.genomes[static_cast<size_t>(rowSm.genomeIdx)].dnaPacked.data();
+                if (!hits[h].rev) {
+                    hal_index_t gStart = rowSm.seqStartPos + hits[h].seqRelPos + static_cast<hal_index_t>(sl.offsetInRun);
+                    unpackDnaSlice(packed, gStart, len, dst);
+                } else {
+                    hal_index_t gHighest = rowSm.seqStartPos + (hits[h].seqRelPos - static_cast<hal_index_t>(sl.offsetInRun));
+                    hal_index_t gLowStart = gHighest - static_cast<hal_index_t>(len) + 1;
+                    unpackDnaSliceRevComp(packed, gLowStart, len, dst);
                 }
             }
         }
@@ -1078,6 +1217,28 @@ void convertSequenceFast(MafContext &ctx,
     const size_t nBlocks = allBlocks.size();
     if (nBlocks == 0) {
         return;
+    }
+
+    if (ctx.streamingShards) {
+        std::vector<int32_t> needDnaGenomes;
+        std::vector<uint8_t> seenGen(ctx.aln.genomes.size(), 0);
+        for (const BlockRowSpec &rs : allRows) {
+            int32_t gIdx = ctx.seqMetaByKey[rs.seqSortKey].genomeIdx;
+            if (gIdx >= 0 && !seenGen[static_cast<size_t>(gIdx)]) {
+                seenGen[static_cast<size_t>(gIdx)] = 1;
+                if (ctx.dnaState[static_cast<size_t>(gIdx)].load(std::memory_order_acquire) != 2) {
+                    needDnaGenomes.push_back(gIdx);
+                }
+            }
+        }
+        if (!needDnaGenomes.empty()) {
+            int loadT = std::max(1, std::min(ctx.opts.numThreads, static_cast<int>(needDnaGenomes.size())));
+            int innerT = std::max(1, ctx.opts.numThreads / loadT);
+#pragma omp parallel for num_threads(loadT) schedule(dynamic, 1) if (loadT > 1)
+            for (size_t k = 0; k < needDnaGenomes.size(); ++k) {
+                ctx.ensureGenomeDna(needDnaGenomes[k], innerT);
+            }
+        }
     }
 
     int fmtThreads = std::max(1, std::min(ctx.opts.numThreads, static_cast<int>((nBlocks + 63) / 64)));
@@ -1420,6 +1581,7 @@ class GeneralColumnIterator {
         if (pBotIdx == NULL_INDEX || g.parentGenomeIdx < 0) {
             return false;
         }
+        ctx.ensureGenomeSegs(g.parentGenomeIdx);
         const ChalGenome &pg = ctx.aln.genomes[static_cast<size_t>(g.parentGenomeIdx)];
         int32_t slot = pg.getChildSlot(gIdx);
         return slot >= 0 && pg.botChildIndex(pBotIdx, static_cast<uint32_t>(slot)) == tIdx;
@@ -1454,6 +1616,7 @@ class GeneralColumnIterator {
         }
 
         int32_t pGIdx = g.parentGenomeIdx;
+        ctx.ensureGenomeSegs(pGIdx);
         const ChalGenome &pg = ctx.aln.genomes[static_cast<size_t>(pGIdx)];
         const ChalSequence *pSeq = pg.getSequenceBySite(pg.botStart[static_cast<size_t>(pBotIdx)]);
         assert(pSeq != nullptr);
@@ -1562,6 +1725,7 @@ class GeneralColumnIterator {
             hal_index_t lp = g.topParent[static_cast<size_t>(leftN)];
             hal_index_t rp = g.topParent[static_cast<size_t>(rightN)];
             if (lp != NULL_INDEX && rp != NULL_INDEX) {
+                ctx.ensureGenomeSegs(g.parentGenomeIdx);
                 const ChalGenome &pg = ctx.aln.genomes[static_cast<size_t>(g.parentGenomeIdx)];
                 const ChalSequence *lps = pg.getSequenceBySite(pg.botStart[static_cast<size_t>(lp)]);
                 const ChalSequence *rps = pg.getSequenceBySite(pg.botStart[static_cast<size_t>(rp)]);
@@ -1597,6 +1761,7 @@ class GeneralColumnIterator {
         int32_t gIdx = top.genomeIdx;
         hal_index_t pos = top.index;
         bool rev = top.reversed;
+        ctx.ensureGenomeSegs(gIdx);
         const ChalGenome &g = ctx.aln.genomes[static_cast<size_t>(gIdx)];
 
         if (g.numTopSegs > 0) {
@@ -1638,6 +1803,7 @@ class GeneralColumnIterator {
         if (!ctx.scopeMask[static_cast<size_t>(pGIdx)]) return;
         if (ctx.opts.noDupes && !isCanonParalog(gIdx, tIdx)) return;
 
+        ctx.ensureGenomeSegs(pGIdx);
         const ChalGenome &pg = ctx.aln.genomes[static_cast<size_t>(pGIdx)];
         hal_index_t startOff = tRev ? (g.topStart[static_cast<size_t>(tIdx) + 1] - 1 - tPos)
                                     : (tPos - g.topStart[static_cast<size_t>(tIdx)]);
@@ -1670,6 +1836,7 @@ class GeneralColumnIterator {
         hal_index_t cTopIdx = g.botChildIndex(bIdx, cSlot);
         if (cTopIdx == NULL_INDEX) return;
 
+        ctx.ensureGenomeSegs(cGIdx);
         const ChalGenome &cg = ctx.aln.genomes[static_cast<size_t>(cGIdx)];
         hal_index_t startOff = bRev ? (g.botStart[static_cast<size_t>(bIdx) + 1] - 1 - bPos)
                                     : (bPos - g.botStart[static_cast<size_t>(bIdx)]);
@@ -1831,6 +1998,7 @@ struct GeneralMafBlock {
             hal_index_t cTopIdx = g.botChildIndex(bIdx, c);
             if (cTopIdx == NULL_INDEX) continue;
             int32_t cGIdx = g.childGenomeIdxs[c];
+            ctx.ensureGenomeSegs(cGIdx);
             const ChalGenome &cg = ctx.aln.genomes[static_cast<size_t>(cGIdx)];
             bool cRev = bRev ^ g.botChildReversed(bIdx, c);
             hal_index_t cPos = cRev ? (cg.topStart[static_cast<size_t>(cTopIdx) + 1] - 1 - startOff)
@@ -1890,6 +2058,7 @@ struct GeneralMafBlock {
         hal_index_t rootBotIdx = NULL_INDEX;
         int32_t rootG = -1;
 
+        ctx.ensureGenomeSegs(curG);
         const ChalGenome &g0 = ctx.aln.genomes[static_cast<size_t>(curG)];
         if (g0.numTopSegs == 0) {
             rootG = curG;
@@ -1900,6 +2069,7 @@ struct GeneralMafBlock {
                 return makeTreeNode(curG, curPos, modifyEntries);
             }
             while (true) {
+                ctx.ensureGenomeSegs(curG);
                 const ChalGenome &cg = ctx.aln.genomes[static_cast<size_t>(curG)];
                 hal_index_t ct = cg.findTopSegAtSite(curPos);
                 hal_index_t pBot = cg.topParent[static_cast<size_t>(ct)];
@@ -1909,6 +2079,7 @@ struct GeneralMafBlock {
                     break;
                 }
                 int32_t pG = cg.parentGenomeIdx;
+                ctx.ensureGenomeSegs(pG);
                 const ChalGenome &pg = ctx.aln.genomes[static_cast<size_t>(pG)];
                 hal_index_t sOff = curRev ? (cg.topStart[static_cast<size_t>(ct) + 1] - 1 - curPos)
                                           : (curPos - cg.topStart[static_cast<size_t>(ct)]);
@@ -2039,7 +2210,15 @@ struct GeneralMafBlock {
                 e.length = 0;
             }
             ++e.length;
-            char base = ctx.seqMetaByKey[h.seqSortKey].dnaAscii[h.seqRelPos];
+            const SeqMeta &hSm = ctx.seqMetaByKey[h.seqSortKey];
+            char base;
+            if (hSm.dnaAscii != nullptr) {
+                base = hSm.dnaAscii[h.seqRelPos];
+            } else {
+                ctx.ensureGenomeDna(hSm.genomeIdx, 1);
+                base = dnaUnpackBase(ctx.aln.genomes[static_cast<size_t>(hSm.genomeIdx)].dnaPacked.data(),
+                                     hSm.seqStartPos + h.seqRelPos);
+            }
             if (h.rev) {
                 base = static_cast<char>(kRevCompAscii[static_cast<uint8_t>(base)]);
             }
@@ -2268,6 +2447,7 @@ void runChal2Maf(ChalAlignment &aln, const ChalMafOptions &opts) {
         } else {
             convertSequenceGeneral(ctx, generalBlock, sink, seq, s, l);
         }
+        ctx.evictStreamingCachesIfNeeded();
     };
 
     if (!opts.refTargetsPath.empty()) {
@@ -2376,6 +2556,14 @@ void ChalMafBatchExporter::exportChunkToBuffer(const std::string &refSeqName,
         GeneralMafBlock generalBlock(impl_->ctx);
         convertSequenceGeneral(impl_->ctx, generalBlock, sink, *seq, start, length);
     }
+}
+
+bool ChalMafBatchExporter::isStreamingMode() const {
+    return impl_->ctx.streamingShards;
+}
+
+void ChalMafBatchExporter::evictStreamingCachesIfNeeded() const {
+    impl_->ctx.evictStreamingCachesIfNeeded();
 }
 
 } // namespace chal

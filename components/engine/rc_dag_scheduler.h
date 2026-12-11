@@ -13,6 +13,7 @@ namespace rc_engine {
 struct EngineRunOptions {
     std::string seqFilePath;
     std::string outputHalPath;
+    std::string shardSubtreesDir; /* Optional B10K clade-sharded .chal output directory */
     std::string configPath;
     std::string rootEvent;
     std::string chromInfoPath;
@@ -28,6 +29,7 @@ struct EngineRunOptions {
     bool     remask          = false;
     bool     skipPreprocessor = false;
     bool     validateHal     = false;
+    bool     noMonolithicHal = false;
     bool     verbose         = true;
 };
 
@@ -48,6 +50,8 @@ struct EngineRunStats {
     double totalWallSeconds  = 0.0;
     size_t totalChunkPairsAligned = 0;
     size_t totalAncestorsBuilt    = 0;
+    uint64_t peakShmWindowBytes   = 0;
+    size_t reclaimedSeqEvents     = 0;
 };
 
 EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const EngineBinPaths &bins);

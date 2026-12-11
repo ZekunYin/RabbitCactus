@@ -20,6 +20,7 @@
 #include <mutex>
 #include <omp.h>
 #include <sched.h>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <sys/statvfs.h>
@@ -462,6 +463,22 @@ struct NodeSharedSeqView {
         o.winHandle = nullptr;
         o.basePtr = nullptr;
         o.byteLen = 0;
+    }
+
+    NodeSharedSeqView &operator=(NodeSharedSeqView &&o) noexcept {
+        if (this != &o) {
+            if (mpi && winHandle) {
+                mpi->free_node_shared(basePtr, byteLen, winHandle);
+            }
+            mpi       = o.mpi;
+            winHandle = o.winHandle;
+            basePtr   = o.basePtr;
+            byteLen   = o.byteLen;
+            o.winHandle = nullptr;
+            o.basePtr   = nullptr;
+            o.byteLen   = 0;
+        }
+        return *this;
     }
 
     ~NodeSharedSeqView() {
@@ -930,6 +947,9 @@ static void validateChalGenomesRank0(const std::string &chalPath,
         if (checkedSeqs != cg.sequences.size()) {
             throw std::runtime_error("HAL validation sequence count mismatch in " + evName);
         }
+        /* Release packed DNA immediately so validating 10,000 leaves takes O(1) RAM */
+        std::vector<uint8_t>().swap(aln.genomes[static_cast<size_t>(gIdx)].dnaPacked);
+        aln.genomes[static_cast<size_t>(gIdx)].dnaLoaded = false;
     }
 }
 
@@ -1101,11 +1121,142 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                                             /*allowForkParallel=*/false);
     }
 
+    const std::string effectiveShardDir = !mopts.shardSubtreesDir.empty() ? mopts.shardSubtreesDir : opts.shardSubtreesDir;
+    const bool wantMonolithicHal = !opts.noMonolithicHal && !opts.outputHalPath.empty() &&
+                                   (effectiveShardDir.empty() || opts.outputHalPath != effectiveShardDir);
+
+    /* Compute static consumer reference counts across all progressive subproblems for exact sequence & /dev/shm GC */
+    std::unordered_set<std::string> isInputLeafEvent;
+    for (const auto &lf : orderedLeaves) {
+        isInputLeafEvent.insert(lf.eventName);
+    }
+    std::unordered_map<std::string, int> remainingConsumers;
+    for (const auto &sp : plan.subproblemsPostOrder) {
+        std::set<std::string> usedBySubproblem;
+        for (const auto &ig : sp.ingroups) usedBySubproblem.insert(ig);
+        for (const auto &og : sp.outgroups) usedBySubproblem.insert(og);
+        for (const auto &ev : usedBySubproblem) {
+            ++remainingConsumers[ev];
+        }
+    }
+
+    /* Query /dev/shm window budget once per node so B10K (10,000+ genomes) never exhausts /dev/shm */
+    uint64_t shmWindowBudgetBytes = 0;
+    if (nodeLocalRank == 0) {
+        if (const char *envB = std::getenv("RC_MPI_SHM_BUDGET_BYTES")) {
+            shmWindowBudgetBytes = std::strtoull(envB, nullptr, 10);
+        } else {
+            struct statvfs shmVfs{};
+            if (::statvfs("/dev/shm", &shmVfs) == 0) {
+                uint64_t avail = static_cast<uint64_t>(shmVfs.f_bavail) * static_cast<uint64_t>(shmVfs.f_frsize);
+                shmWindowBudgetBytes = avail / 2ULL;
+            }
+        }
+    }
+    MPI_Bcast(&shmWindowBudgetBytes, 1, MPI_UINT64_T, 0, mpi.node_comm());
+    uint64_t activeShmWindowBytes = 0;
+    uint64_t peakShmWindowBytes   = 0;
+    size_t   reclaimedSeqEvents   = 0;
+
     std::unordered_map<std::string, std::string> readyFasta;
-    std::vector<NodeSharedSeqView> nodeSharedSeqs;
-    nodeSharedSeqs.reserve(orderedLeaves.size() + plan.subproblemsPostOrder.size());
+    std::unordered_map<std::string, NodeSharedSeqView> nodeSharedSeqByEvent;
     std::unordered_map<std::string, std::pair<const char *, size_t>> sharedMemByPath;
     std::unordered_map<std::string, std::string> virtualSubseqBlobs;
+
+    /* Node-leader deduplicated sequence publisher (1 network copy per physical node + /dev/shm budget guard) */
+    auto publishEventFastaToNode = [&](const std::string &ev,
+                                       int ownerRank,
+                                       std::string &&ownerBytes,
+                                       const fs::path &sharedFaPath,
+                                       bool needForAlign,
+                                       bool needFileOnDisk) {
+        if (!needForAlign && !needFileOnDisk) {
+            ownerBytes.clear();
+            ownerBytes.shrink_to_fit();
+            return;
+        }
+
+        int meta[2] = {0, 0};
+        if (R == ownerRank) {
+            meta[0] = mpi.node_id();
+            meta[1] = nodeLocalRank;
+        }
+        MPI_Bcast(meta, 2, MPI_INT, ownerRank, MPI_COMM_WORLD);
+        const int ownerNodeId    = meta[0];
+        const int ownerNodeLocal = meta[1];
+
+        std::string leaderBuf;
+        if (R == ownerRank && ownerNodeLocal == 0) {
+            leaderBuf = std::move(ownerBytes);
+        } else if (mpi.node_id() == ownerNodeId && ownerNodeLocal != 0) {
+            constexpr int kTagIntraLen  = 410;
+            constexpr int kTagIntraBody = 411;
+            if (nodeLocalRank == ownerNodeLocal) {
+                uint64_t ln = ownerBytes.size();
+                MPI_Send(&ln, 1, MPI_UINT64_T, 0, kTagIntraLen, mpi.node_comm());
+                size_t off = 0;
+                while (off < ln) {
+                    int chunk = static_cast<int>(std::min<size_t>(kMaxMpiChunkBytes, static_cast<size_t>(ln) - off));
+                    MPI_Send(ownerBytes.data() + off, chunk, MPI_CHAR, 0, kTagIntraBody, mpi.node_comm());
+                    off += static_cast<size_t>(chunk);
+                }
+                ownerBytes.clear();
+                ownerBytes.shrink_to_fit();
+            } else if (nodeLocalRank == 0) {
+                uint64_t ln = 0;
+                MPI_Recv(&ln, 1, MPI_UINT64_T, ownerNodeLocal, kTagIntraLen, mpi.node_comm(), MPI_STATUS_IGNORE);
+                leaderBuf.resize(static_cast<size_t>(ln));
+                size_t off = 0;
+                while (off < ln) {
+                    int chunk = static_cast<int>(std::min<size_t>(kMaxMpiChunkBytes, static_cast<size_t>(ln) - off));
+                    MPI_Recv(&leaderBuf[0] + off, chunk, MPI_CHAR, ownerNodeLocal, kTagIntraBody, mpi.node_comm(), MPI_STATUS_IGNORE);
+                    off += static_cast<size_t>(chunk);
+                }
+            }
+        }
+        ownerBytes.clear();
+        ownerBytes.shrink_to_fit();
+
+        uint64_t byteLen = 0;
+        if (nodeLocalRank == 0) {
+            byteLen = leaderBuf.size();
+            if (mpi.num_nodes() > 1) {
+                MPI_Bcast(&byteLen, 1, MPI_UINT64_T, ownerNodeId, mpi.node_roots_comm());
+                if (mpi.node_id() != ownerNodeId) {
+                    leaderBuf.resize(static_cast<size_t>(byteLen));
+                }
+                size_t off = 0;
+                while (off < byteLen) {
+                    int chunk = static_cast<int>(std::min<size_t>(kMaxMpiChunkBytes, static_cast<size_t>(byteLen) - off));
+                    MPI_Bcast(&leaderBuf[0] + off, chunk, MPI_CHAR, ownerNodeId, mpi.node_roots_comm());
+                    off += static_cast<size_t>(chunk);
+                }
+            }
+            writeBytesToFile(sharedFaPath.string(), leaderBuf.data(), leaderBuf.size());
+        }
+        MPI_Bcast(&byteLen, 1, MPI_UINT64_T, 0, mpi.node_comm());
+
+        const bool allocInShmWin = needForAlign && (activeShmWindowBytes + byteLen <= shmWindowBudgetBytes);
+        if (allocInShmWin) {
+            NodeSharedSeqView view;
+            view.mpi     = &mpi;
+            view.byteLen = static_cast<size_t>(byteLen);
+            view.basePtr = static_cast<char *>(mpi.alloc_node_shared(view.byteLen, &view.winHandle));
+            if (nodeLocalRank == 0 && view.byteLen > 0) {
+                std::memcpy(view.basePtr, leaderBuf.data(), view.byteLen);
+            }
+            MPI_Win_fence(0, *static_cast<MPI_Win *>(view.winHandle));
+            sharedMemByPath[sharedFaPath.string()] = {view.basePtr, view.byteLen};
+            nodeSharedSeqByEvent[ev] = std::move(view);
+            activeShmWindowBytes += byteLen;
+            if (activeShmWindowBytes > peakShmWindowBytes) {
+                peakShmWindowBytes = activeShmWindowBytes;
+            }
+        }
+        leaderBuf.clear();
+        leaderBuf.shrink_to_fit();
+        readyFasta[ev] = sharedFaPath.string();
+    };
 
     for (size_t gi = 0; gi < orderedLeaves.size(); ++gi) {
         const std::string &ev = orderedLeaves[gi].eventName;
@@ -1116,24 +1267,10 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             fastaBytes = slurpFile(myLeafDone.at(ev).fastaPath);
             fs::remove(myLeafDone.at(ev).fastaPath);
         }
-        mpi.bcast_string(ownerRank, fastaBytes);
-
-        NodeSharedSeqView view;
-        view.mpi     = &mpi;
-        view.byteLen = fastaBytes.size();
-        view.basePtr = static_cast<char *>(mpi.alloc_node_shared(view.byteLen, &view.winHandle));
+        const bool needAlign = (remainingConsumers[ev] > 0);
+        const bool needFile  = needAlign || opts.validateHal;
         fs::path sharedFaPath = nodeSharedDir / "pp" / (ev + ".fa");
-        if (nodeLocalRank == 0) {
-            if (view.byteLen > 0) std::memcpy(view.basePtr, fastaBytes.data(), view.byteLen);
-            writeBytesToFile(sharedFaPath.string(), fastaBytes.data(), fastaBytes.size());
-        }
-        fastaBytes.clear();
-        fastaBytes.shrink_to_fit();
-        MPI_Win_fence(0, *static_cast<MPI_Win *>(view.winHandle));
-
-        readyFasta[ev] = sharedFaPath.string();
-        sharedMemByPath[sharedFaPath.string()] = {view.basePtr, view.byteLen};
-        nodeSharedSeqs.push_back(std::move(view));
+        publishEventFastaToNode(ev, ownerRank, std::move(fastaBytes), sharedFaPath, needAlign, needFile);
     }
     mpi.node_barrier();
     stats.preprocessSeconds = nowSec() - tPp0;
@@ -1279,10 +1416,53 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         int                              destOwnerRank = 0;
     };
 
-    if (!mopts.shardSubtreesDir.empty() && R == 0) {
-        fs::create_directories(mopts.shardSubtreesDir);
+    if (!effectiveShardDir.empty() && R == 0) {
+        fs::create_directories(effectiveShardDir);
     }
     mpi.barrier();
+
+    /* Collective resource releaser invoked identically on all ranks when remainingConsumers[ev] reaches 0 */
+    auto releaseEventResources = [&](const std::string &ev) {
+        auto itFa = readyFasta.find(ev);
+        const std::string faPath = (itFa != readyFasta.end()) ? itFa->second : std::string();
+        if (!faPath.empty()) {
+            chunkCache.erase(faPath);
+            const std::string prefix = faPath + "#";
+            if (!rankCachedTargetKey.empty() && rankCachedTargetKey.rfind(prefix, 0) == 0) {
+                if (rankCachedTargetIdx) {
+                    rc_lastz_target_index_destroy(rankCachedTargetIdx);
+                    rankCachedTargetIdx = nullptr;
+                }
+                rankCachedTargetKey.clear();
+            }
+            for (auto itW = globalTargetWarmRank.begin(); itW != globalTargetWarmRank.end(); ) {
+                if (itW->first.rfind(prefix, 0) == 0) {
+                    itW = globalTargetWarmRank.erase(itW);
+                } else {
+                    ++itW;
+                }
+            }
+            sharedMemByPath.erase(faPath);
+        }
+
+        mpi.node_barrier();
+        auto itWin = nodeSharedSeqByEvent.find(ev);
+        if (itWin != nodeSharedSeqByEvent.end()) {
+            const uint64_t freed = static_cast<uint64_t>(itWin->second.byteLen);
+            activeShmWindowBytes = (activeShmWindowBytes >= freed) ? (activeShmWindowBytes - freed) : 0ULL;
+            nodeSharedSeqByEvent.erase(itWin); /* Collective MPI_Win_fence + MPI_Win_free across nodeComm_ */
+        }
+
+        const bool keepFileForValidate = opts.validateHal && (isInputLeafEvent.count(ev) > 0);
+        if (!keepFileForValidate && !faPath.empty()) {
+            if (nodeLocalRank == 0) {
+                std::error_code ec;
+                fs::remove(faPath, ec);
+            }
+            readyFasta.erase(ev);
+        }
+        ++reclaimedSeqEvents;
+    };
 
     const int alignMode = (config.leftAlign == "canonical")
                               ? RC_PAFFY_CANONICAL_ALIGN
@@ -2099,55 +2279,91 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                 runSubprocessMpiSafe(consCmd, ancDir.string(), {}, nullptr, "", false, true, pinPtr);
             }
 
-            if (!mopts.shardSubtreesDir.empty()) {
+            if (!effectiveShardDir.empty()) {
                 fs::path nwTmp = ancDir / (sp.eventName + ".nw");
                 writeBytesToFile(nwTmp.string(), sp.unscaledHalSubtreeNewick.data(), sp.unscaledHalSubtreeNewick.size());
                 chal::ChalAlignment shardAln;
                 chal::appendCactusSubtree(shardAln, outC2h.string(), outC2hFa.string(),
                                           nwTmp.string(), sp.outgroups, myConsThreads);
-                fs::path shardOut = fs::path(mopts.shardSubtreesDir) / (sp.eventName + ".chal");
+                if (sp.eventName == plan.rootEvent) {
+                    shardAln.metaData["CACTUS_COMMIT"] = "94b1d5b6";
+                    shardAln.metaData["CACTUS_CONFIG"] = base64Encode(serializeXml(*config.root));
+                }
+                fs::path shardOut = fs::path(effectiveShardDir) / (sp.eventName + ".chal");
                 shardAln.save(shardOut.string(), false, myConsThreads, 3);
             }
 
-            if (!opts.outputHalPath.empty()) {
+            if (wantMonolithicHal) {
                 st.c2hBytes   = slurpFile(outC2h.string());
                 st.c2hFaBytes = slurpFile(outC2hFa.string());
             }
-            std::string refBytes = slurpFile(outRef.string());
+            const bool selfHasConsumers = (remainingConsumers[sp.eventName] > 0);
+            std::string refBytes;
+            if (selfHasConsumers) {
+                refBytes = slurpFile(outRef.string());
+            }
             fs::remove_all(ancDir);
 
-            fs::path myRefTmp = rankPrivateDir / (sp.eventName + ".ref.tmp");
-            writeBytesToFile(myRefTmp.string(), refBytes.data(), refBytes.size());
+            if (selfHasConsumers) {
+                fs::path myRefTmp = rankPrivateDir / (sp.eventName + ".ref.tmp");
+                writeBytesToFile(myRefTmp.string(), refBytes.data(), refBytes.size());
+            }
         }
 
-        /* Publish reconstructed `.ref.fa` into `MPI_Win_allocate_shared` + `nodeSharedDir/refs` once per node! */
+        /* Publish reconstructed `.ref.fa` (only if downstream consumers exist!) + ref-counted GC! */
         for (size_t ai : readyAncIdxs) {
             const auto &sp = plan.subproblemsPostOrder[ai];
             auto &st = ancStates[ai];
+            const bool selfHasConsumers = (remainingConsumers[sp.eventName] > 0);
             std::string refBytes;
-            if (R == st.ownerRank) {
+            if (selfHasConsumers && R == st.ownerRank) {
                 fs::path myRefTmp = rankPrivateDir / (sp.eventName + ".ref.tmp");
                 refBytes = slurpFile(myRefTmp.string());
                 fs::remove(myRefTmp);
             }
-            mpi.bcast_string(st.ownerRank, refBytes);
-
-            NodeSharedSeqView view;
-            view.mpi     = &mpi;
-            view.byteLen = refBytes.size();
-            view.basePtr = static_cast<char *>(mpi.alloc_node_shared(view.byteLen, &view.winHandle));
-            fs::path sharedRef = nodeSharedDir / "refs" / (sp.eventName + ".ref.fa");
-            if (nodeLocalRank == 0) {
-                if (view.byteLen > 0) std::memcpy(view.basePtr, refBytes.data(), view.byteLen);
-                writeBytesToFile(sharedRef.string(), refBytes.data(), refBytes.size());
+            if (selfHasConsumers) {
+                fs::path sharedRef = nodeSharedDir / "refs" / (sp.eventName + ".ref.fa");
+                publishEventFastaToNode(sp.eventName, st.ownerRank, std::move(refBytes),
+                                        sharedRef, /*needForAlign=*/true, /*needFileOnDisk=*/true);
+            } else {
+                ++reclaimedSeqEvents;
             }
-            refBytes.clear();
-            refBytes.shrink_to_fit();
-            MPI_Win_fence(0, *static_cast<MPI_Win *>(view.winHandle));
 
-            readyFasta[sp.eventName] = sharedRef.string();
-            sharedMemByPath[sharedRef.string()] = {view.basePtr, view.byteLen};
-            nodeSharedSeqs.push_back(std::move(view));
+            /* Evict per-subproblem trimmed subsequence blobs and unmasked ingroup scratch */
+            for (auto &oc : st.ogChains) {
+                if (!oc.curQueryFasta.empty() && virtualSubseqBlobs.erase(oc.curQueryFasta) > 0) {
+                    chunkCache.erase(oc.curQueryFasta);
+                }
+                oc.curQueryFasta.clear();
+                std::vector<std::string>().swap(oc.stageDechunkedPafs);
+            }
+            for (const auto &[ig, umFa] : st.effectiveIngroupFasta) {
+                auto itR = readyFasta.find(ig);
+                if (itR == readyFasta.end() || umFa != itR->second) {
+                    chunkCache.erase(umFa);
+                }
+            }
+            st.effectiveIngroupFasta.clear();
+            std::vector<std::string>().swap(st.ingroupPairPafs);
+            if (nodeLocalRank == 0) {
+                std::error_code ec;
+                fs::remove_all(nodeSharedDir / ("unmask_" + sp.eventName), ec);
+            }
+
+            /* Decrement consumer ref-counts in deterministic sorted order across all MPI ranks */
+            std::set<std::string> consumedBySp;
+            for (const auto &ig : sp.ingroups) consumedBySp.insert(ig);
+            for (const auto &og : sp.outgroups) consumedBySp.insert(og);
+            for (const auto &ev : consumedBySp) {
+                auto itRc = remainingConsumers.find(ev);
+                if (itRc != remainingConsumers.end() && itRc->second > 0) {
+                    --itRc->second;
+                    if (itRc->second == 0) {
+                        releaseEventResources(ev);
+                    }
+                }
+            }
+
             st.consolidatedDone = true;
             ++completedAncestors;
             ++stats.totalAncestorsBuilt;
@@ -2155,7 +2371,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         mpi.node_barrier();
     }
 
-    /* Release in-memory virtual chunks & target index before final CHAL assembly */
+    /* Release any remaining virtual chunks & target index before final CHAL assembly */
     chunkCache.clear();
     virtualSubseqBlobs.clear();
     if (rankCachedTargetIdx) {
@@ -2164,11 +2380,13 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
     }
     setRankAffinity(false);
     stats.alignAndConsSeconds = nowSec() - tDag0;
+    stats.peakShmWindowBytes  = peakShmWindowBytes;
+    stats.reclaimedSeqEvents  = reclaimedSeqEvents;
 
-    /* 4. Finalize Monolithic CHAL0001 Archive + Optional Clade-Shard Manifest! */
+    /* 4. Finalize Clade-Shard Manifest + Optional Monolithic CHAL0001 Archive! */
     const double tHal0 = nowSec();
-    if (!mopts.shardSubtreesDir.empty() && R == 0) {
-        fs::path mfPath = fs::path(mopts.shardSubtreesDir) / "manifest.json";
+    if (!effectiveShardDir.empty() && R == 0) {
+        fs::path mfPath = fs::path(effectiveShardDir) / "manifest.json";
         std::ostringstream mjs;
         mjs << "{\n  \"root\": \"" << plan.rootEvent << "\",\n"
             << "  \"tree\": \"" << plan.origTree.toNewick() << "\",\n"
@@ -2182,8 +2400,11 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         std::string ms = mjs.str();
         writeBytesToFile(mfPath.string(), ms.data(), ms.size());
     }
+    if (!effectiveShardDir.empty()) {
+        mpi.barrier();
+    }
 
-    if (!opts.outputHalPath.empty()) {
+    if (wantMonolithicHal) {
         constexpr int kTagC2h   = 500;
         constexpr int kTagC2hFa = 502;
 
@@ -2242,6 +2463,20 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                 for (const auto &lf : orderedLeaves) leafFaPaths[lf.eventName] = readyFasta.at(lf.eventName);
                 validateChalGenomesRank0(opts.outputHalPath, leafFaPaths, nodeCores);
             }
+        }
+        mpi.barrier();
+    } else if (!effectiveShardDir.empty() && opts.validateHal) {
+        /* Distributed O(1)-RAM leaf validation directly against sharded CHAL directory! */
+        std::unordered_map<std::string, std::string> myLeafFaPaths;
+        for (size_t li = 0; li < orderedLeaves.size(); ++li) {
+            if (static_cast<int>(li % static_cast<size_t>(W)) == R) {
+                const auto &lf = orderedLeaves[li];
+                myLeafFaPaths[lf.eventName] = readyFasta.at(lf.eventName);
+            }
+        }
+        if (!myLeafFaPaths.empty()) {
+            const int perRankValThreads = std::max(1, nodeCores / std::max(1, nodeLocalSize));
+            validateChalGenomesRank0(effectiveShardDir, myLeafFaPaths, perRankValThreads);
         }
         mpi.barrier();
     }

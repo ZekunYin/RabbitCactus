@@ -44,6 +44,9 @@ class ChalMafBatchExporter {
                              int innerThreads,
                              std::vector<char> &outBuf) const;
 
+    bool isStreamingMode() const;
+    void evictStreamingCachesIfNeeded() const;
+
   private:
     struct Impl;
     Impl *impl_ = nullptr;

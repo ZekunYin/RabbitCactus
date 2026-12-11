@@ -136,6 +136,7 @@ test: dropin
 	@if [ -f tests/test_m2b_operators.py ]; then CC="$(CC)" CXX="$(CXX)" python3 tests/test_m2b_operators.py; fi
 	@if [ -f tests/test_engine_progressive.py ]; then python3 tests/test_engine_progressive.py; fi
 	@if [ -f tests/test_mpi_scaling.py ] && [ -x bin/rabbit-cactus-mpi ]; then python3 tests/test_mpi_scaling.py; fi
+	@if [ -f tests/test_b10k_scalability.py ]; then CXX="$(CXX)" python3 tests/test_b10k_scalability.py; fi
 
 clean:
 	$(MAKE) -C $(ZSTD_DIR) clean
