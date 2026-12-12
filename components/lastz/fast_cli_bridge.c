@@ -6069,9 +6069,11 @@ typedef struct {
     int                  ordered_cpus[CLI_MAX_THREADS];
     int                  n_ordered_cpus;
     int                  pinned_1to1;
-    int                  shutdown;
-    uint64_t             job_gen;
-    _Atomic int          done_workers;
+    _Atomic int          shutdown;
+    _Atomic uint32_t     job_gen          __attribute__((aligned(64)));
+    _Atomic int          sleeping_workers;
+    _Atomic int          done_workers     __attribute__((aligned(64)));
+    _Atomic int          main_waiting;
     _Atomic uint32_t     next_ry  __attribute__((aligned(64)));
     _Atomic uint32_t     next_wbk __attribute__((aligned(64)));
     pthread_mutex_t      mtx;
@@ -7307,35 +7309,65 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
 
 static MtCsrWorkerArg g_mt_wargs[CLI_MAX_THREADS];
 
+static inline void cli_futex_wait_val(const _Atomic uint32_t *futex_word, uint32_t expected_val) {
+#ifdef FUTEX_WAIT_PRIVATE
+    (void)syscall(SYS_futex, (int *)futex_word, FUTEX_WAIT_PRIVATE, (int)expected_val, NULL, NULL, 0);
+#else
+    (void)syscall(SYS_futex, (int *)futex_word, FUTEX_WAIT, (int)expected_val, NULL, NULL, 0);
+#endif
+}
+
+static inline void cli_futex_wake_n(_Atomic uint32_t *futex_word, int n_wake) {
+#ifdef FUTEX_WAKE_PRIVATE
+    (void)syscall(SYS_futex, (int *)futex_word, FUTEX_WAKE_PRIVATE, n_wake, NULL, NULL, 0);
+#else
+    (void)syscall(SYS_futex, (int *)futex_word, FUTEX_WAKE, n_wake, NULL, NULL, 0);
+#endif
+}
+
 static void *cli_csr_mt_pool_main(void *arg) {
     MtCsrWorkerArg *wa = (MtCsrWorkerArg *)arg;
     const int tid      = wa->tid;
     MtCsrShared *sh    = wa->sh;
-    uint64_t seen_gen  = 0;
+    const int target_done = sh->pool_nth - 1;
+    uint32_t seen_gen  = 0u;
 
     for (;;) {
-        pthread_mutex_lock(&sh->mtx);
-        while (sh->job_gen == seen_gen && !sh->shutdown) {
-            pthread_cond_wait(&sh->cv_start, &sh->mtx);
+        uint32_t cur_gen = atomic_load_explicit(&sh->job_gen, memory_order_acquire);
+        if (cur_gen == seen_gen) {
+            const uint32_t max_spins = (tid < sh->n_phys_in_pool) ? 128u : 0u;
+            uint32_t spins = 0u;
+            while ((cur_gen = atomic_load_explicit(&sh->job_gen, memory_order_acquire)) == seen_gen &&
+                   !atomic_load_explicit(&sh->shutdown, memory_order_relaxed)) {
+                if (spins < max_spins) {
+                    spins++;
+                    _mm_pause();
+                    continue;
+                }
+                atomic_fetch_add_explicit(&sh->sleeping_workers, 1, memory_order_seq_cst);
+                cur_gen = atomic_load_explicit(&sh->job_gen, memory_order_seq_cst);
+                if (cur_gen == seen_gen && !atomic_load_explicit(&sh->shutdown, memory_order_relaxed)) {
+                    cli_futex_wait_val(&sh->job_gen, seen_gen);
+                }
+                atomic_fetch_sub_explicit(&sh->sleeping_workers, 1, memory_order_relaxed);
+            }
         }
-        if (sh->shutdown) {
-            pthread_mutex_unlock(&sh->mtx);
+        if (atomic_load_explicit(&sh->shutdown, memory_order_relaxed)) {
             if (tls_ge_tb) { free_traceback(tls_ge_tb); tls_ge_tb = NULL; tls_ge_tb_bytes = 0; }
             gapped_extend_tls_cleanup();
             return NULL;
         }
-        seen_gen = sh->job_gen;
+        seen_gen = cur_gen;
         int active_nth = sh->nth;
         int mode       = sh->job_mode;
-        pthread_mutex_unlock(&sh->mtx);
 
         if (tid < active_nth) {
             if (mode == 2) sh->par_fn(tid, active_nth, sh->par_arg);
             else           cli_csr_mt_run_job(tid, sh);
-            if (atomic_fetch_add_explicit(&sh->done_workers, 1, memory_order_acq_rel) + 1 == active_nth - 1) {
-                pthread_mutex_lock(&sh->mtx);
-                pthread_cond_signal(&sh->cv_done);
-                pthread_mutex_unlock(&sh->mtx);
+        }
+        if (atomic_fetch_add_explicit(&sh->done_workers, 1, memory_order_seq_cst) + 1 == target_done) {
+            if (atomic_load_explicit(&sh->main_waiting, memory_order_seq_cst) != 0) {
+                cli_futex_wake_n((_Atomic uint32_t *)&sh->done_workers, 1);
             }
         }
     }
@@ -7344,10 +7376,9 @@ static void *cli_csr_mt_pool_main(void *arg) {
 static void cli_destroy_mt_pool(FastCliEngine *ctx) {
     MtCsrShared *sh = (MtCsrShared *)ctx->mt_pool;
     if (!sh) return;
-    pthread_mutex_lock(&sh->mtx);
-    sh->shutdown = 1;
-    pthread_cond_broadcast(&sh->cv_start);
-    pthread_mutex_unlock(&sh->mtx);
+    atomic_store_explicit(&sh->shutdown, 1, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&sh->job_gen, 1u, memory_order_seq_cst);
+    cli_futex_wake_n(&sh->job_gen, INT_MAX);
     for (int t = 1; t < sh->pool_nth; t++) {
         pthread_join(sh->ths[t], NULL);
     }
@@ -7505,6 +7536,45 @@ static MtCsrShared *cli_ensure_mt_pool(FastCliEngine *ctx, int nth) {
     return sh;
 }
 
+static inline void cli_pool_dispatch_and_wait_workers(MtCsrShared *sh, void (*run0)(MtCsrShared *sh, int nth, void *arg), int nth, void *arg) {
+    const int target_done = sh->pool_nth - 1;
+    atomic_store_explicit(&sh->done_workers, 0, memory_order_relaxed);
+    uint32_t next_gen = atomic_load_explicit(&sh->job_gen, memory_order_relaxed) + 1u;
+    atomic_store_explicit(&sh->job_gen, next_gen, memory_order_seq_cst);
+    if (atomic_load_explicit(&sh->sleeping_workers, memory_order_seq_cst) > 0) {
+        cli_futex_wake_n(&sh->job_gen, INT_MAX);
+    }
+
+    run0(sh, nth, arg);
+
+    if (target_done > 0) {
+        uint32_t spins = 0u;
+        int cur_done;
+        while ((cur_done = atomic_load_explicit(&sh->done_workers, memory_order_acquire)) < target_done) {
+            if (spins < 128u) {
+                spins++;
+                _mm_pause();
+                continue;
+            }
+            atomic_store_explicit(&sh->main_waiting, 1, memory_order_seq_cst);
+            cur_done = atomic_load_explicit(&sh->done_workers, memory_order_seq_cst);
+            if (cur_done < target_done) {
+                cli_futex_wait_val((const _Atomic uint32_t *)&sh->done_workers, (uint32_t)cur_done);
+            }
+            atomic_store_explicit(&sh->main_waiting, 0, memory_order_relaxed);
+        }
+    }
+}
+
+static void cli_run0_par_fn(MtCsrShared *sh, int nth, void *arg) {
+    sh->par_fn(0, nth, arg);
+}
+
+static void cli_run0_csr_job(MtCsrShared *sh, int nth, void *arg) {
+    (void)nth; (void)arg;
+    cli_csr_mt_run_job(0, sh);
+}
+
 static void cli_pool_parallel_run(void (*fn)(int tid, int nth, void *arg), void *arg, int nth) {
     if (nth <= 1) {
         fn(0, 1, arg);
@@ -7515,23 +7585,11 @@ static void cli_pool_parallel_run(void (*fn)(int tid, int nth, void *arg), void 
     cli_ensure_init(ctx);
     MtCsrShared *sh = cli_ensure_mt_pool(ctx, nth);
 
-    pthread_mutex_lock(&sh->mtx);
     sh->nth      = nth;
     sh->job_mode = 2;
     sh->par_fn   = fn;
     sh->par_arg  = arg;
-    atomic_store_explicit(&sh->done_workers, 0, memory_order_relaxed);
-    sh->job_gen++;
-    pthread_cond_broadcast(&sh->cv_start);
-    pthread_mutex_unlock(&sh->mtx);
-
-    fn(0, nth, arg);
-
-    pthread_mutex_lock(&sh->mtx);
-    while (atomic_load_explicit(&sh->done_workers, memory_order_acquire) < nth - 1) {
-        pthread_cond_wait(&sh->cv_done, &sh->mtx);
-    }
-    pthread_mutex_unlock(&sh->mtx);
+    cli_pool_dispatch_and_wait_workers(sh, cli_run0_par_fn, nth, arg);
 }
 
 void fast_lastz_cli_parallel_run(void (*fn)(int tid, int nth, void *arg), void *arg, int nth) {
@@ -7581,7 +7639,6 @@ static void cli_search_mt(
     cli_spin_barrier_init(&sh->bar, (uint32_t)nth);
     cli_spin_barrier_init(&sh->bar_p2, (uint32_t)nth_p2);
     atomic_store_explicit(&sh->p2_futex_gen, 0u, memory_order_relaxed);
-    pthread_mutex_lock(&sh->mtx);
     sh->ctx          = ctx;
     sh->t_v          = t_v;
     sh->t_cls        = t_cls;
@@ -7598,21 +7655,8 @@ static void cli_search_mt(
     sh->has_sentinel = (ctx->t_has_sent | ctx->q_has_sent);
     sh->opp_sum      = opp_sum;
     sh->q_sp         = q_sp;
-    atomic_store_explicit(&sh->done_workers, 0, memory_order_relaxed);
     atomic_store_explicit(&sh->next_ry, 0u, memory_order_relaxed);
-    sh->job_gen++;
-    pthread_cond_broadcast(&sh->cv_start);
-    pthread_mutex_unlock(&sh->mtx);
-
-    cli_csr_mt_run_job(0, sh);
-
-    if (nth > 1) {
-        pthread_mutex_lock(&sh->mtx);
-        while (atomic_load_explicit(&sh->done_workers, memory_order_acquire) < nth - 1) {
-            pthread_cond_wait(&sh->cv_done, &sh->mtx);
-        }
-        pthread_mutex_unlock(&sh->mtx);
-    }
+    cli_pool_dispatch_and_wait_workers(sh, cli_run0_csr_job, nth, NULL);
     if (restore_t0) {
         (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_t0), &saved_t0);
     }
