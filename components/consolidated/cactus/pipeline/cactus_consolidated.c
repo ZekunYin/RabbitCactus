@@ -10,6 +10,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include <time.h>
+#include <errno.h>
 #include <getopt.h>
 #include <string.h>
 #include <math.h>
@@ -46,6 +47,19 @@ static double rc_cons_cpu_sec(void) {
                (double)ru.ru_stime.tv_sec + (double)ru.ru_stime.tv_usec * 1e-6;
     }
     return 0.0;
+}
+
+static void rc_cons_notify_ref_ready(void) {
+    const char *fdEnv = getenv("RC_CONS_REF_READY_FD");
+    if (fdEnv == NULL || fdEnv[0] == '\0') return;
+    int fd = atoi(fdEnv);
+    if (fd < 0) return;
+    unsigned char tag = (unsigned char)'R';
+    ssize_t w;
+    do {
+        w = write(fd, &tag, 1);
+    } while (w < 0 && errno == EINTR);
+    close(fd);
 }
 
 /*
@@ -803,6 +817,7 @@ int main(int argc, char *argv[]) {
     st_logInfo("There are %" PRIi64 " layers in the flowers hierarchy\n", stList_length(flowerLayers));
 
     RecordHolder *rh = NULL;
+    bool refDumpedEarly = false;
     if (!skipReferencePhase) {
         // Top-down this constructs the reference sequence
         tPhase = stCaf_now();
@@ -832,6 +847,19 @@ int main(int argc, char *argv[]) {
         st_logInfo("Ran cactus make reference bottom up coordinates (layers %.3fs, root %.3fs), %" PRIi64 " seconds have elapsed\n",
                    tSub, rcRefBuRootWall, time(NULL) - startTime);
 
+        // Root Sequence 2-bit PackedStrings are now immutable: flush <event>.ref.fa and signal engine early!
+        if (outputReferenceFile != NULL) {
+            double tRefSeq = stCaf_now();
+            FILE *refFh = st_fopen(outputReferenceFile, "w");
+            getReferenceSequences(refFh, flower, referenceEventString);
+            st_fclose(refFh, outputReferenceFile);
+            rcC2hRefseqWall = stCaf_now() - tRefSeq;
+            refDumpedEarly = true;
+            st_logInfo("Dumped reference sequences early after bottomUp (%.3fs), %" PRIi64 " seconds have elapsed\n",
+                       rcC2hRefseqWall, time(NULL) - startTime);
+            rc_cons_notify_ref_ready();
+        }
+
         // Top-down reference coordinates phase
         tPhase = stCaf_now();
         for(int64_t i=0; i<stList_length(flowerLayers); i++) {
@@ -860,11 +888,13 @@ int main(int argc, char *argv[]) {
     double rcC2hStartW = stCaf_now(), rcC2hStartC = rc_cons_cpu_sec();
     rcRefWall = rcC2hStartW - rcRefStartW;
     rcRefCpu  = rcC2hStartC - rcRefStartC;
+    rc_cons_restore_post_bar_affinity();
 
     tPhase = stCaf_now();
     rh = doBottomUpTraversal(flowerLayers, callHalFn, (void *)referenceEventName);
     double tHalLayers = stCaf_now() - tPhase;
     rcC2hLayersWall = tHalLayers;
+    rc_cons_restore_post_bar_affinity();
     double tHalRoot = stCaf_now();
     // c2h is line oriented and self delimiting, so a truncated one parses
     // perfectly and simply describes fewer threads -- it has to be checked here
@@ -891,13 +921,14 @@ int main(int argc, char *argv[]) {
         st_logInfo("Dumped sequences for hal file (%.3fs), %" PRIi64 " seconds have elapsed\n", rcC2hHalfaWall, time(NULL) - startTime);
     }
 
-    if(outputReferenceFile != NULL) {
+    if(outputReferenceFile != NULL && !refDumpedEarly) {
         tPhase = stCaf_now();
         fileHandle = st_fopen(outputReferenceFile, "w");
         getReferenceSequences(fileHandle, flower, referenceEventString);
         st_fclose(fileHandle, outputReferenceFile);
         rcC2hRefseqWall = stCaf_now() - tPhase;
         st_logInfo("Dumped reference sequences (%.3fs), %" PRIi64 " seconds have elapsed\n", rcC2hRefseqWall, time(NULL) - startTime);
+        rc_cons_notify_ref_ready();
     }
 
     //////////////////////////////////////////////

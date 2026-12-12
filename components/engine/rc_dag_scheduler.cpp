@@ -1572,6 +1572,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     /* Static consumer reference counts across all progressive subproblems for exact sequence & shm/cache GC */
     std::unordered_map<std::string, int> remainingConsumers;
     for (const auto &sp : plan.subproblemsPostOrder) {
+        /* Self-pin (+1) keeps <event>.ref.fa alive until sp's own consWorkerThread exits, preventing early-release GC races */
+        ++remainingConsumers[sp.eventName];
         std::set<std::string> usedBySubproblem;
         for (const auto &ig : sp.ingroups) usedBySubproblem.insert(ig);
         for (const auto &og : sp.outgroups) usedBySubproblem.insert(og);
@@ -2475,8 +2477,11 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                   bool pinnedSocket,
                                   bool isFullNode,
                                   bool deferredBarLease,
-                                  bool &outAcquiredSock,
-                                  bool &outAcquiredFullNode) -> double {
+                                  bool &holdsFullNode,
+                                  int &holdsAssignedSock,
+                                  int &holdsReservedSock,
+                                  bool &outEarlyRefPublished,
+                                  uint64_t &outRefBytes) -> double {
         const auto &sp = plan.subproblemsPostOrder[ai];
         auto &st = ancStates[ai];
         const std::vector<int> *pinPtr = slot.cpus.empty() ? nullptr : &slot.cpus;
@@ -2751,26 +2756,49 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             consCmd.push_back(conPaf.string());
         }
 
+        const char *earlyRefEnv = std::getenv("RC_EARLY_REF_RELEASE");
+        const bool allowEarlyRef = !(earlyRefEnv && std::string(earlyRefEnv) == "0");
+        bool wantEarlyRef = false;
+        if (allowEarlyRef) {
+            std::lock_guard<std::mutex> lk(dagMtx);
+            auto itRc = remainingConsumers.find(sp.eventName);
+            wantEarlyRef = (itRc != remainingConsumers.end() && itRc->second > 1);
+        }
+
         const bool useHandshake = deferredBarLease || (isFullNode && allowFullSmtBar);
-        if (useHandshake) {
+        if (useHandshake || wantEarlyRef) {
             int notifyPipe[2] = {-1, -1};
             int ackPipe[2]    = {-1, -1};
-            if (::pipe2(notifyPipe, O_CLOEXEC) != 0) throw std::runtime_error("pipe2(notifyPipe) failed");
-            if (::pipe2(ackPipe, O_CLOEXEC) != 0) {
-                ::close(notifyPipe[0]); ::close(notifyPipe[1]);
-                throw std::runtime_error("pipe2(ackPipe) failed");
+            int refPipe[2]    = {-1, -1};
+            std::vector<std::pair<std::string, std::string>> consEnv;
+            std::vector<int> passFds;
+
+            if (useHandshake) {
+                if (::pipe2(notifyPipe, O_CLOEXEC) != 0) throw std::runtime_error("pipe2(notifyPipe) failed");
+                if (::pipe2(ackPipe, O_CLOEXEC) != 0) {
+                    ::close(notifyPipe[0]); ::close(notifyPipe[1]);
+                    throw std::runtime_error("pipe2(ackPipe) failed");
+                }
+                consEnv.emplace_back("RC_CONS_BAR_NOTIFY_FD", std::to_string(notifyPipe[1]));
+                consEnv.emplace_back("RC_CONS_BAR_ACK_FD",    std::to_string(ackPipe[0]));
+                passFds.push_back(notifyPipe[1]);
+                passFds.push_back(ackPipe[0]);
             }
 
-            std::vector<std::pair<std::string, std::string>> consEnv = {
-                {"RC_CONS_BAR_NOTIFY_FD", std::to_string(notifyPipe[1])},
-                {"RC_CONS_BAR_ACK_FD",    std::to_string(ackPipe[0])}
-            };
-            std::vector<int> passFds = {notifyPipe[1], ackPipe[0]};
+            if (wantEarlyRef) {
+                if (::pipe2(refPipe, O_CLOEXEC) == 0) {
+                    consEnv.emplace_back("RC_CONS_REF_READY_FD", std::to_string(refPipe[1]));
+                    passFds.push_back(refPipe[1]);
+                } else {
+                    wantEarlyRef = false;
+                }
+            }
 
-            /* Shared live lease page so elastic CAF scales immediately when LASTZ drains */
+            /* Shared live lease page so elastic CAF scales immediately when LASTZ drains
+             * and full-node consolidated can narrow to 1 socket during c2h upon early .ref.fa release */
             int leaseFd = -1;
             RcConsLiveLeaseWire *leasePtr = nullptr;
-            {
+            if (useHandshake || (wantEarlyRef && nPhysSocks >= 2 && !sockets.empty())) {
                 fs::path lp = ancDir / ".rc_live_lease";
                 leaseFd = ::open(lp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
                 if (leaseFd >= 0) {
@@ -2780,7 +2808,9 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         if (mp != MAP_FAILED) {
                             leasePtr = static_cast<RcConsLiveLeaseWire *>(mp);
                             std::memset(leasePtr, 0, sizeof(*leasePtr));
-                            writeLiveLease(leasePtr, initConsThreads, slot.cpus, 0, {});
+                            writeLiveLease(leasePtr, initConsThreads, slot.cpus,
+                                           isFullNode ? physConsCores : 0,
+                                           isFullNode ? allNodePhysCpus : std::vector<int>{});
                             consEnv.emplace_back("RC_CONS_LEASE_FD", std::to_string(leaseFd));
                             passFds.push_back(leaseFd);
                         } else {
@@ -2802,22 +2832,30 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     while (!leaseStop) {
                         bool upgradedToFull = false;
                         bool upgradedToSock = false;
-                        if (!outAcquiredFullNode &&
+                        if (!holdsFullNode &&
                             alignQueue.empty() && inFlightAlignCount == 0 &&
                             inFlightConsCount == 1 && readyAncQueue.empty() &&
                             !fullNodeAlignBusy && !fullNodeConsBusy) {
-                            fullNodeConsBusy    = true;
-                            outAcquiredFullNode = true;
-                            upgradedToFull      = true;
+                            if (holdsReservedSock >= 0) {
+                                physSockConsReserved[static_cast<size_t>(holdsReservedSock)] = false;
+                                holdsReservedSock = -1;
+                            }
+                            if (holdsAssignedSock >= 0) {
+                                physSockConsAssigned[static_cast<size_t>(holdsAssignedSock)] = false;
+                                holdsAssignedSock = -1;
+                            }
+                            fullNodeConsBusy = true;
+                            holdsFullNode    = true;
+                            upgradedToFull   = true;
                             writeLiveLease(leasePtr, physConsCores, allNodePhysCpus,
                                            physConsCores, allNodePhysCpus);
                             dagCv.notify_all();
-                        } else if (!outAcquiredFullNode && !outAcquiredSock &&
+                        } else if (!holdsFullNode && holdsReservedSock < 0 &&
                                    targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks &&
                                    alignQueue.empty() && !anyAlignBusyOnPhysSockLocked(static_cast<size_t>(targetPhysSock))) {
                             const size_t tps = static_cast<size_t>(targetPhysSock);
                             physSockConsReserved[tps] = true;
-                            outAcquiredSock           = true;
+                            holdsReservedSock         = static_cast<int>(tps);
                             upgradedToSock            = true;
                             writeLiveLease(leasePtr, std::max(1, slot.numThreads), slot.cpus,
                                            std::max(1, slot.numThreads), slot.cpus);
@@ -2831,16 +2869,16 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                              : ("expanded to socket " + std::to_string(targetPhysSock) + " (" +
                                                 std::to_string(std::max(1, slot.numThreads)) + "C)")));
                         }
-                        if (outAcquiredFullNode) break;
+                        if (holdsFullNode) break;
                         dagCv.wait(lk, [&]() {
                             if (leaseStop) return true;
-                            if (!outAcquiredFullNode &&
+                            if (!holdsFullNode &&
                                 alignQueue.empty() && inFlightAlignCount == 0 &&
                                 inFlightConsCount == 1 && readyAncQueue.empty() &&
                                 !fullNodeAlignBusy && !fullNodeConsBusy) {
                                 return true;
                             }
-                            if (!outAcquiredFullNode && !outAcquiredSock &&
+                            if (!holdsFullNode && holdsReservedSock < 0 &&
                                 targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks &&
                                 alignQueue.empty() && !anyAlignBusyOnPhysSockLocked(static_cast<size_t>(targetPhysSock))) {
                                 return true;
@@ -2851,70 +2889,158 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 });
             }
 
-            std::thread barLeaseWaiter([&, rfd = notifyPipe[0], wfd = ackPipe[1]]() {
-                uint8_t tag = 0;
-                if (readPipeExact(rfd, &tag, 1) && tag == static_cast<uint8_t>('B')) {
-                    RcConsBarGrantWire grant{};
-                    int grantedT = std::max(1, slot.numThreads);
-                    bool upgradedFull = false;
-                    bool usedSmtBar   = false;
-                    {
-                        std::unique_lock<std::mutex> lk(dagMtx);
-                        if (isFullNode || outAcquiredFullNode ||
-                            (alignQueue.empty() && inFlightAlignCount == 0 &&
-                             inFlightConsCount == 1 && readyAncQueue.empty() &&
-                             !fullNodeAlignBusy && !fullNodeConsBusy)) {
-                            /* Full-node critical path BAR! Expand up to 144T SMT when unrestricted! */
-                            if (!isFullNode && !outAcquiredFullNode) {
-                                fullNodeConsBusy    = true;
-                                outAcquiredFullNode = true;
+            std::thread barLeaseWaiter;
+            if (useHandshake) {
+                barLeaseWaiter = std::thread([&, rfd = notifyPipe[0], wfd = ackPipe[1]]() {
+                    uint8_t tag = 0;
+                    if (readPipeExact(rfd, &tag, 1) && tag == static_cast<uint8_t>('B')) {
+                        RcConsBarGrantWire grant{};
+                        int grantedT = std::max(1, slot.numThreads);
+                        bool upgradedFull = false;
+                        bool usedSmtBar   = false;
+                        {
+                            std::unique_lock<std::mutex> lk(dagMtx);
+                            /* CAF has finished: stop elastic CAF watcher so it never re-grabs fullNode during Ref/c2h! */
+                            leaseStop = true;
+                            dagCv.notify_all();
+
+                            if (holdsFullNode ||
+                                (alignQueue.empty() && inFlightAlignCount == 0 &&
+                                 inFlightConsCount == 1 && readyAncQueue.empty() &&
+                                 !fullNodeAlignBusy && !fullNodeConsBusy)) {
+                                /* Full-node critical path BAR! Expand up to 144T SMT when unrestricted! */
+                                if (!holdsFullNode) {
+                                    if (holdsReservedSock >= 0) {
+                                        physSockConsReserved[static_cast<size_t>(holdsReservedSock)] = false;
+                                        holdsReservedSock = -1;
+                                    }
+                                    if (holdsAssignedSock >= 0) {
+                                        physSockConsAssigned[static_cast<size_t>(holdsAssignedSock)] = false;
+                                        holdsAssignedSock = -1;
+                                    }
+                                    fullNodeConsBusy = true;
+                                    holdsFullNode    = true;
+                                }
+                                upgradedFull        = true;
+                                usedSmtBar          = allowFullSmtBar;
+                                grantedT            = fullBarThreads;
+                                grant.granted_threads = grantedT;
+                                const int ncp = std::min<int>(256, static_cast<int>(fullBarCpus.size()));
+                                grant.num_cpus = ncp;
+                                for (int i = 0; i < ncp; ++i) grant.cpus[i] = fullBarCpus[static_cast<size_t>(i)];
+                                if (usedSmtBar) {
+                                    grant.post_threads = physConsCores;
+                                    const int npp = std::min<int>(256, static_cast<int>(allNodePhysCpus.size()));
+                                    grant.post_num_cpus = npp;
+                                    for (int i = 0; i < npp; ++i) grant.post_cpus[i] = allNodePhysCpus[static_cast<size_t>(i)];
+                                }
+                                writeLiveLease(leasePtr, physConsCores, allNodePhysCpus,
+                                               physConsCores, allNodePhysCpus);
+                            } else if (targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks) {
+                                /* Preempt LASTZ on Socket `targetPhysSock` (~4-8s) while Socket 0 keeps aligning! */
+                                const size_t tps = static_cast<size_t>(targetPhysSock);
+                                if (holdsReservedSock < 0) {
+                                    physSockConsReserved[tps] = true;
+                                    holdsReservedSock         = static_cast<int>(tps);
+                                    dagCv.notify_all();
+                                }
+                                dagCv.wait(lk, [&]() {
+                                    return !fatalErr.empty() || !anyAlignBusyOnPhysSockLocked(tps);
+                                });
+                                grant.granted_threads = grantedT;
+                                const int ncp = std::min<int>(256, static_cast<int>(slot.cpus.size()));
+                                grant.num_cpus = ncp;
+                                for (int i = 0; i < ncp; ++i) grant.cpus[i] = slot.cpus[static_cast<size_t>(i)];
+                            } else {
+                                grant.granted_threads = grantedT;
+                                grant.num_cpus        = 0;
                             }
-                            upgradedFull        = true;
-                            usedSmtBar          = allowFullSmtBar;
-                            grantedT            = fullBarThreads;
-                            grant.granted_threads = grantedT;
-                            const int ncp = std::min<int>(256, static_cast<int>(fullBarCpus.size()));
-                            grant.num_cpus = ncp;
-                            for (int i = 0; i < ncp; ++i) grant.cpus[i] = fullBarCpus[static_cast<size_t>(i)];
-                            if (usedSmtBar) {
-                                grant.post_threads = physConsCores;
-                                const int npp = std::min<int>(256, static_cast<int>(allNodePhysCpus.size()));
-                                grant.post_num_cpus = npp;
-                                for (int i = 0; i < npp; ++i) grant.post_cpus[i] = allNodePhysCpus[static_cast<size_t>(i)];
-                            }
-                            writeLiveLease(leasePtr, physConsCores, allNodePhysCpus,
-                                           physConsCores, allNodePhysCpus);
-                        } else if (targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks) {
-                            /* Preempt LASTZ on Socket `targetPhysSock` (~4-8s) while Socket 0 keeps aligning! */
-                            const size_t tps = static_cast<size_t>(targetPhysSock);
-                            if (!outAcquiredSock) {
-                                physSockConsReserved[tps] = true;
-                                outAcquiredSock           = true;
-                                dagCv.notify_all();
-                            }
-                            dagCv.wait(lk, [&]() {
-                                return !fatalErr.empty() || !anyAlignBusyOnPhysSockLocked(tps);
-                            });
-                            grant.granted_threads = grantedT;
-                            const int ncp = std::min<int>(256, static_cast<int>(slot.cpus.size()));
-                            grant.num_cpus = ncp;
-                            for (int i = 0; i < ncp; ++i) grant.cpus[i] = slot.cpus[static_cast<size_t>(i)];
-                        } else {
-                            grant.granted_threads = grantedT;
-                            grant.num_cpus        = 0;
                         }
+                        {
+                            std::lock_guard<std::mutex> lk(logMutex);
+                            logProgress("BAR phase lease for " + sp.eventName + ": granted " +
+                                        std::to_string(grantedT) + (usedSmtBar ? " SMT threads" : " cores") +
+                                        (upgradedFull ? " (full node critical path!)" : ""));
+                        }
+                        (void)writePipeExact(wfd, &grant, sizeof(grant));
                     }
-                    {
-                        std::lock_guard<std::mutex> lk(logMutex);
-                        logProgress("BAR phase lease for " + sp.eventName + ": granted " +
-                                    std::to_string(grantedT) + (usedSmtBar ? " SMT threads" : " cores") +
-                                    (upgradedFull ? " (full node critical path!)" : ""));
+                    ::close(rfd);
+                    ::close(wfd);
+                });
+            }
+
+            std::thread refReadyWaiter;
+            if (wantEarlyRef) {
+                refReadyWaiter = std::thread([&, rrfd = refPipe[0]]() {
+                    uint8_t rtag = 0;
+                    const bool gotR = readPipeExact(rrfd, &rtag, 1) && rtag == static_cast<uint8_t>('R');
+                    ::close(rrfd);
+                    if (!gotR) return;
+                    try {
+                        const uint64_t rb = fs::file_size(st.refFaPath);
+                        bool publish = false;
+                        {
+                            std::lock_guard<std::mutex> lk(dagMtx);
+                            if (!fatalErr.empty()) return;
+                            outRefBytes = rb;
+                            genomeFileBytes[sp.eventName] = rb;
+                            auto itSelf = remainingConsumers.find(sp.eventName);
+                            if (itSelf != remainingConsumers.end() && itSelf->second > 1) {
+                                readyFasta[sp.eventName] = st.refFaPath.string();
+                                outEarlyRefPublished     = true;
+                                publish                  = true;
+                            }
+                        }
+                        if (!publish) return;
+
+                        const int earlyThreads = (totalCores >= 16)
+                                                     ? std::min(24, std::max(8, totalCores / 3))
+                                                     : std::max(1, std::min(8, totalCores));
+                        {
+                            std::lock_guard<std::mutex> dlk(discoverMtx);
+                            discoverAndEnqueueLocked(earlyThreads);
+                        }
+
+                        /* If full-node consolidated unlocked new LASTZ batches during its final c2h tail,
+                         * narrow consolidated to Socket (nPhysSocks-1) so Socket 0 starts aligning immediately! */
+                        bool narrowed = false;
+                        size_t keepPs = 0;
+                        {
+                            std::lock_guard<std::mutex> lk(dagMtx);
+                            if (fatalErr.empty() && !alignQueue.empty() && holdsFullNode &&
+                                nPhysSocks >= 2 && sockets.size() >= nPhysSocks) {
+                                keepPs = nPhysSocks - 1;
+                                if (!physSockConsAssigned[keepPs] && !physSockConsReserved[keepPs]) {
+                                    const auto &ks = sockets[keepPs];
+                                    if (leasePtr != nullptr) {
+                                        writeLiveLease(leasePtr, ks.numThreads, ks.cpus, ks.numThreads, ks.cpus);
+                                    }
+                                    fullNodeConsBusy             = false;
+                                    holdsFullNode                = false;
+                                    physSockConsAssigned[keepPs] = true;
+                                    physSockConsReserved[keepPs] = true;
+                                    holdsAssignedSock            = static_cast<int>(keepPs);
+                                    holdsReservedSock            = static_cast<int>(keepPs);
+                                    narrowed                     = true;
+                                }
+                            }
+                            dagCv.notify_all();
+                        }
+                        {
+                            std::lock_guard<std::mutex> llk(logMutex);
+                            logProgress("Early reference release for " + sp.eventName +
+                                        ": downstream LASTZ staged during c2h" +
+                                        (narrowed ? (" (Socket 0 freed for LASTZ, Socket " +
+                                                     std::to_string(keepPs) + " finishing c2h)")
+                                                  : ""));
+                        }
+                    } catch (const std::exception &e) {
+                        std::lock_guard<std::mutex> lk(dagMtx);
+                        if (fatalErr.empty()) fatalErr = std::string("Early reference release failed: ") + e.what();
+                        dagCv.notify_all();
                     }
-                    (void)writePipeExact(wfd, &grant, sizeof(grant));
-                }
-                ::close(rfd);
-                ::close(wfd);
-            });
+                });
+            }
 
             std::exception_ptr subEx;
             try {
@@ -2929,7 +3055,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 dagCv.notify_all();
             }
             if (leaseWatcher.joinable()) leaseWatcher.join();
-            barLeaseWaiter.join();
+            if (barLeaseWaiter.joinable()) barLeaseWaiter.join();
+            if (refReadyWaiter.joinable()) refReadyWaiter.join();
             if (leasePtr != nullptr) {
                 ::munmap(leasePtr, 4096);
             }
@@ -3119,26 +3246,30 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                   bool deferredBarLease) {
         ++inFlightConsCount;
         ++activePostproc;
-        if (isFullNode) fullNodeConsBusy = true;
-        if (assignedPhysSock >= 0) {
-            physSockConsAssigned[static_cast<size_t>(assignedPhysSock)] = true;
-            if (!deferredBarLease) {
-                physSockConsReserved[static_cast<size_t>(assignedPhysSock)] = true;
-            }
-        }
+        const bool initHoldsFull = isFullNode;
+        const int  initAssigned  = (!isFullNode && assignedPhysSock >= 0) ? assignedPhysSock : -1;
+        const int  initReserved  = (!isFullNode && !deferredBarLease && assignedPhysSock >= 0) ? assignedPhysSock : -1;
+        if (initHoldsFull) fullNodeConsBusy = true;
+        if (initAssigned >= 0) physSockConsAssigned[static_cast<size_t>(initAssigned)] = true;
+        if (initReserved >= 0) physSockConsReserved[static_cast<size_t>(initReserved)] = true;
 
-        consWorkerThreads.emplace_back([&, ai, slot, assignedPhysSock, isFullNode, deferredBarLease]() {
+        consWorkerThreads.emplace_back([&, ai, slot, assignedPhysSock, isFullNode, deferredBarLease,
+                                        initHoldsFull, initAssigned, initReserved]() {
             double elapsed = 0.0;
             bool ok = false;
-            bool dynAcquiredSock     = false;
-            bool dynAcquiredFullNode = false;
+            bool holdsFullNode     = initHoldsFull;
+            int  holdsAssignedSock = initAssigned;
+            int  holdsReservedSock = initReserved;
+            bool earlyRefPublished = false;
+            uint64_t earlyRefBytes = 0;
             try {
                 elapsed = buildOneAncestorFn(
                     ai, slot, assignedPhysSock,
                     assignedPhysSock >= 0 && !isFullNode,
                     isFullNode,
                     deferredBarLease,
-                    dynAcquiredSock, dynAcquiredFullNode);
+                    holdsFullNode, holdsAssignedSock, holdsReservedSock,
+                    earlyRefPublished, earlyRefBytes);
                 ok = true;
             } catch (const std::exception &e) {
                 std::lock_guard<std::mutex> lk(dagMtx);
@@ -3148,13 +3279,17 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             /* Immediately release BAR socket / full-node lease BEFORE post-discovery so LASTZ resumes at once! */
             {
                 std::lock_guard<std::mutex> lk(dagMtx);
-                if (isFullNode || dynAcquiredFullNode) fullNodeConsBusy = false;
-                if (assignedPhysSock >= 0) {
-                    const size_t aps = static_cast<size_t>(assignedPhysSock);
-                    physSockConsAssigned[aps] = false;
-                    if (!deferredBarLease || dynAcquiredSock) {
-                        physSockConsReserved[aps] = false;
-                    }
+                if (holdsFullNode) {
+                    fullNodeConsBusy = false;
+                    holdsFullNode    = false;
+                }
+                if (holdsReservedSock >= 0) {
+                    physSockConsReserved[static_cast<size_t>(holdsReservedSock)] = false;
+                    holdsReservedSock = -1;
+                }
+                if (holdsAssignedSock >= 0) {
+                    physSockConsAssigned[static_cast<size_t>(holdsAssignedSock)] = false;
+                    holdsAssignedSock = -1;
                 }
                 --inFlightConsCount;
                 dagCv.notify_all();
@@ -3164,7 +3299,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 try {
                     const auto &sp = plan.subproblemsPostOrder[ai];
                     auto &st = ancStates[ai];
-                    const uint64_t refBytes = fs::file_size(st.refFaPath);
+                    const uint64_t refBytes = earlyRefPublished ? earlyRefBytes : fs::file_size(st.refFaPath);
 
                     if (!opts.shardSubtreesDir.empty()) {
                         chal::ChalAlignment shardAln;
@@ -3189,16 +3324,17 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     }
 
                     size_t doneNow = 0;
-                    bool selfHasConsumers = true;
                     std::vector<std::pair<std::string, std::string>> newlyDeadEvents;
                     std::vector<std::string> unmaskedScratchPaths;
                     {
                         std::lock_guard<std::mutex> lk(dagMtx);
-                        auto itSelf = remainingConsumers.find(sp.eventName);
-                        selfHasConsumers = (itSelf != remainingConsumers.end() && itSelf->second > 0);
-                        genomeFileBytes[sp.eventName] = refBytes;
-                        if (selfHasConsumers) {
-                            readyFasta[sp.eventName] = st.refFaPath.string();
+                        if (!earlyRefPublished) {
+                            auto itSelf = remainingConsumers.find(sp.eventName);
+                            const bool selfHasDownstream = (itSelf != remainingConsumers.end() && itSelf->second > 1);
+                            genomeFileBytes[sp.eventName] = refBytes;
+                            if (selfHasDownstream) {
+                                readyFasta[sp.eventName] = st.refFaPath.string();
+                            }
                         }
 
                         for (const auto &[ig, umFa] : st.effectiveIngroupFasta) {
@@ -3210,6 +3346,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         st.effectiveIngroupFasta.clear();
 
                         std::set<std::string> consumedBySp;
+                        consumedBySp.insert(sp.eventName); /* release self-pin (+1) */
                         for (const auto &ig : sp.ingroups) consumedBySp.insert(ig);
                         for (const auto &og : sp.outgroups) consumedBySp.insert(og);
                         for (const auto &ev : consumedBySp) {
@@ -3218,7 +3355,9 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                 --itRc->second;
                                 if (itRc->second == 0) {
                                     auto itFa = readyFasta.find(ev);
-                                    std::string deadPath = (itFa != readyFasta.end()) ? itFa->second : std::string();
+                                    std::string deadPath = (itFa != readyFasta.end())
+                                                               ? itFa->second
+                                                               : ((ev == sp.eventName) ? st.refFaPath.string() : std::string());
                                     const bool keepForVal = opts.validateHal && (leafInfos.count(ev) > 0);
                                     if (!keepForVal) {
                                         readyFasta.erase(ev);
@@ -3233,11 +3372,6 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     }
 
                     /* Reclaim dead virtual chunks and temporary .ref.fa files immediately outside dagMtx */
-                    if (!selfHasConsumers) {
-                        std::error_code ec;
-                        fs::remove(st.refFaPath, ec);
-                        reclaimedSeqEventsAtomic.fetch_add(1, std::memory_order_relaxed);
-                    }
                     {
                         std::error_code ec;
                         fs::remove_all(stageRoot / ("unmask_" + sp.eventName), ec);
