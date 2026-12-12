@@ -62,6 +62,7 @@
    - `addReferenceCoordinates.c:bottomUpRootParallel`：并行遍历根层链提取序列并并行执行 `setCoordinatesChainOnly`，严格保持 `st_random()` 平分回放顺序，**9 祖先 `ref_bu_root` 累计耗时从 `344.44 s` 降至 `292.65 s`（`-51.8 s`）**。
 3. **W2b（`199b05f`）—— Bender-Demaine $O(\log^2 N)$ 顺序维护局部重编号 + 零分配 `refAdjList` + 宏染色体分块/32 分片 `calculateZ`**：
    - 将 `referenceProblem2.c:reference_insertNode` 中 `gap == 1` 时的 $O(L)$ 全链表扫描重编号替换为 Bender-Demaine 63-bit 对齐标签桶局部重编号，保证 `reference_cmp` 返回 100% 相同序关系；消除 `refAdjList_getWeight` 临时堆分配与 `refAdjListIt_getNext` 冗余二次哈希查找；对根花 `calculateZ` 做 `512`-cap 块级切分与 32 分片确定性 `0 ULP` 并行归约。
+   - **实测结论（勘误）：对 `ref_make` 无可测收益。** `Anc3` `165.4 → 172.8 s`、`Anc1` `184.2 → 168.0 s`，其余祖先变化均在 ±6 s 噪声内。最初“`reference_insertNode` 全链表重编号是 `Anc3`/`Anc1` `ref_make` 主因”的假设是在没有 profile 的情况下推断的，已被实测证伪；改动字节一致、无害，保留在代码中，但 `ref_make` 的真实热点仍待 `perf` 定位。
 4. **W3（`1335b4d`）—— 并行 `CHAL` 导出、向量化 FASTA 书签、并行 4-bit DNA 打包与跨基因组批处理 ZSTD 压缩**：
    - OpenMP 并行执行叶子基因组序列完整性校验（`validate` 从 `46.83 s` 降至 **`18.33 s`，`2.55×`**）；`std::memchr` 加速 `.hal.fa` 扫描并在各序列内并行打包 4-bit DNA（`appendCactusSubtree` 9 祖先合计从 `221.60 s` 降至 **`178.38 s`**）；跨基因组 `6 GiB` 批处理 ZSTD 块压缩（`save` 从 `33.86 s` 降至 **`24.07 s`，`1.41×`**）。
    - **实测效果**：10-Bird `hal_export` 总墙钟从 `v7` 的 `321.02 s`（`v7b` `309.51 s`）降至 **`227.97 s`（净省 `93.05 s`，`1.41×`）**。
@@ -114,7 +115,7 @@
 
 1. **与单节点硬件吞吐上限的距离**：
    - `v8` 全流程实际消耗 `1,273,274.5` SMT 线程秒；在 `144` 逻辑线程理论上界（零依赖等待、零单线程 `CAF` 段）下的纯吞吐地板为 `1,273,274.5 / 144 = 8,842 s`（**`2.456 h`**）。
-   - 计入尾段脊柱（`Anc5 → Anc2 → Anc0`）中 inherently 串行的 `stPinchThreadSet` 动态图合并段（`CAF`：`486.8 s + 194.0 s + 111.0 s = 791.8 s`，此时已无剩余 `LASTZ` 可供后台填充）与含 `melGal5`（`231,286` 条短序列）祖先中的 10 轮随机贪心重排采样（`updateReferenceGreedily(permutations=10)`，占 `Anc3`/`Anc1` `ref_make` 各约 `120 s`），当前单机架构下的 **Mode 1A 调度可达理论下限约为 `2.85–3.05 h`**。`v8` 实测 **`3.437 h`（平均线程利用率 `72.2%` / `103.9T`）** 已达到该单机硬件+依赖图综合上限的 **`~85%–89%`**。
+   - 计入尾段脊柱（`Anc5 → Anc2 → Anc0`）中 inherently 串行的 `stPinchThreadSet` 动态图合并段（`CAF`：`486.8 s + 194.0 s + 111.0 s = 791.8 s`，此时已无剩余 `LASTZ` 可供后台填充）与含 `melGal5`（`231,286` 条短序列）祖先的 `ref_make`（`Anc3`/`Anc1` 各约 `170 s`、仅 `~5` 核；热点尚未 profile，不应预设为某个具体函数），当前单机架构下的 **Mode 1A 调度可达理论下限约为 `2.85–3.05 h`**。`v8` 实测 **`3.437 h`（平均线程利用率 `72.2%` / `103.9T`）** 已达到该单机硬件+依赖图综合上限的 **`~85%–89%`**。
 2. **下一步演进路径**：
    - **多节点 HPC 横向扩展（Mode 1A 零损失）**：仓库已就绪 `rabbit-cactus-mpi` + B10K 分片流式架构（`--shardSubtrees` + `/dev/shm` 引用计数回收 + $O(N \log N)$ 树规划），在 `4–16` 节点超算集群上可将 `4,250` 对 `LASTZ` 线性压缩至 `15–40 分钟`；
-   - **单机剩余最后两块硬骨头（若继续深挖单机最后 `~15 分钟`）**：① 对 `referenceProblem2.c:updateReferenceGreedily` 中不重叠邻域的贪心插入点评估做只读并行化（可再消去 `Anc3`/`Anc1` 各 `~110 s`）；② 在 `Anc5/Anc2/Anc0` 的 `CAF` 首轮退火前对不相交连通分量做分区并行 pinch。
+   - **单机剩余最后两块硬骨头（若继续深挖单机最后 `~15 分钟`）**：① 先用 `perf` 定位 `Anc3`/`Anc1` `ref_make` 的真实热点，再决定优化方式；② 在 `Anc5/Anc2/Anc0` 的 `CAF` 首轮退火前对不相交连通分量做分区并行 pinch。
