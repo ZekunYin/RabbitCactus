@@ -249,14 +249,7 @@ static Sequence *addSequence(Flower *flower, Cap *cap, int64_t index, char *stri
     return sequence;
 }
 
-static int64_t setCoordinates(Flower *flower, Sequence *sequence, Cap *cap, int64_t coordinate) {
-    /*
-     * Sets the coordinates of the reference thread and sets the bases of the actual sequence
-     * that of the consensus.
-     */
-    if (flower_getSequence(flower, sequence_getName(sequence)) == NULL) {
-        flower_addSequence(flower, sequence);
-    }
+static int64_t setCoordinatesChainOnly(Sequence *sequence, Cap *cap, int64_t coordinate) {
     assert(cap_getStrand(cap));
     assert(!cap_getSide(cap));
     int64_t adjacencyLength = cap_getCoordinate(cap);
@@ -282,6 +275,17 @@ static int64_t setCoordinates(Flower *flower, Sequence *sequence, Cap *cap, int6
         coordinate += segment_getLength(cap_getSegment(adjacentCap)) - 1;
     }
     return coordinate;
+}
+
+static int64_t setCoordinates(Flower *flower, Sequence *sequence, Cap *cap, int64_t coordinate) {
+    /*
+     * Sets the coordinates of the reference thread and sets the bases of the actual sequence
+     * that of the consensus.
+     */
+    if (flower_getSequence(flower, sequence_getName(sequence)) == NULL) {
+        flower_addSequence(flower, sequence);
+    }
+    return setCoordinatesChainOnly(sequence, cap, coordinate);
 }
 
 static stList *getCaps(Flower *flower, Name referenceEventName) {
@@ -413,127 +417,136 @@ static size_t stripNestedThreadInPlace(char *s, bool *outHasNonTrivial) {
     return w;
 }
 
+typedef struct {
+    RootSegTask *tasks;
+    size_t       numTasks;
+    size_t       capTasks;
+} RootCapTaskVec;
+
 static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps, stTree *phylogeneticTree) {
     int64_t numCaps = stList_length(caps);
     char **finalStrings = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(char *));
     int64_t *finalLens = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(int64_t));
     bool *trivialFlags = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(bool));
+    RootCapTaskVec *capVecs = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(RootCapTaskVec));
 
-    size_t capTasks = 1024, numTasks = 0;
-    RootSegTask *tasks = st_malloc(capTasks * sizeof(RootSegTask));
-
-    size_t capCopies = 256, numCopies = 0;
-    RootNestedCopyTask *copies = st_malloc(capCopies * sizeof(RootNestedCopyTask));
-
-    size_t capPieces = 256;
-    ThreadPieceTmp *pieces = st_malloc(capPieces * sizeof(ThreadPieceTmp));
-
-    for (int64_t t = 0; t < numCaps; t++) {
-        Cap *cap = stList_get(caps, t);
-        assert(cap_getStrand(cap));
-        assert(!cap_getSide(cap));
-        bool hasNonTrivial = false;
-        size_t numPieces = 0;
-        size_t totalLen = 0;
-
-        while (1) {
-            Cap *adjacentCap = cap_getAdjacency(cap);
-            assert(adjacentCap != NULL);
-            Group *group = end_getGroup(cap_getEnd(cap));
-            assert(group != NULL);
-            if (!group_isLeaf(group)) {
-                char *nested = recordHolder_take(rh, cap_getName(cap));
-                assert(nested != NULL);
-                size_t nl = stripNestedThreadInPlace(nested, &hasNonTrivial);
-                if (nl > 0) {
-                    if (numPieces == capPieces) {
-                        capPieces *= 2;
-                        pieces = st_realloc(pieces, capPieces * sizeof(ThreadPieceTmp));
-                    }
-                    pieces[numPieces].isNestedStr = true;
-                    pieces[numPieces].nestedStr = nested;
-                    pieces[numPieces].len = nl;
-                    pieces[numPieces].segment = NULL;
-                    numPieces++;
-                    totalLen += nl;
-                } else {
-                    free(nested);
-                }
-            }
-            if ((cap = cap_getOtherSegmentCap(adjacentCap)) == NULL) {
-                break;
-            }
-            Segment *seg = cap_getSegment(adjacentCap);
-            Block *blk = segment_getBlock(seg);
-            size_t sl = (size_t)block_getLength(blk);
-            if (block_getInstanceNumber(blk) != 1) {
-                hasNonTrivial = true;
-            }
-            if (numPieces == capPieces) {
-                capPieces *= 2;
-                pieces = st_realloc(pieces, capPieces * sizeof(ThreadPieceTmp));
-            }
-            pieces[numPieces].isNestedStr = false;
-            pieces[numPieces].nestedStr = NULL;
-            pieces[numPieces].len = sl;
-            pieces[numPieces].segment = seg;
-            numPieces++;
-            totalLen += sl;
-        }
-
-        char *buf = st_malloc(totalLen + 1);
-        buf[totalLen] = '\0';
-        size_t off = 0;
-        for (size_t p = 0; p < numPieces; p++) {
-            if (pieces[p].isNestedStr) {
-                if (numCopies == capCopies) {
-                    capCopies *= 2;
-                    copies = st_realloc(copies, capCopies * sizeof(RootNestedCopyTask));
-                }
-                copies[numCopies].dst = buf + off;
-                copies[numCopies].src = pieces[p].nestedStr;
-                copies[numCopies].len = pieces[p].len;
-                numCopies++;
-                off += pieces[p].len;
-            } else {
-                enum { ROOT_ML_TILE = 16384 };
-                size_t rem = pieces[p].len;
-                size_t subOff = 0;
-                while (rem > 0) {
-                    size_t chunk = rem > ROOT_ML_TILE ? ROOT_ML_TILE : rem;
-                    if (numTasks == capTasks) {
-                        capTasks *= 2;
-                        tasks = st_realloc(tasks, capTasks * sizeof(RootSegTask));
-                    }
-                    tasks[numTasks].segment = pieces[p].segment;
-                    tasks[numTasks].colOffset = (int64_t)subOff;
-                    tasks[numTasks].sliceLen = (int64_t)chunk;
-                    tasks[numTasks].dst = buf + off + subOff;
-                    numTasks++;
-                    subOff += chunk;
-                    rem -= chunk;
-                }
-                off += pieces[p].len;
-            }
-        }
-        assert(off == totalLen);
-        finalStrings[t] = buf;
-        finalLens[t] = (int64_t)totalLen;
-        trivialFlags[t] = !hasNonTrivial;
-    }
-    free(pieces);
-
-    /* Parallel first-touch & copy of nested flower subsequences into root chromosome buffers! */
-    if (numCopies > 0) {
+    /* Parallel walk across disjoint root chromosome cap chains + nested subsequence strip & copy! */
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(dynamic, 64)
+#pragma omp parallel
 #endif
-        for (int64_t ci = 0; ci < (int64_t)numCopies; ci++) {
-            memcpy(copies[ci].dst, copies[ci].src, copies[ci].len);
-            free(copies[ci].src);
+    {
+        size_t capPieces = 256;
+        ThreadPieceTmp *pieces = st_malloc(capPieces * sizeof(ThreadPieceTmp));
+
+#if defined(_OPENMP)
+#pragma omp for schedule(dynamic, 1)
+#endif
+        for (int64_t t = 0; t < numCaps; t++) {
+            Cap *cap = stList_get(caps, t);
+            assert(cap_getStrand(cap));
+            assert(!cap_getSide(cap));
+            bool hasNonTrivial = false;
+            size_t numPieces = 0;
+            size_t totalLen = 0;
+
+            while (1) {
+                Cap *adjacentCap = cap_getAdjacency(cap);
+                assert(adjacentCap != NULL);
+                Group *group = end_getGroup(cap_getEnd(cap));
+                assert(group != NULL);
+                if (!group_isLeaf(group)) {
+                    char *nested = recordHolder_take(rh, cap_getName(cap));
+                    assert(nested != NULL);
+                    size_t nl = stripNestedThreadInPlace(nested, &hasNonTrivial);
+                    if (nl > 0) {
+                        if (numPieces == capPieces) {
+                            capPieces *= 2;
+                            pieces = st_realloc(pieces, capPieces * sizeof(ThreadPieceTmp));
+                        }
+                        pieces[numPieces].isNestedStr = true;
+                        pieces[numPieces].nestedStr = nested;
+                        pieces[numPieces].len = nl;
+                        pieces[numPieces].segment = NULL;
+                        numPieces++;
+                        totalLen += nl;
+                    } else {
+                        free(nested);
+                    }
+                }
+                if ((cap = cap_getOtherSegmentCap(adjacentCap)) == NULL) {
+                    break;
+                }
+                Segment *seg = cap_getSegment(adjacentCap);
+                Block *blk = segment_getBlock(seg);
+                size_t sl = (size_t)block_getLength(blk);
+                if (block_getInstanceNumber(blk) != 1) {
+                    hasNonTrivial = true;
+                }
+                if (numPieces == capPieces) {
+                    capPieces *= 2;
+                    pieces = st_realloc(pieces, capPieces * sizeof(ThreadPieceTmp));
+                }
+                pieces[numPieces].isNestedStr = false;
+                pieces[numPieces].nestedStr = NULL;
+                pieces[numPieces].len = sl;
+                pieces[numPieces].segment = seg;
+                numPieces++;
+                totalLen += sl;
+            }
+
+            char *buf = st_malloc(totalLen + 1);
+            buf[totalLen] = '\0';
+            size_t off = 0;
+            RootCapTaskVec *tv = &capVecs[t];
+            for (size_t p = 0; p < numPieces; p++) {
+                if (pieces[p].isNestedStr) {
+                    memcpy(buf + off, pieces[p].nestedStr, pieces[p].len);
+                    free(pieces[p].nestedStr);
+                    off += pieces[p].len;
+                } else {
+                    enum { ROOT_ML_TILE = 16384 };
+                    size_t rem = pieces[p].len;
+                    size_t subOff = 0;
+                    while (rem > 0) {
+                        size_t chunk = rem > ROOT_ML_TILE ? ROOT_ML_TILE : rem;
+                        if (tv->numTasks == tv->capTasks) {
+                            tv->capTasks = tv->capTasks ? tv->capTasks * 2 : 64;
+                            tv->tasks = st_realloc(tv->tasks, tv->capTasks * sizeof(RootSegTask));
+                        }
+                        tv->tasks[tv->numTasks].segment = pieces[p].segment;
+                        tv->tasks[tv->numTasks].colOffset = (int64_t)subOff;
+                        tv->tasks[tv->numTasks].sliceLen = (int64_t)chunk;
+                        tv->tasks[tv->numTasks].dst = buf + off + subOff;
+                        tv->numTasks++;
+                        subOff += chunk;
+                        rem -= chunk;
+                    }
+                    off += pieces[p].len;
+                }
+            }
+            assert(off == totalLen);
+            finalStrings[t] = buf;
+            finalLens[t] = (int64_t)totalLen;
+            trivialFlags[t] = !hasNonTrivial;
         }
+        free(pieces);
     }
-    free(copies);
+
+    /* Flatten RootSegTask vectors in exact t=0..numCaps-1 order for deterministic st_random() ML tie replay! */
+    size_t numTasks = 0;
+    for (int64_t t = 0; t < numCaps; t++) {
+        numTasks += capVecs[t].numTasks;
+    }
+    RootSegTask *tasks = numTasks > 0 ? st_malloc(numTasks * sizeof(RootSegTask)) : NULL;
+    size_t taskOff = 0;
+    for (int64_t t = 0; t < numCaps; t++) {
+        if (capVecs[t].numTasks > 0) {
+            memcpy(tasks + taskOff, capVecs[t].tasks, capVecs[t].numTasks * sizeof(RootSegTask));
+            taskOff += capVecs[t].numTasks;
+        }
+        free(capVecs[t].tasks);
+    }
+    free(capVecs);
 
     /* Parallel Felsenstein ML across all root segment tiles! */
     if (numTasks > 0) {
@@ -571,8 +584,9 @@ static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps,
         }
     }
 
-    /* Register Sequences and assign coordinates in exact deterministic order! */
+    /* Register Sequences in exact deterministic order, then assign disjoint cap-chain coordinates in parallel! */
     CactusDisk *cactusDisk = flower_getCactusDisk(flower);
+    Sequence **sequences = st_calloc((size_t)(numCaps > 0 ? numCaps : 1), sizeof(Sequence *));
     int64_t nonTrivialSeqIndex = 0, trivialSeqIndex = numCaps;
     for (int64_t t = 0; t < numCaps; t++) {
         Cap *cap = stList_get(caps, t);
@@ -584,10 +598,22 @@ static void bottomUpRootParallel(Flower *flower, RecordHolder *rh, stList *caps,
                 referenceEvent, trivialFlags[t], cactusDisk);
         free(sequenceName);
         free(finalStrings[t]);
-        int64_t endCoordinate = setCoordinates(flower, sequence, cap, sequence_getStart(sequence) - 1);
+        if (flower_getSequence(flower, sequence_getName(sequence)) == NULL) {
+            flower_addSequence(flower, sequence);
+        }
+        sequences[t] = sequence;
+    }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+    for (int64_t t = 0; t < numCaps; t++) {
+        Cap *cap = stList_get(caps, t);
+        Sequence *sequence = sequences[t];
+        int64_t endCoordinate = setCoordinatesChainOnly(sequence, cap, sequence_getStart(sequence) - 1);
         (void)endCoordinate;
         assert(endCoordinate == sequence_getLength(sequence) + sequence_getStart(sequence));
     }
+    free(sequences);
 
     free(packedArr);
     free(finalStrings);

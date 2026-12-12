@@ -171,13 +171,117 @@ stList *getFlowerHierarchyInLayers(Flower *rootFlower) {
     stList_append(flowers, rootFlower);
     stList *flowerLayers = stList_construct3(0, (void (*)(void *)) stList_destruct);
     while (stList_length(flowers) > 0) {
+        int64_t n = stList_length(flowers);
         stList *childFlowers = stList_construct();
-        for(int64_t i=0; i<stList_length(flowers); i++) {
-            getChildFlowers(stList_get(flowers, i), childFlowers);
+#if defined(_OPENMP)
+        if (n >= 512 && !omp_in_parallel()) {
+            int nT = omp_get_max_threads();
+            if (nT < 1) nT = 1;
+            if ((int64_t)nT > n / 256) nT = (int)(n / 256);
+            if (nT < 1) nT = 1;
+            stList **subLists = st_calloc((size_t)nT, sizeof(stList *));
+            #pragma omp parallel num_threads(nT)
+            {
+                int tid = omp_get_thread_num();
+                int64_t beg = (n * tid) / nT;
+                int64_t end = (n * (tid + 1)) / nT;
+                stList *loc = stList_construct();
+                for (int64_t i = beg; i < end; i++) {
+                    getChildFlowers(stList_get(flowers, i), loc);
+                }
+                subLists[tid] = loc;
+            }
+            for (int t = 0; t < nT; t++) {
+                stList *loc = subLists[t];
+                int64_t ln = stList_length(loc);
+                for (int64_t k = 0; k < ln; k++) {
+                    stList_append(childFlowers, stList_get(loc, k));
+                }
+                stList_destruct(loc);
+            }
+            free(subLists);
+        } else
+#endif
+        {
+            for (int64_t i = 0; i < n; i++) {
+                getChildFlowers(stList_get(flowers, i), childFlowers);
+            }
         }
         stList_append(flowerLayers, flowers);
         flowers = childFlowers;
     }
     stList_destruct(flowers);
     return flowerLayers;
+}
+
+static void mergeFlowerLenRuns(const FlowerLenEntry *src, FlowerLenEntry *dst,
+                               size_t left, size_t mid, size_t right) {
+    size_t i = left, j = mid, k = left;
+    while (i < mid && j < right) {
+        if (cmpFlowerLenDesc(&src[i], &src[j]) <= 0) {
+            dst[k++] = src[i++];
+        } else {
+            dst[k++] = src[j++];
+        }
+    }
+    while (i < mid) dst[k++] = src[i++];
+    while (j < right) dst[k++] = src[j++];
+}
+
+void sortFlowerLayerByCapSizeParallel(stList *flowerLayer) {
+    int64_t n = stList_length(flowerLayer);
+    if (n <= 1) return;
+
+    FlowerLenEntry *entries = st_malloc((size_t)n * sizeof(FlowerLenEntry));
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static, 256) if(n >= 1024)
+#endif
+    for (int64_t i = 0; i < n; i++) {
+        Flower *f = stList_get(flowerLayer, i);
+        entries[i].flower = f;
+        entries[i].length = flower_getCapNumber(f);
+        entries[i].name   = flower_getName(f);
+    }
+
+#if defined(_OPENMP)
+    if (n >= 32768 && !omp_in_parallel() && omp_get_max_threads() >= 2) {
+        int chunks = 1;
+        int maxT = omp_get_max_threads();
+        while (chunks * 2 <= maxT && chunks < 16) chunks *= 2;
+        size_t bounds[17];
+        for (int c = 0; c <= chunks; c++) {
+            bounds[c] = ((size_t)n * (size_t)c) / (size_t)chunks;
+        }
+        #pragma omp parallel for schedule(static, 1) num_threads(chunks)
+        for (int c = 0; c < chunks; c++) {
+            size_t len = bounds[c + 1] - bounds[c];
+            if (len > 1) {
+                qsort(entries + bounds[c], len, sizeof(FlowerLenEntry), cmpFlowerLenDesc);
+            }
+        }
+        FlowerLenEntry *tmp = st_malloc((size_t)n * sizeof(FlowerLenEntry));
+        FlowerLenEntry *src = entries;
+        FlowerLenEntry *dst = tmp;
+        for (int step = 1; step < chunks; step *= 2) {
+            #pragma omp parallel for schedule(static, 1)
+            for (int c = 0; c < chunks; c += 2 * step) {
+                mergeFlowerLenRuns(src, dst, bounds[c], bounds[c + step], bounds[c + 2 * step]);
+            }
+            FlowerLenEntry *sw = src; src = dst; dst = sw;
+        }
+        if (src != entries) {
+            for (int64_t i = 0; i < n; i++) stList_set(flowerLayer, i, src[i].flower);
+        } else {
+            for (int64_t i = 0; i < n; i++) stList_set(flowerLayer, i, entries[i].flower);
+        }
+        free(tmp);
+        free(entries);
+        return;
+    }
+#endif
+    qsort(entries, (size_t)n, sizeof(FlowerLenEntry), cmpFlowerLenDesc);
+    for (int64_t i = 0; i < n; i++) {
+        stList_set(flowerLayer, i, entries[i].flower);
+    }
+    free(entries);
 }

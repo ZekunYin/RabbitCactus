@@ -2,7 +2,11 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <inttypes.h>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 #include "cactus.h"
 #include "sonLib.h"
@@ -254,6 +258,40 @@ void makeHalFormat(Flower *flower, stKVDatabase *database, Name referenceEventNa
     stList_destruct(caps);
 }
 
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+} HalTextBuf;
+
+static inline void halBufAppend(HalTextBuf *b, const char *src, size_t n) {
+    if (n == 0) return;
+    if (b->len + n > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 4096;
+        while (nc < b->len + n) nc *= 2;
+        b->data = st_realloc(b->data, nc);
+        b->cap  = nc;
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+}
+
+static inline void appendSequenceHeaderBuf(HalTextBuf *b, Sequence *sequence) {
+    Event *event = sequence_getEvent(sequence);
+    assert(event != NULL);
+    const char *eh = event_getHeader(event);
+    const char *sh = sequence_getHeader(sequence);
+    assert(eh != NULL);
+    assert(sh != NULL);
+    size_t ehLen = strlen(eh);
+    size_t shLen = strlen(sh);
+    halBufAppend(b, "s\t'", 3);
+    halBufAppend(b, eh, ehLen);
+    halBufAppend(b, "'\t'", 3);
+    halBufAppend(b, sh, shLen);
+    halBufAppend(b, (event_getName(event) == globalReferenceEventName) ? "'\t1\n" : "'\t0\n", 4);
+}
+
 void makeHalFormatNoDb(Flower *flower, RecordHolder *rh, Name referenceEventName, FILE *fileHandle) {
     globalReferenceEventName = referenceEventName;
     stList *caps = getCaps(flower);
@@ -261,9 +299,13 @@ void makeHalFormatNoDb(Flower *flower, RecordHolder *rh, Name referenceEventName
         buildRecursiveThreadsNoDb(rh, caps, writeSegment, writeTerminalAdjacency, NULL);
     } else {
         setvbuf(fileHandle, NULL, _IOFBF, 1 << 20);
-        char buf[128];
         int64_t nCaps = stList_length(caps);
+        HalTextBuf *outBufs = st_calloc((size_t)(nCaps > 0 ? nCaps : 1), sizeof(HalTextBuf));
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
         for (int64_t i = 0; i < nCaps; i++) {
+            char buf[128];
             Cap *cap = stList_get(caps, i);
             Sequence *seq = cap_getSequence(cap);
             if (sequence_isTrivialSequence(seq)) {
@@ -282,7 +324,8 @@ void makeHalFormatNoDb(Flower *flower, RecordHolder *rh, Name referenceEventName
                     }
                 }
             } else {
-                writeSequenceHeader(fileHandle, seq);
+                HalTextBuf *ob = &outBufs[i];
+                appendSequenceHeaderBuf(ob, seq);
                 while (1) {
                     Cap *adjacentCap = cap_getAdjacency(cap);
                     assert(adjacentCap != NULL);
@@ -290,27 +333,29 @@ void makeHalFormatNoDb(Flower *flower, RecordHolder *rh, Name referenceEventName
                     assert(group != NULL);
                     if (group_isLeaf(group)) {
                         size_t len = formatTerminalAdjacencyBuf(cap, buf);
-                        if (len > 0) {
-                            fwrite(buf, 1, len, fileHandle);
-                        }
+                        halBufAppend(ob, buf, len);
                     } else {
                         char *s = recordHolder_take(rh, cap_getName(cap));
                         assert(s != NULL);
-                        size_t sl = strlen(s);
-                        if (sl > 0) {
-                            fwrite(s, 1, sl, fileHandle);
-                        }
+                        halBufAppend(ob, s, strlen(s));
                         free(s);
                     }
                     if ((cap = cap_getOtherSegmentCap(adjacentCap)) == NULL) {
                         break;
                     }
                     size_t len = formatSegmentBuf(cap_getSegment(adjacentCap), buf);
-                    fwrite(buf, 1, len, fileHandle);
+                    halBufAppend(ob, buf, len);
                 }
-                fputc('\n', fileHandle);
+                halBufAppend(ob, "\n", 1);
             }
         }
+        for (int64_t i = 0; i < nCaps; i++) {
+            if (outBufs[i].len > 0) {
+                fwrite(outBufs[i].data, 1, outBufs[i].len, fileHandle);
+            }
+            free(outBufs[i].data);
+        }
+        free(outBufs);
     }
     stList_destruct(caps);
 }

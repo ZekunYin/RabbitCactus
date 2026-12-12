@@ -311,12 +311,97 @@ static double countAdapterFn(Cap *_5Cap, int64_t length5Segment, int64_t length3
     return 1;
 }
 
+typedef struct {
+    int64_t u;
+    int64_t v;
+    double  score;
+} ZWeightAdd;
+
+typedef struct {
+    ZWeightAdd *data;
+    size_t      len;
+    size_t      cap;
+} ZWeightVec;
+
+static inline void zWeightVecPush(ZWeightVec *vec, int64_t u, int64_t v, double score) {
+    if (vec->len == vec->cap) {
+        vec->cap = vec->cap ? vec->cap * 2 : 64;
+        vec->data = st_realloc(vec->data, vec->cap * sizeof(ZWeightAdd));
+    }
+    vec->data[vec->len].u     = u;
+    vec->data[vec->len].v     = v;
+    vec->data[vec->len].score = score;
+    vec->len++;
+}
+
+static void calculateZForOneStartCap(Cap *startCap, stHash *endsToNodes,
+                                     int64_t maxWalkForCalculatingZ, bool ignoreUnalignedGaps,
+                                     double (*zScoreFn)(Cap *, int64_t, int64_t, int64_t, void *),
+                                     void *zScoreExtraArgs,
+                                     refAdjList *aLDirect, ZWeightVec *outVec) {
+    stList *caps = calculateZP(startCap, endsToNodes);
+    int64_t nCaps = stList_length(caps);
+    int64_t *capSizes = st_malloc(sizeof(int64_t) * (size_t)(nCaps > 0 ? nCaps : 1));
+    for (int64_t i = 0; i < nCaps; i++) {
+        Cap *c = stList_get(caps, i);
+        capSizes[i] = calculateZP2(c, endsToNodes);
+    }
+    for (int64_t i = (nCaps > 0 && cap_getSide(stList_get(caps, 0))) ? 1 : 0; i < nCaps; i += 2) {
+        Cap *_3Cap = stList_get(caps, i);
+        assert(!cap_getSide(_3Cap));
+        int64_t _3CapSize = capSizes[i];
+        int64_t _3Node = stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(_3Cap))), 0);
+        int64_t unaligned = 0;
+        for (int64_t k = 0; k < maxWalkForCalculatingZ; k++) {
+            int64_t j = k * 2 + i + 1;
+            if (j >= nCaps) {
+                break;
+            }
+            Cap *_5Cap = stList_get(caps, j);
+            assert(cap_getSide(_5Cap));
+            assert(cap_getAdjacency(_5Cap) != NULL);
+            if (ignoreUnalignedGaps) {
+                assert(cap_getCoordinate(_5Cap) - cap_getCoordinate(cap_getAdjacency(_5Cap)) - 1 >= 0);
+                unaligned += cap_getCoordinate(_5Cap) - cap_getCoordinate(cap_getAdjacency(_5Cap)) - 1;
+            }
+            int64_t _5Node = stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(_5Cap))), 0);
+            int64_t _5CapSize = capSizes[j];
+            assert(cap_getCoordinate(_5Cap) - cap_getCoordinate(_3Cap) > 0);
+            int64_t diff = cap_getCoordinate(_5Cap) - cap_getCoordinate(_3Cap) - unaligned;
+            assert(diff >= 1);
+            if (zScoreFn(_5Cap, 1, 1, diff, zScoreExtraArgs) < 0.0000000001) {
+                break;
+            }
+            double score = zScoreFn(_5Cap, _5CapSize, _3CapSize, diff, zScoreExtraArgs);
+            assert(score >= -0.0001);
+            if (score <= 0.0) {
+                score = 1e-10;
+            }
+            assert(score > 0.0);
+            if (outVec != NULL) {
+                zWeightVecPush(outVec, _3Node, _5Node, score);
+            } else {
+                refAdjList_addToWeight(aLDirect, _3Node, _5Node, score);
+                assert(refAdjList_getWeight(aLDirect, _3Node, _5Node) == refAdjList_getWeight(aLDirect, _5Node, _3Node));
+                assert(refAdjList_getWeight(aLDirect, _3Node, _5Node) >= 0.0);
+            }
+        }
+    }
+    stList_destruct(caps);
+    free(capSizes);
+}
+
 refAdjList *calculateZ(Flower *flower, stHash *endsToNodes, int64_t nodeNumber, int64_t maxWalkForCalculatingZ,
 bool ignoreUnalignedGaps, double (*zScoreFn)(Cap *, int64_t, int64_t, int64_t, void *), void *zScoreExtraArgs) {
     /*
      * Calculate the zScores between all ends.
+     * On top-level (root) flowers (!omp_in_parallel()), walk all sequence cap chains in parallel
+     * and replay refAdjList_addToWeight in exact iterator order for 0-ULP IEEE-754 determinism!
      */
     refAdjList *aL = refAdjList_construct(nodeNumber);
+    size_t capStart = 256, nStart = 0;
+    Cap **startCaps = st_malloc(capStart * sizeof(Cap *));
+
     Flower_EndIterator *endIt = flower_getEndIterator(flower);
     End *end;
     while ((end = flower_getNextEnd(endIt)) != NULL) {
@@ -326,59 +411,11 @@ bool ignoreUnalignedGaps, double (*zScoreFn)(Cap *, int64_t, int64_t, int64_t, v
             while ((cap = end_getNext(capIt)) != NULL) {
                 cap = cap_getStrand(cap) ? cap : cap_getReverse(cap);
                 if (!cap_getSide(cap) && cap_getSequence(cap) != NULL) {
-                    stList *caps = calculateZP(cap, endsToNodes);
-
-                    /*
-                     * Calculate the lengths of the sequences following the 3 caps, for efficiency.
-                     */
-                    int64_t *capSizes = st_malloc(sizeof(int64_t) * stList_length(caps));
-                    for (int64_t i = 0; i < stList_length(caps); i++) {
-                        Cap *cap = stList_get(caps, i);
-                        capSizes[i] = calculateZP2(cap, endsToNodes);
+                    if (nStart == capStart) {
+                        capStart *= 2;
+                        startCaps = st_realloc(startCaps, capStart * sizeof(Cap *));
                     }
-
-                    /*
-                     * Iterate through all pairs of 5' and 3' caps to calculate additions to scores.
-                     */
-                    for (int64_t i = (stList_length(caps) > 0 && cap_getSide(stList_get(caps, 0))) ? 1 : 0; i < stList_length(caps); i += 2) {
-                        Cap *_3Cap = stList_get(caps, i);
-                        assert(!cap_getSide(_3Cap));
-                        int64_t _3CapSize = capSizes[i];
-                        int64_t _3Node = stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(_3Cap))), 0);
-                        int64_t unaligned = 0;
-                        for (int64_t k = 0; k < maxWalkForCalculatingZ; k++) {
-                            int64_t j = k * 2 + i + 1;
-                            if (j >= stList_length(caps)) {
-                                break;
-                            }
-                            Cap *_5Cap = stList_get(caps, j);
-                            assert(cap_getSide(_5Cap));
-                            assert(cap_getAdjacency(_5Cap) != NULL);
-                            if (ignoreUnalignedGaps) {
-                                assert(cap_getCoordinate(_5Cap) - cap_getCoordinate(cap_getAdjacency(_5Cap)) - 1 >= 0);
-                                unaligned += cap_getCoordinate(_5Cap) - cap_getCoordinate(cap_getAdjacency(_5Cap)) - 1;
-                            }
-                            int64_t _5Node = stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(_5Cap))), 0);
-                            int64_t _5CapSize = capSizes[j];
-                            assert(cap_getCoordinate(_5Cap) - cap_getCoordinate(_3Cap) > 0);
-                            int64_t diff = cap_getCoordinate(_5Cap) - cap_getCoordinate(_3Cap) - unaligned;
-                            assert(diff >= 1);
-                            if (zScoreFn(_5Cap, 1, 1, diff, zScoreExtraArgs) < 0.0000000001) { //no point walking when score gets too small, should be effective for theta >= 0.000001
-                                break;
-                            }
-                            double score = zScoreFn(_5Cap, _5CapSize, _3CapSize, diff, zScoreExtraArgs);
-                            assert(score >= -0.0001);
-                            if (score <= 0.0) {
-                                score = 1e-10; //Make slightly non-zero.
-                            }
-                            assert(score > 0.0);
-                            refAdjList_addToWeight(aL, _3Node, _5Node, score);
-                            assert(refAdjList_getWeight(aL, _3Node, _5Node) == refAdjList_getWeight(aL, _5Node, _3Node));
-                            assert(refAdjList_getWeight(aL, _3Node, _5Node) >= 0.0);
-                        }
-                    }
-                    stList_destruct(caps);
-                    free(capSizes);
+                    startCaps[nStart++] = cap;
                 }
             }
             end_destructInstanceIterator(capIt);
@@ -386,6 +423,34 @@ bool ignoreUnalignedGaps, double (*zScoreFn)(Cap *, int64_t, int64_t, int64_t, v
     }
     flower_destructEndIterator(endIt);
 
+#if defined(_OPENMP)
+    if (nStart >= 4 && !omp_in_parallel()) {
+        ZWeightVec *vecs = st_calloc(nStart, sizeof(ZWeightVec));
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int64_t idx = 0; idx < (int64_t)nStart; idx++) {
+            calculateZForOneStartCap(startCaps[idx], endsToNodes, maxWalkForCalculatingZ,
+                                     ignoreUnalignedGaps, zScoreFn, zScoreExtraArgs,
+                                     NULL, &vecs[idx]);
+        }
+        for (size_t idx = 0; idx < nStart; idx++) {
+            const ZWeightAdd *arr = vecs[idx].data;
+            const size_t m = vecs[idx].len;
+            for (size_t e = 0; e < m; e++) {
+                refAdjList_addToWeight(aL, arr[e].u, arr[e].v, arr[e].score);
+            }
+            free(vecs[idx].data);
+        }
+        free(vecs);
+        free(startCaps);
+        return aL;
+    }
+#endif
+    for (size_t idx = 0; idx < nStart; idx++) {
+        calculateZForOneStartCap(startCaps[idx], endsToNodes, maxWalkForCalculatingZ,
+                                 ignoreUnalignedGaps, zScoreFn, zScoreExtraArgs,
+                                 aL, NULL);
+    }
+    free(startCaps);
     return aL;
 }
 

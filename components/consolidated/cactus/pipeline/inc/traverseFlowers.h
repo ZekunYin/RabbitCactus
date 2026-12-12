@@ -32,5 +32,11 @@ void getChildFlowers(Flower *flower, stList *children);
  */
 stList *getFlowerHierarchyInLayers(Flower *rootFlower);
 
+/*
+ * Parallel deterministic sort of a flower layer in descending order of flower_getCapNumber
+ * with ascending flower_getName tie-breaking (identical to flower_sizeCmpFn).
+ */
+void sortFlowerLayerByCapSizeParallel(stList *flowerLayer);
+
 #endif /* TRAVERSE_FLOWERS_H_ */
 

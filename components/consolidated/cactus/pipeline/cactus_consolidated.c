@@ -812,7 +812,7 @@ int main(int argc, char *argv[]) {
     for(int64_t i=0; i<stList_length(flowerLayers); i++) {
         // Sort by descending order of size, so that we start processing the
         // largest flower as quickly as possible
-        stList_sort(stList_get(flowerLayers, i), flower_sizeCmpFn); 
+        sortFlowerLayerByCapSizeParallel(stList_get(flowerLayers, i));
     }
     st_logInfo("There are %" PRIi64 " layers in the flowers hierarchy\n", stList_length(flowerLayers));
 
