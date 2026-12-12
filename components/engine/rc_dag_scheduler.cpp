@@ -3306,12 +3306,16 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         for (size_t poIdx : plan.bfsOrderIndices) {
             const auto &sp = plan.subproblemsPostOrder[poIdx];
             const auto &st = ancStates[poIdx];
+            const double tA = nowSec();
             chal::appendCactusSubtree(finalAln,
                                       st.c2hPath.string(),
                                       st.c2hFaPath.string(),
                                       st.halNwPath.string(),
                                       sp.outgroups,
                                       totalCores);
+            if (consTimingOn) {
+                logProgress("[export] appendCactusSubtree " + sp.eventName + " " + std::to_string(nowSec() - tA) + "s");
+            }
             /* Free c2h disk/shm space immediately after importing into finalAln */
             fs::remove(st.c2hPath);
             fs::remove(st.c2hFaPath);
@@ -3319,13 +3323,17 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
 
         finalAln.metaData["CACTUS_COMMIT"] = "94b1d5b6";
         finalAln.metaData["CACTUS_CONFIG"] = base64Encode(serializeXml(*config.root));
+        const double tS = nowSec();
         finalAln.save(opts.outputHalPath, /*updateInPlace=*/false, totalCores, /*zstdLevel=*/3);
+        if (consTimingOn) logProgress("[export] save " + std::to_string(nowSec() - tS) + "s");
     }
 
     if (opts.validateHal) {
         const std::string &valTarget = wantMonolithicHal ? opts.outputHalPath : opts.shardSubtreesDir;
         if (!valTarget.empty()) {
+            const double tV = nowSec();
             validateChalGenomes(valTarget, leafInfos, totalCores);
+            if (consTimingOn) logProgress("[export] validate " + std::to_string(nowSec() - tV) + "s");
         }
     }
     stats.halExportSeconds = nowSec() - tHal0;
