@@ -62,7 +62,7 @@
    - `addReferenceCoordinates.c:bottomUpRootParallel`：并行遍历根层链提取序列并并行执行 `setCoordinatesChainOnly`，严格保持 `st_random()` 平分回放顺序，**9 祖先 `ref_bu_root` 累计耗时从 `344.44 s` 降至 `292.65 s`（`-51.8 s`）**。
 3. **W2b（`199b05f`）—— Bender-Demaine $O(\log^2 N)$ 顺序维护局部重编号 + 零分配 `refAdjList` + 宏染色体分块/32 分片 `calculateZ`**：
    - 将 `referenceProblem2.c:reference_insertNode` 中 `gap == 1` 时的 $O(L)$ 全链表扫描重编号替换为 Bender-Demaine 63-bit 对齐标签桶局部重编号，保证 `reference_cmp` 返回 100% 相同序关系；消除 `refAdjList_getWeight` 临时堆分配与 `refAdjListIt_getNext` 冗余二次哈希查找；对根花 `calculateZ` 做 `512`-cap 块级切分与 32 分片确定性 `0 ULP` 并行归约。
-   - **实测结论（勘误）：对 `ref_make` 无可测收益。** `Anc3` `165.4 → 172.8 s`、`Anc1` `184.2 → 168.0 s`，其余祖先变化均在 ±6 s 噪声内。最初“`reference_insertNode` 全链表重编号是 `Anc3`/`Anc1` `ref_make` 主因”的假设是在没有 profile 的情况下推断的，已被实测证伪；改动字节一致、无害，保留在代码中，但 `ref_make` 的真实热点仍待 `perf` 定位。
+   - **实测结论（勘误）：对 `ref_make` 无可测收益。** `Anc3` `165.4 → 172.8 s`、`Anc1` `184.2 → 168.0 s`，其余祖先变化均在 ±6 s 噪声内。最初“`reference_insertNode` 全链表重编号是 `Anc3`/`Anc1` `ref_make` 主因”的假设是在没有 profile 的情况下推断的，已被实测证伪；改动字节一致、无害，保留在代码中，但 `ref_make` 的真实热点仍待 `perf` 定位。**后续处理：W2b 已在 `main` 上整体回退（`14590d7`，`components/` 与 `51afb18` 完全一致；`make test` 9 组全过、6 物种 SHA-256 `846a35f4…` 一致）；`tag v8` 保持不变，仍对应本报告实测代码。**
 4. **W3（`1335b4d`）—— 并行 `CHAL` 导出、向量化 FASTA 书签、并行 4-bit DNA 打包与跨基因组批处理 ZSTD 压缩**：
    - OpenMP 并行执行叶子基因组序列完整性校验（`validate` 从 `46.83 s` 降至 **`18.33 s`，`2.55×`**）；`std::memchr` 加速 `.hal.fa` 扫描并在各序列内并行打包 4-bit DNA（`appendCactusSubtree` 9 祖先合计从 `221.60 s` 降至 **`178.38 s`**）；跨基因组 `6 GiB` 批处理 ZSTD 块压缩（`save` 从 `33.86 s` 降至 **`24.07 s`，`1.41×`**）。
    - **实测效果**：10-Bird `hal_export` 总墙钟从 `v7` 的 `321.02 s`（`v7b` `309.51 s`）降至 **`227.97 s`（净省 `93.05 s`，`1.41×`）**。
