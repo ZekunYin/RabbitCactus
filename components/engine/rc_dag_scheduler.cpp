@@ -1646,6 +1646,22 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     std::mutex              dagMtx;
     std::condition_variable dagCv;
 
+    /* Forward `[M::rc_cons_timing]` JSON lines from consolidated stderr into the engine log (RC_CONS_TIMING=1) */
+    const bool consTimingOn = (std::getenv("RC_CONS_TIMING") != nullptr && std::getenv("RC_CONS_TIMING")[0] == '1');
+    auto forwardConsTiming = [&](const std::string &errBytes) {
+        if (!consTimingOn || errBytes.empty()) return;
+        size_t p = 0;
+        while (p < errBytes.size()) {
+            size_t nl = errBytes.find('\n', p);
+            if (nl == std::string::npos) nl = errBytes.size();
+            if (errBytes.compare(p, 19, "[M::rc_cons_timing]") == 0) {
+                std::lock_guard<std::mutex> lk(logMutex);
+                logProgress(errBytes.substr(p, nl - p));
+            }
+            p = nl + 1;
+        }
+    };
+
     std::vector<TargetBatchGroup> alignQueue; /* .back() pops smallest (minTreeHeight, minAncIdx), then LPT largest */
     std::deque<size_t>            readyAncQueue;
     std::vector<bool>             workerAlignBusy(nWorkers, false);
@@ -2815,7 +2831,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
 
             std::exception_ptr subEx;
             try {
-                runSubprocess(consCmd, ancDir.string(), consEnv, nullptr, "", false, true, pinPtr, &passFds);
+                SubprocResult cres = runSubprocess(consCmd, ancDir.string(), consEnv, nullptr, "", false, true, pinPtr, &passFds);
+                forwardConsTiming(cres.stderrBytes);
             } catch (...) {
                 subEx = std::current_exception();
             }
@@ -2831,7 +2848,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             }
             if (subEx) std::rethrow_exception(subEx);
         } else {
-            runSubprocess(consCmd, ancDir.string(), {}, nullptr, "", false, true, pinPtr);
+            SubprocResult cres = runSubprocess(consCmd, ancDir.string(), {}, nullptr, "", false, true, pinPtr);
+            forwardConsTiming(cres.stderrBytes);
         }
         fs::remove_all(ancDir);
         return nowSec() - tAnc0;
