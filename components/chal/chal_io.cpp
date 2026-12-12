@@ -1136,20 +1136,135 @@ void ChalAlignment::save(const std::string &outPath, bool updateInPlace, int num
     }
 
     try {
-        for (ChalGenome &g : genomes) {
-            if (!canAppendInPlace || g.dnaDirty) {
-                g.dnaBlob = writeCompressedBlob(fd, cursor, g.dnaPacked.data(), g.dnaPacked.size(), numThreads, zstdLevel);
-                g.dnaDirty = false;
+        if (!canAppendInPlace) {
+            /* v8-W3c: batched cross-genome parallel compression. Every blob is still split into identical
+             * CHAL_ZSTD_BLOCK_SIZE blocks compressed independently at `zstdLevel`, and serialized in the exact
+             * compressParallelZstd() layout and the exact (genome, dna/top/bot) write order -> byte-identical file. */
+            struct BlobJob {
+                ChalGenome *g = nullptr;
+                int aspect = 0; /* 0 = dna, 1 = top, 2 = bot */
+                const uint8_t *raw = nullptr;
+                size_t rawSize = 0;
+                std::vector<uint8_t> owned;
+                uint32_t blockBegin = 0;
+                uint32_t numBlocks = 0;
+            };
+            const size_t kBatchRawBytes = 6ULL << 30;
+            size_t gi = 0;
+            while (gi < genomes.size()) {
+                std::vector<BlobJob> jobs;
+                size_t batchRaw = 0;
+                size_t gEnd = gi;
+                while (gEnd < genomes.size() && (jobs.empty() || batchRaw < kBatchRawBytes)) {
+                    ChalGenome &g = genomes[gEnd];
+                    for (int aspect = 0; aspect < 3; ++aspect) {
+                        BlobJob j;
+                        j.g = &g;
+                        j.aspect = aspect;
+                        jobs.push_back(std::move(j));
+                    }
+                    batchRaw += g.dnaPacked.size() + g.topStart.size() * 40 + g.botStart.size() * (16 + 9 * g.botNumChildren);
+                    ++gEnd;
+                }
+                /* Serialize top/bot SoA concurrently */
+#pragma omp parallel for num_threads(std::max(1, numThreads)) schedule(dynamic, 1)
+                for (size_t k = 0; k < jobs.size(); ++k) {
+                    BlobJob &j = jobs[k];
+                    if (j.aspect == 0) {
+                        j.raw = j.g->dnaPacked.data();
+                        j.rawSize = j.g->dnaPacked.size();
+                    } else {
+                        j.owned = (j.aspect == 1) ? serializeTopSoA(*j.g) : serializeBotSoA(*j.g);
+                        j.raw = j.owned.data();
+                        j.rawSize = j.owned.size();
+                    }
+                }
+                uint32_t totalBlocks = 0;
+                for (BlobJob &j : jobs) {
+                    j.blockBegin = totalBlocks;
+                    j.numBlocks = (j.rawSize == 0) ? 0u
+                                                   : static_cast<uint32_t>((j.rawSize + CHAL_ZSTD_BLOCK_SIZE - 1) / CHAL_ZSTD_BLOCK_SIZE);
+                    totalBlocks += j.numBlocks;
+                }
+                std::vector<std::vector<uint8_t>> blockOut(totalBlocks);
+                std::vector<uint32_t> blockJob(totalBlocks);
+                for (uint32_t k = 0; k < jobs.size(); ++k) {
+                    for (uint32_t b = 0; b < jobs[k].numBlocks; ++b) blockJob[jobs[k].blockBegin + b] = k;
+                }
+                bool zfail = false;
+                std::string zerr;
+#pragma omp parallel for num_threads(std::max(1, numThreads)) schedule(dynamic, 1)
+                for (uint32_t bi = 0; bi < totalBlocks; ++bi) {
+                    const BlobJob &j = jobs[blockJob[bi]];
+                    size_t s = static_cast<size_t>(bi - j.blockBegin) * CHAL_ZSTD_BLOCK_SIZE;
+                    size_t l = std::min(CHAL_ZSTD_BLOCK_SIZE, j.rawSize - s);
+                    size_t bound = ZSTD_compressBound(l);
+                    std::vector<uint8_t> dst(bound);
+                    size_t cSz = ZSTD_compress(dst.data(), bound, j.raw + s, l, zstdLevel);
+                    if (ZSTD_isError(cSz)) {
+#pragma omp critical
+                        {
+                            zfail = true;
+                            zerr = ZSTD_getErrorName(cSz);
+                        }
+                        continue;
+                    }
+                    dst.resize(cSz);
+                    blockOut[bi] = std::move(dst);
+                }
+                if (zfail) {
+                    throw chal_exception("ZSTD_compress failed: " + zerr);
+                }
+                for (BlobJob &j : jobs) {
+                    BlobLoc loc;
+                    if (j.rawSize > 0) {
+                        size_t headerSz = sizeof(uint64_t) + sizeof(uint32_t) * 2 + sizeof(uint64_t) * j.numBlocks;
+                        size_t payload = 0;
+                        for (uint32_t b = 0; b < j.numBlocks; ++b) payload += blockOut[j.blockBegin + b].size();
+                        std::vector<uint8_t> out(headerSz + payload);
+                        uint8_t *p = out.data();
+                        uint64_t raw64 = j.rawSize;
+                        uint32_t bsz = static_cast<uint32_t>(CHAL_ZSTD_BLOCK_SIZE);
+                        std::memcpy(p, &raw64, 8); p += 8;
+                        std::memcpy(p, &bsz, 4); p += 4;
+                        std::memcpy(p, &j.numBlocks, 4); p += 4;
+                        for (uint32_t b = 0; b < j.numBlocks; ++b) {
+                            uint64_t cs = blockOut[j.blockBegin + b].size();
+                            std::memcpy(p, &cs, 8); p += 8;
+                        }
+                        for (uint32_t b = 0; b < j.numBlocks; ++b) {
+                            auto &bo = blockOut[j.blockBegin + b];
+                            if (!bo.empty()) { std::memcpy(p, bo.data(), bo.size()); p += bo.size(); }
+                            std::vector<uint8_t>().swap(bo);
+                        }
+                        loc.offset = cursor;
+                        loc.compSize = out.size();
+                        loc.rawSize = j.rawSize;
+                        pwriteFull(fd, out.data(), out.size(), cursor);
+                        cursor += out.size();
+                    }
+                    if (j.aspect == 0) { j.g->dnaBlob = loc; j.g->dnaDirty = false; }
+                    else if (j.aspect == 1) { j.g->topBlob = loc; j.g->topDirty = false; }
+                    else { j.g->botBlob = loc; j.g->botDirty = false; }
+                }
+                gi = gEnd;
             }
-            if (!canAppendInPlace || g.topDirty) {
-                std::vector<uint8_t> rawTop = serializeTopSoA(g);
-                g.topBlob = writeCompressedBlob(fd, cursor, rawTop.data(), rawTop.size(), numThreads, zstdLevel);
-                g.topDirty = false;
-            }
-            if (!canAppendInPlace || g.botDirty) {
-                std::vector<uint8_t> rawBot = serializeBotSoA(g);
-                g.botBlob = writeCompressedBlob(fd, cursor, rawBot.data(), rawBot.size(), numThreads, zstdLevel);
-                g.botDirty = false;
+        } else {
+            for (ChalGenome &g : genomes) {
+                if (g.dnaDirty) {
+                    g.dnaBlob = writeCompressedBlob(fd, cursor, g.dnaPacked.data(), g.dnaPacked.size(), numThreads, zstdLevel);
+                    g.dnaDirty = false;
+                }
+                if (g.topDirty) {
+                    std::vector<uint8_t> rawTop = serializeTopSoA(g);
+                    g.topBlob = writeCompressedBlob(fd, cursor, rawTop.data(), rawTop.size(), numThreads, zstdLevel);
+                    g.topDirty = false;
+                }
+                if (g.botDirty) {
+                    std::vector<uint8_t> rawBot = serializeBotSoA(g);
+                    g.botBlob = writeCompressedBlob(fd, cursor, rawBot.data(), rawBot.size(), numThreads, zstdLevel);
+                    g.botDirty = false;
+                }
             }
         }
 

@@ -233,8 +233,9 @@ void bookmarkFastaBlocks(const char *faData, size_t faSize, std::vector<C2hSeqBl
             // and FastaReader::getSequence reads whitespace-delimited tokens until '>' or EOF.
             skipFaWsAndComments(p, end);
             const char *bodyStart = p;
-            while (p < end && *p != '>') {
-                ++p;
+            {
+                const void *gt = (p < end) ? std::memchr(p, '>', static_cast<size_t>(end - p)) : nullptr;
+                p = gt ? static_cast<const char *>(gt) : end;
             }
             const char *bodyEnd = p;
             if (nameEq) {
@@ -324,10 +325,15 @@ void appendCactusSubtree(ChalAlignment &aln,
     std::unordered_set<std::string> ogSet(outgroups.begin(), outgroups.end());
 
     // 2. mmap and parse .c2h + bookmark .fa in a single fast pass
+    static const bool kChalTiming = (std::getenv("RC_CHAL_TIMING") != nullptr);
+    auto chalNow = []() { return omp_get_wtime(); };
+    double tPh0 = chalNow();
     MmapFile c2hMap(c2hPath);
     MmapFile faMap(faPath);
     std::vector<C2hSeqBlock> blocks = parseC2hFast(c2hMap.data, c2hMap.size);
+    double tPh1 = chalNow();
     bookmarkFastaBlocks(faMap.data, faMap.size, blocks);
+    double tPh2 = chalNow();
 
     // Group C2hSeqBlock indices by genome (event) name
     std::unordered_map<std::string, std::vector<size_t>> eventBlockIdxs;
@@ -427,38 +433,99 @@ void appendCactusSubtree(ChalAlignment &aln,
             g.dnaLoaded = true;
             g.dnaDirty = true;
 
-            // Extract clean bases per sequence and pack (parallel over sequences if many, or sequential scan + parallel pack)
+            // Extract clean bases per sequence and pack in parallel across sequences (v8-W3b).
+            // Interior whole bytes are written concurrently; the <= 2 odd-boundary nibbles per sequence (which may
+            // share a byte with a neighbouring sequence) are packed serially afterwards -> byte-identical dnaPacked.
+            const size_t nSeqBlk = blkList.size();
+            std::vector<char> seqFirstCast(nSeqBlk, 0);
+            std::vector<char> edgeFirst(nSeqBlk, 0), edgeLast(nSeqBlk, 0);
+            std::vector<uint8_t> hasFirst(nSeqBlk, 0), hasLast(nSeqBlk, 0);
+            std::vector<std::string> errMsgs(nSeqBlk);
+            const int packThreads = std::max(1, std::min(numThreads, static_cast<int>(nSeqBlk)));
+#pragma omp parallel num_threads(packThreads) if (packThreads > 1)
+            {
+                std::string cleanBuf;
+#pragma omp for schedule(dynamic, 1)
+                for (size_t sIdx = 0; sIdx < nSeqBlk; ++sIdx) {
+                    const C2hSeqBlock &blk = blocks[blkList[sIdx]];
+                    const ChalSequence &seq = g.sequences[sIdx];
+                    if (seq.length == 0) {
+                        continue;
+                    }
+                    cleanBuf.clear();
+                    cleanBuf.reserve(seq.length);
+                    const char *fp = blk.faBodyStart;
+                    const char *fend = blk.faBodyEnd;
+                    while (fp < fend) {
+                        if (static_cast<unsigned char>(*fp) > ' ') {
+                            if (*fp == ';') {
+                                while (fp < fend && *fp != '\n') {
+                                    ++fp;
+                                }
+                                continue;
+                            }
+                            cleanBuf.push_back(*fp);
+                        }
+                        ++fp;
+                    }
+                    if (cleanBuf.size() != seq.length) {
+                        errMsgs[sIdx] = "setString: input FASTA string of length " + std::to_string(cleanBuf.size()) +
+                                        " differs from expected length " + std::to_string(seq.length) +
+                                        " in sequence " + seq.name + " of genome " + g.name;
+                        continue;
+                    }
+                    const size_t s0 = static_cast<size_t>(seq.startPos);
+                    const size_t s1 = s0 + static_cast<size_t>(seq.length);
+                    size_t lo = s0;
+                    size_t hi = s1;
+                    if (lo & 1u) {
+                        edgeFirst[sIdx] = cleanBuf[0];
+                        hasFirst[sIdx] = 1;
+                        ++lo;
+                    }
+                    if ((hi & 1u) && hi > lo) {
+                        edgeLast[sIdx] = cleanBuf[seq.length - 1];
+                        hasLast[sIdx] = 1;
+                        --hi;
+                    }
+                    char interiorCast = 0;
+                    if (hi > lo) {
+                        interiorCast = sanitizeAndPackDna(cleanBuf.data() + (lo - s0), hi - lo, g.dnaPacked.data(), lo);
+                    }
+                    /* First cast char in sequence order: leading edge base, interior, trailing edge base */
+                    char fc = 0;
+                    if (hasFirst[sIdx]) {
+                        uint8_t tmp = 0;
+                        fc = sanitizeAndPackDna(&edgeFirst[sIdx], 1, &tmp, 1);
+                    }
+                    if (fc == 0) fc = interiorCast;
+                    if (fc == 0 && hasLast[sIdx]) {
+                        uint8_t tmp = 0;
+                        fc = sanitizeAndPackDna(&edgeLast[sIdx], 1, &tmp, 0);
+                    }
+                    seqFirstCast[sIdx] = fc;
+                }
+            }
+            for (size_t sIdx = 0; sIdx < nSeqBlk; ++sIdx) {
+                if (!errMsgs[sIdx].empty()) {
+                    throw chal_exception(errMsgs[sIdx]);
+                }
+            }
             bool castWarned = false;
-            std::string cleanBuf;
-            for (size_t sIdx = 0; sIdx < blkList.size(); ++sIdx) {
-                const C2hSeqBlock &blk = blocks[blkList[sIdx]];
+            for (size_t sIdx = 0; sIdx < nSeqBlk; ++sIdx) {
                 const ChalSequence &seq = g.sequences[sIdx];
                 if (seq.length == 0) {
                     continue;
                 }
-                cleanBuf.clear();
-                cleanBuf.reserve(seq.length);
-                const char *fp = blk.faBodyStart;
-                const char *fend = blk.faBodyEnd;
-                while (fp < fend) {
-                    if (static_cast<unsigned char>(*fp) > ' ') {
-                        if (*fp == ';') {
-                            while (fp < fend && *fp != '\n') {
-                                ++fp;
-                            }
-                            continue;
-                        }
-                        cleanBuf.push_back(*fp);
-                    }
-                    ++fp;
+                const size_t s0 = static_cast<size_t>(seq.startPos);
+                const size_t s1 = s0 + static_cast<size_t>(seq.length);
+                if (hasFirst[sIdx]) {
+                    (void)sanitizeAndPackDna(&edgeFirst[sIdx], 1, g.dnaPacked.data(), s0);
                 }
-                if (cleanBuf.size() != seq.length) {
-                    throw chal_exception("setString: input FASTA string of length " + std::to_string(cleanBuf.size()) +
-                                         " differs from expected length " + std::to_string(seq.length) +
-                                         " in sequence " + seq.name + " of genome " + g.name);
+                if (hasLast[sIdx]) {
+                    (void)sanitizeAndPackDna(&edgeLast[sIdx], 1, g.dnaPacked.data(), s1 - 1);
                 }
-                char badChar = sanitizeAndPackDna(cleanBuf.data(), cleanBuf.size(), g.dnaPacked.data(),
-                                                  static_cast<size_t>(seq.startPos));
+                char badChar = seqFirstCast[sIdx];
                 if (badChar != 0 && !castWarned) {
                     char repl = (badChar >= 'a' && badChar <= 'z') ? 'n' : 'N';
                     std::cerr << "cactus2hal warning: converting " << badChar << " to " << repl << " in sequence "
@@ -501,6 +568,7 @@ void appendCactusSubtree(ChalAlignment &aln,
     }
 
     // 5. Populate BottomSegments of subtree root & build fast Name -> bottomArrayIdx lookup
+    double tPh3 = chalNow();
     ChalGenome &rootGenome = aln.genomes[static_cast<size_t>(rootGIdx)];
     const uint32_t numRootChildren = rootGenome.botNumChildren;
 
@@ -581,6 +649,7 @@ void appendCactusSubtree(ChalAlignment &aln,
     };
 
     // 6. Populate TopSegments of each active child genome in parallel across children!
+    double tPh4 = chalNow();
     const size_t nChildren = rootGenome.childGenomeIdxs.size();
     int childThreads = std::max(1, std::min(numThreads, static_cast<int>(nChildren)));
     bool childFailed = false;
@@ -665,8 +734,17 @@ void appendCactusSubtree(ChalAlignment &aln,
     }
 
     // 7. Update parse info on subtree root (if it has both TopSegments and BottomSegments)
+    double tPh5 = chalNow();
     if (rootGenome.numTopSegs > 0 && rootGenome.numBotSegs > 0) {
         updateGenomeParseInfo(rootGenome, numThreads);
+    }
+    if (kChalTiming) {
+        double tPh6 = chalNow();
+        std::fprintf(stderr,
+                     "[M::rc_chal_append] {\"root\":\"%s\",\"c2h_bytes\":%zu,\"fa_bytes\":%zu,\"parse_c2h_s\":%.3f,"
+                     "\"bookmark_fa_s\":%.3f,\"pack_dna_s\":%.3f,\"bottom_s\":%.3f,\"top_children_s\":%.3f,\"root_parse_s\":%.3f}\n",
+                     rootName.c_str(), c2hMap.size, faMap.size, tPh1 - tPh0, tPh2 - tPh1, tPh3 - tPh2, tPh4 - tPh3,
+                     tPh5 - tPh4, tPh6 - tPh5);
     }
 }
 

@@ -1142,10 +1142,23 @@ static void validateChalGenomes(const std::string &chalPath,
                                 const std::unordered_map<std::string, PreprocessedGenomeInfo> &leafInfos,
                                 int threads) {
     chal::ChalAlignment aln = chal::ChalAlignment::open(chalPath, /*loadAll=*/false, threads);
+    /* v8-W3a: validate independent leaves concurrently (read-only check; output bytes untouched) */
+    std::vector<std::pair<std::string, const PreprocessedGenomeInfo *>> work;
     for (const auto &[evName, inf] : leafInfos) {
+        if (aln.getGenomeIdx(evName) >= 0) work.emplace_back(evName, &inf);
+    }
+    std::sort(work.begin(), work.end(), [](const auto &a, const auto &b) {
+        if (a.second->totalBases != b.second->totalBases) return a.second->totalBases > b.second->totalBases;
+        return a.first < b.first;
+    });
+    const int nWorkers = std::max(1, std::min<int>(static_cast<int>(work.size()), std::max(1, threads / 4)));
+    const int innerThreads = std::max(1, threads / nWorkers);
+    std::atomic<size_t> nextIdx{0};
+    std::mutex errMtx;
+    std::string firstErr;
+    auto validateOne = [&](const std::string &evName, const PreprocessedGenomeInfo &inf) {
         int32_t gIdx = aln.getGenomeIdx(evName);
-        if (gIdx < 0) continue; /* External outgroup above --root is not stored in output HAL */
-        aln.loadGenomeDna(gIdx, threads);
+        aln.loadGenomeDna(gIdx, innerThreads);
         const chal::ChalGenome &cg = aln.genomes[static_cast<size_t>(gIdx)];
 
         /* Read expected sequences from inf.fastaPath */
@@ -1198,7 +1211,28 @@ static void validateChalGenomes(const std::string &chalPath,
         }
         std::vector<uint8_t>().swap(aln.genomes[static_cast<size_t>(gIdx)].dnaPacked);
         aln.genomes[static_cast<size_t>(gIdx)].dnaLoaded = false;
+    };
+    std::vector<std::thread> pool;
+    for (int w = 0; w < nWorkers; ++w) {
+        pool.emplace_back([&]() {
+            for (;;) {
+                size_t i = nextIdx.fetch_add(1);
+                if (i >= work.size()) break;
+                {
+                    std::lock_guard<std::mutex> lk(errMtx);
+                    if (!firstErr.empty()) break;
+                }
+                try {
+                    validateOne(work[i].first, *work[i].second);
+                } catch (const std::exception &e) {
+                    std::lock_guard<std::mutex> lk(errMtx);
+                    if (firstErr.empty()) firstErr = e.what();
+                }
+            }
+        });
     }
+    for (auto &t : pool) t.join();
+    if (!firstErr.empty()) throw std::runtime_error(firstErr);
 }
 
 } // namespace
