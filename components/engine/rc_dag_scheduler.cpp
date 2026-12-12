@@ -431,8 +431,23 @@ static std::vector<CpuSocketInfo> discoverNumaSockets(int totalCores) {
                 wantP));
         }
     } else if (!nodeBuckets.empty()) {
-        const int wantP = std::min(totalCores, static_cast<int>(nodeBuckets[0].cores.size()));
-        sockets.push_back(buildSockFromCores(nodeBuckets[0].nodeId, nodeBuckets[0].cores, wantP));
+        const char *synthEnv = std::getenv("RC_SYNTH_SOCKETS");
+        const int synthSocks = synthEnv ? std::atoi(synthEnv) : 0;
+        const auto &allCores = nodeBuckets[0].cores;
+        const int wantP = std::min(totalCores, static_cast<int>(allCores.size()));
+        if (synthSocks >= 2 && wantP >= synthSocks * 2) {
+            for (int s = 0; s < synthSocks; ++s) {
+                const size_t b = (allCores.size() * static_cast<size_t>(s)) / static_cast<size_t>(synthSocks);
+                const size_t e = (allCores.size() * static_cast<size_t>(s + 1)) / static_cast<size_t>(synthSocks);
+                std::vector<std::pair<int, std::vector<int>>> subVec(
+                    allCores.begin() + static_cast<std::ptrdiff_t>(b),
+                    allCores.begin() + static_cast<std::ptrdiff_t>(e));
+                const int subWant = (wantP / synthSocks) + (s < (wantP % synthSocks) ? 1 : 0);
+                sockets.push_back(buildSockFromCores(s, subVec, subWant));
+            }
+        } else {
+            sockets.push_back(buildSockFromCores(nodeBuckets[0].nodeId, allCores, wantP));
+        }
     } else {
         CpuSocketInfo fallback{};
         fallback.nodeId        = 0;
@@ -1754,21 +1769,28 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     std::vector<TargetBatchGroup> alignQueue; /* .back() pops smallest (minTreeHeight, minAncIdx), then LPT largest */
     std::deque<size_t>            readyAncQueue;
     std::vector<bool>             workerAlignBusy(nWorkers, false);
-    std::vector<bool>             physSockConsReserved(nPhysSocks, false);
-    std::vector<bool>             physSockConsAssigned(nPhysSocks, false);
+    std::vector<int>              physSockConsReserved(nPhysSocks, 0);
+    std::vector<int>              physSockConsAssigned(nPhysSocks, 0);
+    std::vector<int>              physSockBarWaiters  (nPhysSocks, 0);
     std::vector<std::string>      workerWarmTargetKey(nWorkers);
-    bool                          fullNodeAlignBusy  = false;
-    bool                          fullNodeConsBusy   = false;
-    size_t                        inFlightAlignCount = 0;
-    size_t                        inFlightConsCount  = 0;
-    size_t                        activePostproc     = 0;
-    size_t                        completedAncestors = 0;
+    bool                          fullNodeAlignBusy   = false;
+    bool                          fullNodeConsBusy    = false;
+    size_t                        inFlightAlignCount  = 0;
+    size_t                        activeAlignPostproc = 0;
+    size_t                        inFlightConsCount   = 0;
+    size_t                        inFlightPreBarCount = 0;
+    size_t                        activePostproc      = 0;
+    size_t                        completedAncestors  = 0;
     std::atomic<size_t>           launchedAncSeq{0};
     std::atomic<uint64_t>         totalAlignedJobsAtomic{0};
     std::string                   fatalErr;
 
     auto anyAlignBusyOnPhysSockLocked = [&](size_t ps) -> bool {
         return ps < nWorkers && workerAlignBusy[ps];
+    };
+
+    auto isAlignDrainedLocked = [&]() -> bool {
+        return alignQueue.empty() && inFlightAlignCount == 0 && activeAlignPostproc == 0;
     };
 
     auto sortAlignQueueLocked = [&]() {
@@ -2305,7 +2327,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     /* Check intra-batch BAR preemption after at least 1 query has started */
                     if (nextJobIdx > 0) {
                         std::lock_guard<std::mutex> dlk(dagMtx);
-                        if (!fatalErr.empty() || fullNodeConsBusy || physSockConsReserved[ps]) {
+                        if (!fatalErr.empty() || fullNodeConsBusy ||
+                            physSockConsReserved[ps] > 0 || physSockBarWaiters[ps] > 0) {
                             preempted = true;
                             return;
                         }
@@ -2480,13 +2503,15 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                   bool &holdsFullNode,
                                   int &holdsAssignedSock,
                                   int &holdsReservedSock,
+                                  bool &holdsPreBar,
                                   bool &outEarlyRefPublished,
                                   uint64_t &outRefBytes) -> double {
         const auto &sp = plan.subproblemsPostOrder[ai];
         auto &st = ancStates[ai];
-        const std::vector<int> *pinPtr = slot.cpus.empty() ? nullptr : &slot.cpus;
+        /* Float deferredBarLease CAF (~1.3 avg cores) across all node CPUs so pipelined CAF never fights active BAR on Socket 1 */
+        const std::vector<int> *pinPtr = (deferredBarLease || slot.cpus.empty()) ? nullptr : &slot.cpus;
         const int chainThreads = deferredBarLease
-                                     ? std::max(1, std::min(16, slot.numThreads))
+                                     ? std::max(1, std::min(12, slot.numThreads))
                                      : std::max(1, slot.numThreads);
         const double tAnc0 = nowSec();
         const size_t ordNum = launchedAncSeq.fetch_add(1) + 1;
@@ -2808,7 +2833,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         if (mp != MAP_FAILED) {
                             leasePtr = static_cast<RcConsLiveLeaseWire *>(mp);
                             std::memset(leasePtr, 0, sizeof(*leasePtr));
-                            writeLiveLease(leasePtr, initConsThreads, slot.cpus,
+                            writeLiveLease(leasePtr, initConsThreads,
+                                           deferredBarLease ? std::vector<int>{} : slot.cpus,
                                            isFullNode ? physConsCores : 0,
                                            isFullNode ? allNodePhysCpus : std::vector<int>{});
                             consEnv.emplace_back("RC_CONS_LEASE_FD", std::to_string(leaseFd));
@@ -2829,37 +2855,30 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             if (leasePtr != nullptr && deferredBarLease) {
                 leaseWatcher = std::thread([&]() {
                     std::unique_lock<std::mutex> lk(dagMtx);
+                    bool cafExpandedFull = false;
+                    bool cafExpandedSock = false;
                     while (!leaseStop) {
                         bool upgradedToFull = false;
                         bool upgradedToSock = false;
-                        if (!holdsFullNode &&
-                            alignQueue.empty() && inFlightAlignCount == 0 &&
+                        /* Expand CAF threads opportunistically WITHOUT setting fullNodeConsBusy so late-arriving
+                         * outgroup/early-ref LASTZ batches are NEVER blocked behind a ~1.3-core CAF phase! */
+                        if (!cafExpandedFull &&
+                            isAlignDrainedLocked() &&
                             inFlightConsCount == 1 && readyAncQueue.empty() &&
                             !fullNodeAlignBusy && !fullNodeConsBusy) {
-                            if (holdsReservedSock >= 0) {
-                                physSockConsReserved[static_cast<size_t>(holdsReservedSock)] = false;
-                                holdsReservedSock = -1;
-                            }
-                            if (holdsAssignedSock >= 0) {
-                                physSockConsAssigned[static_cast<size_t>(holdsAssignedSock)] = false;
-                                holdsAssignedSock = -1;
-                            }
-                            fullNodeConsBusy = true;
-                            holdsFullNode    = true;
-                            upgradedToFull   = true;
+                            cafExpandedFull = true;
+                            upgradedToFull  = true;
                             writeLiveLease(leasePtr, physConsCores, allNodePhysCpus,
                                            physConsCores, allNodePhysCpus);
-                            dagCv.notify_all();
-                        } else if (!holdsFullNode && holdsReservedSock < 0 &&
+                        } else if (!cafExpandedFull && !cafExpandedSock &&
                                    targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks &&
-                                   alignQueue.empty() && !anyAlignBusyOnPhysSockLocked(static_cast<size_t>(targetPhysSock))) {
-                            const size_t tps = static_cast<size_t>(targetPhysSock);
-                            physSockConsReserved[tps] = true;
-                            holdsReservedSock         = static_cast<int>(tps);
-                            upgradedToSock            = true;
+                                   isAlignDrainedLocked() &&
+                                   physSockConsReserved[static_cast<size_t>(targetPhysSock)] == 0 &&
+                                   !anyAlignBusyOnPhysSockLocked(static_cast<size_t>(targetPhysSock))) {
+                            cafExpandedSock = true;
+                            upgradedToSock  = true;
                             writeLiveLease(leasePtr, std::max(1, slot.numThreads), slot.cpus,
                                            std::max(1, slot.numThreads), slot.cpus);
-                            dagCv.notify_all();
                         }
                         if (upgradedToFull || upgradedToSock) {
                             std::lock_guard<std::mutex> llk(logMutex);
@@ -2869,18 +2888,20 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                              : ("expanded to socket " + std::to_string(targetPhysSock) + " (" +
                                                 std::to_string(std::max(1, slot.numThreads)) + "C)")));
                         }
-                        if (holdsFullNode) break;
+                        if (cafExpandedFull) break;
                         dagCv.wait(lk, [&]() {
                             if (leaseStop) return true;
-                            if (!holdsFullNode &&
-                                alignQueue.empty() && inFlightAlignCount == 0 &&
+                            if (!cafExpandedFull &&
+                                isAlignDrainedLocked() &&
                                 inFlightConsCount == 1 && readyAncQueue.empty() &&
                                 !fullNodeAlignBusy && !fullNodeConsBusy) {
                                 return true;
                             }
-                            if (!holdsFullNode && holdsReservedSock < 0 &&
+                            if (!cafExpandedFull && !cafExpandedSock &&
                                 targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks &&
-                                alignQueue.empty() && !anyAlignBusyOnPhysSockLocked(static_cast<size_t>(targetPhysSock))) {
+                                isAlignDrainedLocked() &&
+                                physSockConsReserved[static_cast<size_t>(targetPhysSock)] == 0 &&
+                                !anyAlignBusyOnPhysSockLocked(static_cast<size_t>(targetPhysSock))) {
                                 return true;
                             }
                             return false;
@@ -2898,24 +2919,53 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         int grantedT = std::max(1, slot.numThreads);
                         bool upgradedFull = false;
                         bool usedSmtBar   = false;
+                        int  chosenSock   = targetPhysSock;
                         {
                             std::unique_lock<std::mutex> lk(dagMtx);
-                            /* CAF has finished: stop elastic CAF watcher so it never re-grabs fullNode during Ref/c2h! */
+                            /* CAF has finished: stop elastic CAF watcher so it never touches leasePtr during Ref/c2h! */
                             leaseStop = true;
                             dagCv.notify_all();
 
-                            if (holdsFullNode ||
-                                (alignQueue.empty() && inFlightAlignCount == 0 &&
-                                 inFlightConsCount == 1 && readyAncQueue.empty() &&
-                                 !fullNodeAlignBusy && !fullNodeConsBusy)) {
+                            auto canUpgradeFullLocked = [&]() -> bool {
+                                return holdsFullNode ||
+                                       (isAlignDrainedLocked() && inFlightConsCount == 1 &&
+                                        readyAncQueue.empty() && !fullNodeAlignBusy && !fullNodeConsBusy);
+                            };
+
+                            if (!canUpgradeFullLocked() &&
+                                targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks) {
+                                const size_t prefPs = static_cast<size_t>(targetPhysSock);
+                                ++physSockBarWaiters[prefPs];
+                                dagCv.notify_all();
+                                dagCv.wait(lk, [&]() {
+                                    if (!fatalErr.empty()) return true;
+                                    if (canUpgradeFullLocked()) return true;
+                                    if (!fullNodeConsBusy &&
+                                        (holdsReservedSock == static_cast<int>(prefPs) ||
+                                         (physSockConsReserved[prefPs] == 0 && !anyAlignBusyOnPhysSockLocked(prefPs)))) {
+                                        return true;
+                                    }
+                                    if (!fullNodeConsBusy && isAlignDrainedLocked()) {
+                                        for (size_t ps = 0; ps < nPhysSocks; ++ps) {
+                                            if (physSockConsReserved[ps] == 0 && !anyAlignBusyOnPhysSockLocked(ps)) {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                    return false;
+                                });
+                                --physSockBarWaiters[prefPs];
+                            }
+
+                            if (fatalErr.empty() && canUpgradeFullLocked()) {
                                 /* Full-node critical path BAR! Expand up to 144T SMT when unrestricted! */
                                 if (!holdsFullNode) {
                                     if (holdsReservedSock >= 0) {
-                                        physSockConsReserved[static_cast<size_t>(holdsReservedSock)] = false;
+                                        --physSockConsReserved[static_cast<size_t>(holdsReservedSock)];
                                         holdsReservedSock = -1;
                                     }
                                     if (holdsAssignedSock >= 0) {
-                                        physSockConsAssigned[static_cast<size_t>(holdsAssignedSock)] = false;
+                                        --physSockConsAssigned[static_cast<size_t>(holdsAssignedSock)];
                                         holdsAssignedSock = -1;
                                     }
                                     fullNodeConsBusy = true;
@@ -2936,31 +2986,56 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                 }
                                 writeLiveLease(leasePtr, physConsCores, allNodePhysCpus,
                                                physConsCores, allNodePhysCpus);
-                            } else if (targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks) {
-                                /* Preempt LASTZ on Socket `targetPhysSock` (~4-8s) while Socket 0 keeps aligning! */
-                                const size_t tps = static_cast<size_t>(targetPhysSock);
-                                if (holdsReservedSock < 0) {
-                                    physSockConsReserved[tps] = true;
-                                    holdsReservedSock         = static_cast<int>(tps);
-                                    dagCv.notify_all();
+                            } else if (fatalErr.empty() &&
+                                       targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks) {
+                                size_t usePs = static_cast<size_t>(targetPhysSock);
+                                if (holdsReservedSock >= 0) {
+                                    usePs = static_cast<size_t>(holdsReservedSock);
+                                } else if (physSockConsReserved[usePs] > 0 || anyAlignBusyOnPhysSockLocked(usePs)) {
+                                    for (size_t ps = 0; ps < nPhysSocks; ++ps) {
+                                        if (physSockConsReserved[ps] == 0 && !anyAlignBusyOnPhysSockLocked(ps)) {
+                                            usePs = ps;
+                                            break;
+                                        }
+                                    }
                                 }
-                                dagCv.wait(lk, [&]() {
-                                    return !fatalErr.empty() || !anyAlignBusyOnPhysSockLocked(tps);
-                                });
+                                chosenSock = static_cast<int>(usePs);
+                                if (holdsAssignedSock != chosenSock) {
+                                    if (holdsAssignedSock >= 0) {
+                                        --physSockConsAssigned[static_cast<size_t>(holdsAssignedSock)];
+                                    }
+                                    ++physSockConsAssigned[usePs];
+                                    holdsAssignedSock = chosenSock;
+                                }
+                                if (holdsReservedSock < 0) {
+                                    ++physSockConsReserved[usePs];
+                                    holdsReservedSock = chosenSock;
+                                }
+                                const CpuSocketInfo &useSlot = (usePs < sockets.size()) ? sockets[usePs] : slot;
+                                grantedT = std::max(1, std::min(useSlot.numThreads, std::max(1, consCores / 2)));
                                 grant.granted_threads = grantedT;
-                                const int ncp = std::min<int>(256, static_cast<int>(slot.cpus.size()));
+                                const int ncp = std::min<int>(256, static_cast<int>(useSlot.cpus.size()));
                                 grant.num_cpus = ncp;
-                                for (int i = 0; i < ncp; ++i) grant.cpus[i] = slot.cpus[static_cast<size_t>(i)];
+                                for (int i = 0; i < ncp; ++i) grant.cpus[i] = useSlot.cpus[static_cast<size_t>(i)];
+                                writeLiveLease(leasePtr, grantedT, useSlot.cpus, grantedT, useSlot.cpus);
                             } else {
                                 grant.granted_threads = grantedT;
                                 grant.num_cpus        = 0;
                             }
+
+                            if (holdsPreBar) {
+                                --inFlightPreBarCount;
+                                holdsPreBar = false;
+                            }
+                            dagCv.notify_all();
                         }
                         {
                             std::lock_guard<std::mutex> lk(logMutex);
                             logProgress("BAR phase lease for " + sp.eventName + ": granted " +
                                         std::to_string(grantedT) + (usedSmtBar ? " SMT threads" : " cores") +
-                                        (upgradedFull ? " (full node critical path!)" : ""));
+                                        (upgradedFull
+                                             ? " (full node critical path!)"
+                                             : (chosenSock >= 0 ? (" (socket " + std::to_string(chosenSock) + ")") : "")));
                         }
                         (void)writePipeExact(wfd, &grant, sizeof(grant));
                     }
@@ -2976,6 +3051,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     const bool gotR = readPipeExact(rrfd, &rtag, 1) && rtag == static_cast<uint8_t>('R');
                     ::close(rrfd);
                     if (!gotR) return;
+                    bool countedPostproc = false;
                     try {
                         const uint64_t rb = fs::file_size(st.refFaPath);
                         bool publish = false;
@@ -2989,6 +3065,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                 readyFasta[sp.eventName] = st.refFaPath.string();
                                 outEarlyRefPublished     = true;
                                 publish                  = true;
+                                ++activeAlignPostproc;
+                                countedPostproc          = true;
                             }
                         }
                         if (!publish) return;
@@ -3007,21 +3085,25 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         size_t keepPs = 0;
                         {
                             std::lock_guard<std::mutex> lk(dagMtx);
+                            if (countedPostproc) {
+                                --activeAlignPostproc;
+                                countedPostproc = false;
+                            }
                             if (fatalErr.empty() && !alignQueue.empty() && holdsFullNode &&
                                 nPhysSocks >= 2 && sockets.size() >= nPhysSocks) {
                                 keepPs = nPhysSocks - 1;
-                                if (!physSockConsAssigned[keepPs] && !physSockConsReserved[keepPs]) {
+                                if (physSockConsAssigned[keepPs] == 0 && physSockConsReserved[keepPs] == 0) {
                                     const auto &ks = sockets[keepPs];
                                     if (leasePtr != nullptr) {
                                         writeLiveLease(leasePtr, ks.numThreads, ks.cpus, ks.numThreads, ks.cpus);
                                     }
-                                    fullNodeConsBusy             = false;
-                                    holdsFullNode                = false;
-                                    physSockConsAssigned[keepPs] = true;
-                                    physSockConsReserved[keepPs] = true;
-                                    holdsAssignedSock            = static_cast<int>(keepPs);
-                                    holdsReservedSock            = static_cast<int>(keepPs);
-                                    narrowed                     = true;
+                                    fullNodeConsBusy = false;
+                                    holdsFullNode    = false;
+                                    ++physSockConsAssigned[keepPs];
+                                    ++physSockConsReserved[keepPs];
+                                    holdsAssignedSock = static_cast<int>(keepPs);
+                                    holdsReservedSock = static_cast<int>(keepPs);
+                                    narrowed          = true;
                                 }
                             }
                             dagCv.notify_all();
@@ -3036,6 +3118,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         }
                     } catch (const std::exception &e) {
                         std::lock_guard<std::mutex> lk(dagMtx);
+                        if (countedPostproc) {
+                            --activeAlignPostproc;
+                            countedPostproc = false;
+                        }
                         if (fatalErr.empty()) fatalErr = std::string("Early reference release failed: ") + e.what();
                         dagCv.notify_all();
                     }
@@ -3165,7 +3251,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     const size_t myPhys = s;
                     dagCv.wait(lk, [&]() {
                         if (!fatalErr.empty() || completedAncestors >= nAnc) return true;
-                        if (fullNodeConsBusy || fullNodeAlignBusy || physSockConsReserved[myPhys]) return false;
+                        if (fullNodeConsBusy || fullNodeAlignBusy ||
+                            physSockConsReserved[myPhys] > 0 || physSockBarWaiters[myPhys] > 0) {
+                            return false;
+                        }
                         return !alignQueue.empty();
                     });
                     if (!fatalErr.empty() || completedAncestors >= nAnc) return;
@@ -3196,6 +3285,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     }
                     workerAlignBusy[s] = true;
                     ++inFlightAlignCount;
+                    ++activeAlignPostproc;
                     ++activePostproc;
                 }
 
@@ -3229,6 +3319,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
 
                 {
                     std::lock_guard<std::mutex> lk(dagMtx);
+                    --activeAlignPostproc;
                     --activePostproc;
                     dagCv.notify_all();
                 }
@@ -3246,18 +3337,21 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                   bool deferredBarLease) {
         ++inFlightConsCount;
         ++activePostproc;
-        const bool initHoldsFull = isFullNode;
-        const int  initAssigned  = (!isFullNode && assignedPhysSock >= 0) ? assignedPhysSock : -1;
-        const int  initReserved  = (!isFullNode && !deferredBarLease && assignedPhysSock >= 0) ? assignedPhysSock : -1;
+        const bool initHoldsFull   = isFullNode;
+        const bool initHoldsPreBar = deferredBarLease;
+        const int  initAssigned    = (!isFullNode && assignedPhysSock >= 0) ? assignedPhysSock : -1;
+        const int  initReserved    = (!isFullNode && !deferredBarLease && assignedPhysSock >= 0) ? assignedPhysSock : -1;
         if (initHoldsFull) fullNodeConsBusy = true;
-        if (initAssigned >= 0) physSockConsAssigned[static_cast<size_t>(initAssigned)] = true;
-        if (initReserved >= 0) physSockConsReserved[static_cast<size_t>(initReserved)] = true;
+        if (initHoldsPreBar) ++inFlightPreBarCount;
+        if (initAssigned >= 0) ++physSockConsAssigned[static_cast<size_t>(initAssigned)];
+        if (initReserved >= 0) ++physSockConsReserved[static_cast<size_t>(initReserved)];
 
         consWorkerThreads.emplace_back([&, ai, slot, assignedPhysSock, isFullNode, deferredBarLease,
-                                        initHoldsFull, initAssigned, initReserved]() {
+                                        initHoldsFull, initHoldsPreBar, initAssigned, initReserved]() {
             double elapsed = 0.0;
             bool ok = false;
             bool holdsFullNode     = initHoldsFull;
+            bool holdsPreBar       = initHoldsPreBar;
             int  holdsAssignedSock = initAssigned;
             int  holdsReservedSock = initReserved;
             bool earlyRefPublished = false;
@@ -3268,7 +3362,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     assignedPhysSock >= 0 && !isFullNode,
                     isFullNode,
                     deferredBarLease,
-                    holdsFullNode, holdsAssignedSock, holdsReservedSock,
+                    holdsFullNode, holdsAssignedSock, holdsReservedSock, holdsPreBar,
                     earlyRefPublished, earlyRefBytes);
                 ok = true;
             } catch (const std::exception &e) {
@@ -3279,16 +3373,20 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             /* Immediately release BAR socket / full-node lease BEFORE post-discovery so LASTZ resumes at once! */
             {
                 std::lock_guard<std::mutex> lk(dagMtx);
+                if (holdsPreBar) {
+                    --inFlightPreBarCount;
+                    holdsPreBar = false;
+                }
                 if (holdsFullNode) {
                     fullNodeConsBusy = false;
                     holdsFullNode    = false;
                 }
                 if (holdsReservedSock >= 0) {
-                    physSockConsReserved[static_cast<size_t>(holdsReservedSock)] = false;
+                    --physSockConsReserved[static_cast<size_t>(holdsReservedSock)];
                     holdsReservedSock = -1;
                 }
                 if (holdsAssignedSock >= 0) {
-                    physSockConsAssigned[static_cast<size_t>(holdsAssignedSock)] = false;
+                    --physSockConsAssigned[static_cast<size_t>(holdsAssignedSock)];
                     holdsAssignedSock = -1;
                 }
                 --inFlightConsCount;
@@ -3428,20 +3526,27 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             bool launchedAny = false;
 
             if (!readyAncQueue.empty() && !fullNodeConsBusy && !fullNodeAlignBusy) {
-                const bool alignActive = !alignQueue.empty() || inFlightAlignCount > 0;
+                const bool alignActive = !isAlignDrainedLocked();
 
                 if (alignActive) {
-                    /* Overlap 1 ready ancestor with active lastz via Two-Phase Elastic CAF->BAR lease:
-                     * CAF runs immediately WITHOUT halting either socket's LASTZ workers! */
-                    if (inFlightConsCount == 0 && totalCores >= 4 && consCores >= 2) {
+                    /* Two-Phase Pipelined Elastic CAF->BAR overlap:
+                     *  1. First ready ancestor launches CAF immediately without halting either socket's LASTZ workers.
+                     *  2. On dual-socket nodes, once that ancestor enters BAR on Socket 1 (inFlightPreBarCount == 0),
+                     *     a second ready ancestor pipelines its ~1.3-core m2b+CAF in the background so Socket 1 BAR
+                     *     never stalls behind a 350s serial CAF bubble (keeping Socket 0 100% dedicated to LASTZ!). */
+                    const size_t maxOverlapCons = (nPhysSocks >= 2 && totalCores >= 16 && consCores >= 8) ? 2u : 1u;
+                    if (inFlightPreBarCount == 0 && inFlightConsCount < maxOverlapCons &&
+                        totalCores >= 4 && consCores >= 2) {
                         size_t candAi = readyAncQueue.front();
+                        const uint64_t marginBytes = (inFlightConsCount > 0) ? (18ULL << 30) : (10ULL << 30);
                         lk.unlock();
-                        uint64_t needRam  = estimateAncestorRamBytes(candAi) + (10ULL << 30);
+                        uint64_t needRam  = estimateAncestorRamBytes(candAi) + marginBytes;
                         uint64_t availRam = queryMemAvailableBytes();
                         lk.lock();
 
                         if (fatalErr.empty() && !readyAncQueue.empty() && readyAncQueue.front() == candAi &&
-                            inFlightConsCount == 0 && !fullNodeAlignBusy && !fullNodeConsBusy && needRam <= availRam) {
+                            inFlightPreBarCount == 0 && inFlightConsCount < maxOverlapCons &&
+                            !fullNodeAlignBusy && !fullNodeConsBusy && needRam <= availRam) {
                             readyAncQueue.pop_front();
                             if (nPhysSocks >= 2 && !sockets.empty()) {
                                 const size_t consPs = nPhysSocks - 1;
@@ -3460,7 +3565,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         }
                     }
                 } else {
-                    /* No lastz work queued or running: run 2 concurrent sibling ancestors across sockets or 1 full-node! */
+                    /* No lastz work queued, running, or in postproc: run 2 concurrent sibling ancestors across sockets or 1 full-node! */
                     if (inFlightConsCount == 0) {
                         bool canRunTwo = false;
                         if (readyAncQueue.size() >= 2 && totalCores >= 8 && consCores >= 8) {
@@ -3471,7 +3576,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                             uint64_t availRam = queryMemAvailableBytes();
                             lk.lock();
                             if (needRam <= availRam && readyAncQueue.size() >= 2 &&
-                                inFlightConsCount == 0 && alignQueue.empty() && inFlightAlignCount == 0) {
+                                inFlightConsCount == 0 && isAlignDrainedLocked()) {
                                 canRunTwo = true;
                             }
                         }
@@ -3496,7 +3601,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                             }
                             launchedAny = true;
                         } else if (!readyAncQueue.empty() && inFlightConsCount == 0 &&
-                                   alignQueue.empty() && inFlightAlignCount == 0) {
+                                   isAlignDrainedLocked()) {
                             size_t a0 = readyAncQueue.front();
                             readyAncQueue.pop_front();
                             CpuSocketInfo fullSlot{};
@@ -3511,7 +3616,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                         /* One physical socket is already reconstructing an ancestor and a second physical socket is free! */
                         int freePs = -1;
                         for (size_t ps = 0; ps < nPhysSocks; ++ps) {
-                            if (!physSockConsAssigned[ps] && !physSockConsReserved[ps] && !anyAlignBusyOnPhysSockLocked(ps)) {
+                            if (physSockConsAssigned[ps] == 0 && physSockConsReserved[ps] == 0 &&
+                                physSockBarWaiters[ps] == 0 && !anyAlignBusyOnPhysSockLocked(ps)) {
                                 freePs = static_cast<int>(ps);
                                 break;
                             }
@@ -3523,8 +3629,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                             uint64_t availRam = queryMemAvailableBytes();
                             lk.lock();
                             if (fatalErr.empty() && !readyAncQueue.empty() && readyAncQueue.front() == candAi &&
-                                !fullNodeConsBusy && !physSockConsAssigned[static_cast<size_t>(freePs)] &&
-                                !physSockConsReserved[static_cast<size_t>(freePs)] &&
+                                !fullNodeConsBusy && isAlignDrainedLocked() &&
+                                physSockConsAssigned[static_cast<size_t>(freePs)] == 0 &&
+                                physSockConsReserved[static_cast<size_t>(freePs)] == 0 &&
+                                physSockBarWaiters[static_cast<size_t>(freePs)] == 0 &&
                                 !anyAlignBusyOnPhysSockLocked(static_cast<size_t>(freePs)) && needRam <= availRam) {
                                 readyAncQueue.pop_front();
                                 CpuSocketInfo slot = sockets[static_cast<size_t>(freePs)];
