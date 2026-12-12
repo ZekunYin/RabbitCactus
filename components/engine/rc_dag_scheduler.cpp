@@ -1501,12 +1501,64 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                 std::to_string(sockets[0].numSmtThreads) + "T per socket, dualSub=" +
                 std::to_string(sockComps[0].dualSub ? 2 : 1) + ", stage=" + stageRoot.string() + ")");
 
-    /* 2. Sanitize & preprocess all required leaf genomes via native C++ + librc_red */
+    /* 2. Sanitize & preprocess all required leaf genomes via native C++ + librc_red.
+     * v8-W6: by default a preprocessing manager process is forked HERE (before the parent ever initializes OpenMP),
+     * and each finished leaf genome is streamed back over a pipe so its Wave-1 LASTZ pairs start while the
+     * remaining (straggler) genomes are still being Red-masked. Per-genome outputs are identical either way. */
     const double tPp0 = nowSec();
-    auto leafInfos = preprocessInputGenomes(plan.inputSeqMap, config, opts.skipPreprocessor,
-                                            (stageRoot / "pp").string(), totalCores);
-    stats.preprocessSeconds = nowSec() - tPp0;
-    logProgress("Leaf preprocessing (Red masking) finished in " + std::to_string(stats.preprocessSeconds) + "s");
+    const std::string ppDir = (stageRoot / "pp").string();
+    const char *streamPpEnv = std::getenv("RC_STREAM_PREPROCESS");
+    const bool streamPp = !(streamPpEnv != nullptr && streamPpEnv[0] == '0') && !plan.inputSeqMap.empty();
+    std::unordered_map<std::string, PreprocessedGenomeInfo> leafInfos;
+    int   ppReadFd = -1;
+    pid_t ppPid    = -1;
+    if (streamPp) {
+        int pfd[2] = {-1, -1};
+        if (::pipe2(pfd, O_CLOEXEC) != 0) throw std::runtime_error("pipe2(preprocess) failed");
+        ppPid = ::fork();
+        if (ppPid < 0) throw std::runtime_error("fork() failed for preprocessing manager");
+        if (ppPid == 0) {
+            ::close(pfd[0]);
+            const int wfd = pfd[1];
+            auto writeLine = [wfd](const std::string &ln) {
+                const char *p = ln.data();
+                size_t rem = ln.size();
+                while (rem > 0) {
+                    ssize_t w = ::write(wfd, p, rem);
+                    if (w < 0) {
+                        if (errno == EINTR) continue;
+                        return;
+                    }
+                    p += w;
+                    rem -= static_cast<size_t>(w);
+                }
+            };
+            int rc = 0;
+            try {
+                (void)preprocessInputGenomes(plan.inputSeqMap, config, opts.skipPreprocessor, ppDir, totalCores, true,
+                                             [&](const std::string &ev) { writeLine(ev + "\n"); });
+            } catch (const std::exception &e) {
+                writeLine(std::string("!") + e.what() + "\n");
+                rc = 1;
+            }
+            ::close(wfd);
+            ::_exit(rc);
+        }
+        ::close(pfd[1]);
+        ppReadFd = pfd[0];
+        for (const auto &kv : plan.inputSeqMap) {
+            PreprocessedGenomeInfo inf;
+            inf.eventName = kv.first;
+            inf.fastaPath = (fs::path(ppDir) / (kv.first + ".fa")).string();
+            leafInfos.emplace(kv.first, std::move(inf));
+        }
+        logProgress("Leaf preprocessing streaming via manager pid " + std::to_string(ppPid) + " (" +
+                    std::to_string(plan.inputSeqMap.size()) + " genomes)");
+    } else {
+        leafInfos = preprocessInputGenomes(plan.inputSeqMap, config, opts.skipPreprocessor, ppDir, totalCores);
+        stats.preprocessSeconds = nowSec() - tPp0;
+        logProgress("Leaf preprocessing (Red masking) finished in " + std::to_string(stats.preprocessSeconds) + "s");
+    }
 
     /* 3. Progressive Cross-Layer Barrier-Free DAG Execution */
     const double tDag0 = nowSec();
@@ -1533,9 +1585,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     std::unordered_map<std::string, std::string> readyFasta;
     std::unordered_map<std::string, uint64_t>    genomeFileBytes;
     for (const auto &[ev, inf] : leafInfos) {
-        readyFasta[ev]      = inf.fastaPath;
-        genomeFileBytes[ev] = inf.fileBytes;
+        if (!streamPp) readyFasta[ev] = inf.fastaPath;
+        genomeFileBytes[ev] = inf.fileBytes; /* pre-populated keys: streaming only overwrites values */
     }
+    std::atomic<int> pendingLeaves{streamPp ? static_cast<int>(leafInfos.size()) : 0};
 
     /* Global in-memory virtual genome cache: fastaPath -> shared_ptr<RcVirtualGenome> */
     std::mutex chunkCacheMutex;
@@ -2895,6 +2948,82 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         discoverAndEnqueueLocked(totalCores);
     }
 
+    /* v8-W6: streaming leaf-preprocessing reader — publishes each finished leaf and discovers its pairs at once */
+    std::thread ppReader;
+    if (ppReadFd >= 0) {
+        ppReader = std::thread([&]() {
+            const size_t nLeaves = leafInfos.size();
+            const int ppHelperThreads = std::max(8, totalCores / 4);
+            std::string buf;
+            char tmp[4096];
+            bool failed = false;
+            for (;;) {
+                ssize_t r = ::read(ppReadFd, tmp, sizeof(tmp));
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
+                buf.append(tmp, static_cast<size_t>(r));
+                size_t nl;
+                while ((nl = buf.find('\n')) != std::string::npos) {
+                    std::string ev = buf.substr(0, nl);
+                    buf.erase(0, nl + 1);
+                    if (ev.empty()) continue;
+                    if (ev[0] == '!') {
+                        failed = true;
+                        std::lock_guard<std::mutex> lk(dagMtx);
+                        if (fatalErr.empty()) fatalErr = "Leaf genome preprocessing failed: " + ev.substr(1);
+                        dagCv.notify_all();
+                        continue;
+                    }
+                    try {
+                        PreprocessedGenomeInfo inf = collectPreprocessedGenome(ev, ppDir);
+                        auto &slot = leafInfos.at(ev);
+                        slot.totalBases = inf.totalBases;
+                        slot.numContigs = inf.numContigs;
+                        slot.fileBytes  = inf.fileBytes;
+                        {
+                            std::lock_guard<std::mutex> lk(dagMtx);
+                            readyFasta[ev]      = inf.fastaPath;
+                            genomeFileBytes[ev] = inf.fileBytes;
+                        }
+                        const int left = --pendingLeaves;
+                        {
+                            std::lock_guard<std::mutex> llk(logMutex);
+                            logProgress("Leaf genome " + ev + " preprocessed (" +
+                                        std::to_string(nLeaves - static_cast<size_t>(left)) + "/" +
+                                        std::to_string(nLeaves) + ")");
+                            if (left == 0) {
+                                stats.preprocessSeconds = nowSec() - tPp0;
+                                logProgress("Leaf preprocessing (Red masking) finished in " +
+                                            std::to_string(stats.preprocessSeconds) + "s");
+                            }
+                        }
+                        {
+                            std::lock_guard<std::mutex> dlk(discoverMtx);
+                            discoverAndEnqueueLocked(ppHelperThreads);
+                        }
+                    } catch (const std::exception &e) {
+                        failed = true;
+                        std::lock_guard<std::mutex> lk(dagMtx);
+                        if (fatalErr.empty()) fatalErr = std::string("Leaf genome publish failed: ") + e.what();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(dagMtx);
+                        dagCv.notify_all();
+                    }
+                }
+            }
+            ::close(ppReadFd);
+            int st = 0;
+            (void)::waitpid(ppPid, &st, 0);
+            if (!failed && (pendingLeaves.load() != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+                std::lock_guard<std::mutex> lk(dagMtx);
+                if (fatalErr.empty()) fatalErr = "Leaf genome preprocessing manager exited abnormally";
+            }
+            std::lock_guard<std::mutex> lk(dagMtx);
+            dagCv.notify_all();
+        });
+    }
+
     /* Launch persistent NUMA socket alignment coordinators */
     std::vector<std::thread> alignWorkers;
     alignWorkers.reserve(nWorkers);
@@ -3278,7 +3407,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             if (!fatalErr.empty() || completedAncestors >= nAnc) break;
 
             if (inFlightAlignCount == 0 && inFlightConsCount == 0 && activePostproc == 0 &&
-                alignQueue.empty() && readyAncQueue.empty() && completedAncestors < nAnc) {
+                alignQueue.empty() && readyAncQueue.empty() && completedAncestors < nAnc &&
+                pendingLeaves.load() == 0) {
                 fatalErr = "Internal DAG deadlock: no runnable alignments or ancestors found";
                 break;
             }
@@ -3293,6 +3423,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     }
     for (auto &th : consWorkerThreads) {
         if (th.joinable()) th.join();
+    }
+    if (ppReader.joinable()) {
+        if (!fatalErr.empty() && ppPid > 0) (void)::kill(ppPid, SIGTERM);
+        ppReader.join();
     }
     /* Release in-memory virtual genome caches and NUMA companion processes before CHAL export */
     {

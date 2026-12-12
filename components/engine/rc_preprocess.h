@@ -4,6 +4,7 @@
 #include "rc_xml_config.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 
@@ -28,7 +29,11 @@ std::unordered_map<std::string, PreprocessedGenomeInfo> preprocessInputGenomes(
     bool skipPreprocessor,
     const std::string &outDir,
     int totalThreads,
-    bool allowForkParallel = true);
+    bool allowForkParallel = true,
+    const std::function<void(const std::string &eventName)> &onGenomeDone = nullptr);
+
+/* Read a finished genome's `<outDir>/<event>.fa` + `.meta` (removing `.meta`) into PreprocessedGenomeInfo. */
+PreprocessedGenomeInfo collectPreprocessedGenome(const std::string &eventName, const std::string &outDir);
 
 /*
  * Apply `<blast><unmask>` (`action="unmask"` or `"remask"`) if enabled in `config`.

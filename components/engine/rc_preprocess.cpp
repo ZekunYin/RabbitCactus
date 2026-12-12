@@ -513,7 +513,8 @@ std::unordered_map<std::string, PreprocessedGenomeInfo> preprocessInputGenomes(
     bool skipPreprocessor,
     const std::string &outDir,
     int totalThreads,
-    bool allowForkParallel) {
+    bool allowForkParallel,
+    const std::function<void(const std::string &eventName)> &onGenomeDone) {
     std::filesystem::create_directories(outDir);
 
     std::vector<std::pair<std::string, std::string>> sortedInputs(inputSeqMap.begin(), inputSeqMap.end());
@@ -590,11 +591,13 @@ std::unordered_map<std::string, PreprocessedGenomeInfo> preprocessInputGenomes(
     if (maxConcurrent <= 1) {
         for (int gi = 0; gi < nGenomes; ++gi) {
             processOneGenome(gi);
+            if (onGenomeDone) onGenomeDone(sortedInputs[static_cast<size_t>(gi)].first);
         }
     } else {
         int nextGi = 0;
         int active = 0;
         bool anyFailed = false;
+        std::unordered_map<pid_t, int> pidToGi;
         while (nextGi < nGenomes || active > 0) {
             while (!anyFailed && nextGi < nGenomes && active < maxConcurrent) {
                 int gi = nextGi++;
@@ -611,20 +614,27 @@ std::unordered_map<std::string, PreprocessedGenomeInfo> preprocessInputGenomes(
                         ::_exit(1);
                     }
                 }
+                pidToGi[pid] = gi;
                 ++active;
             }
             if (active > 0) {
                 int status = 0;
-                ::waitpid(-1, &status, 0);
+                pid_t done = ::waitpid(-1, &status, 0);
                 --active;
                 if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
                     anyFailed = true;
+                } else if (onGenomeDone) {
+                    auto itP = pidToGi.find(done);
+                    if (itP != pidToGi.end()) onGenomeDone(sortedInputs[static_cast<size_t>(itP->second)].first);
                 }
             }
         }
         if (anyFailed) {
             throw std::runtime_error("Leaf genome preprocessing child failed");
         }
+    }
+    if (onGenomeDone) {
+        return {}; /* Streaming mode: caller collects each genome via collectPreprocessedGenome() */
     }
 
     std::unordered_map<std::string, PreprocessedGenomeInfo> out;
@@ -649,6 +659,26 @@ std::unordered_map<std::string, PreprocessedGenomeInfo> preprocessInputGenomes(
         out.emplace(ev, std::move(inf));
     }
     return out;
+}
+
+PreprocessedGenomeInfo collectPreprocessedGenome(const std::string &eventName, const std::string &outDir) {
+    std::string sanPath  = (std::filesystem::path(outDir) / (eventName + ".fa")).string();
+    std::string metaPath = (std::filesystem::path(outDir) / (eventName + ".meta")).string();
+    uint64_t bp = 0;
+    uint32_t nContigs = 0;
+    {
+        std::ifstream mf(metaPath);
+        mf >> bp >> nContigs;
+    }
+    std::error_code ec;
+    std::filesystem::remove(metaPath, ec);
+    PreprocessedGenomeInfo inf;
+    inf.eventName  = eventName;
+    inf.fastaPath  = sanPath;
+    inf.totalBases = bp;
+    inf.numContigs = nContigs;
+    inf.fileBytes  = std::filesystem::file_size(sanPath);
+    return inf;
 }
 
 std::string maybeUnmaskIngroupFasta(const std::string &eventName,
