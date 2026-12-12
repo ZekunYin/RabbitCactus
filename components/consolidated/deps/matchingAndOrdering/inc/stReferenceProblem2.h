@@ -51,6 +51,10 @@ void refAdjList_setWeight(refAdjList *aL, int64_t n1, int64_t n2, double weight)
 
 void refAdjList_addToWeight(refAdjList *aL, int64_t n1, int64_t n2, double weight);
 
+int64_t refAdjList_getSlot(refAdjList *aL, int64_t n);
+
+void refAdjList_addToSlotWeight(refAdjList *aL, int64_t slot1, int64_t n2, double weight);
+
 refAdjListIt adjList_getEdgeIt(refAdjList *aL, int64_t node);
 
 refEdge refAdjListIt_getNext(refAdjListIt *it);

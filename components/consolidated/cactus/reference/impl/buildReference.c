@@ -311,92 +311,205 @@ static double countAdapterFn(Cap *_5Cap, int64_t length5Segment, int64_t length3
     return 1;
 }
 
+#define Z_REPLAY_SHARDS 32
+#define Z_TILE_CAPS     512
+
 typedef struct {
-    int64_t u;
-    int64_t v;
+    int64_t slot;
+    int64_t to;
     double  score;
-} ZWeightAdd;
+} ZDirAdd;
 
 typedef struct {
-    ZWeightAdd *data;
-    size_t      len;
-    size_t      cap;
-} ZWeightVec;
+    ZDirAdd *data;
+    size_t   len;
+    size_t   cap;
+} ZDirVec;
 
-static inline void zWeightVecPush(ZWeightVec *vec, int64_t u, int64_t v, double score) {
+static inline void zDirVecPush(ZDirVec *vec, int64_t slot, int64_t to, double score) {
     if (vec->len == vec->cap) {
         vec->cap = vec->cap ? vec->cap * 2 : 64;
-        vec->data = st_realloc(vec->data, vec->cap * sizeof(ZWeightAdd));
+        vec->data = st_realloc(vec->data, vec->cap * sizeof(ZDirAdd));
     }
-    vec->data[vec->len].u     = u;
-    vec->data[vec->len].v     = v;
+    vec->data[vec->len].slot  = slot;
+    vec->data[vec->len].to    = to;
     vec->data[vec->len].score = score;
     vec->len++;
+}
+
+typedef struct {
+    stList  *caps;
+    Cap    **capsArr;
+    int64_t *capSizes;
+    int64_t *capNodes;
+    int64_t *capCoords;
+    int64_t *capAdjCoords;
+    int64_t  nCaps;
+} ZSeqPrep;
+
+typedef struct {
+    size_t  seqBegin;
+    size_t  seqEnd;
+    int64_t iBegin;
+    int64_t iEnd; /* -1 means full [0..nCaps) for each seq in [seqBegin, seqEnd) */
+} ZTileTask;
+
+static void prepareZSeq(Cap *startCap, stHash *endsToNodes, bool ignoreUnalignedGaps, ZSeqPrep *prep) {
+    stList *caps = calculateZP(startCap, endsToNodes);
+    int64_t nCaps = stList_length(caps);
+    prep->caps = caps;
+    prep->nCaps = nCaps;
+    if (nCaps <= 0) {
+        prep->capsArr = NULL;
+        prep->capSizes = NULL;
+        prep->capNodes = NULL;
+        prep->capCoords = NULL;
+        prep->capAdjCoords = NULL;
+        return;
+    }
+    prep->capsArr = st_malloc(sizeof(Cap *) * (size_t)nCaps);
+    prep->capSizes = st_malloc(sizeof(int64_t) * (size_t)nCaps);
+    prep->capNodes = st_malloc(sizeof(int64_t) * (size_t)nCaps);
+    prep->capCoords = st_malloc(sizeof(int64_t) * (size_t)nCaps);
+    prep->capAdjCoords = ignoreUnalignedGaps ? st_malloc(sizeof(int64_t) * (size_t)nCaps) : NULL;
+    for (int64_t i = 0; i < nCaps; i++) {
+        Cap *c = stList_get(caps, i);
+        prep->capsArr[i] = c;
+        prep->capSizes[i] = calculateZP2(c, endsToNodes);
+        prep->capNodes[i] = stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(c))), 0);
+        prep->capCoords[i] = cap_getCoordinate(c);
+        if (ignoreUnalignedGaps) {
+            Cap *adj = cap_getAdjacency(c);
+            prep->capAdjCoords[i] = (adj != NULL) ? cap_getCoordinate(adj) : 0;
+        }
+    }
+}
+
+static void freeZSeqPrep(ZSeqPrep *prep) {
+    if (prep->caps != NULL) {
+        stList_destruct(prep->caps);
+    }
+    free(prep->capsArr);
+    free(prep->capSizes);
+    free(prep->capNodes);
+    free(prep->capCoords);
+    free(prep->capAdjCoords);
+}
+
+static void evaluateZSeqSlice(const ZSeqPrep *prep, int64_t iStart, int64_t iLimit,
+                              int64_t maxWalkForCalculatingZ, bool ignoreUnalignedGaps,
+                              double (*zScoreFn)(Cap *, int64_t, int64_t, int64_t, void *),
+                              void *zScoreExtraArgs,
+                              refAdjList *aL, ZDirVec *outShards) {
+    const int64_t nCaps = prep->nCaps;
+    if (nCaps <= 0) {
+        return;
+    }
+    Cap *const *capsArr = prep->capsArr;
+    const int64_t *capSizes = prep->capSizes;
+    const int64_t *capNodes = prep->capNodes;
+    const int64_t *capCoords = prep->capCoords;
+    const int64_t *capAdjCoords = prep->capAdjCoords;
+
+    const bool isWeightedFast = (zScoreFn == calculateZScoreWeightedAdapterFn);
+    const bool isCountFast = (zScoreFn == countAdapterFn);
+    double fastTheta = 0.0;
+    stHash *fastEventMap = NULL;
+    Event *cachedEvent = NULL;
+    double cachedWeight = 0.0;
+    if (isWeightedFast) {
+        fastTheta = *((double *)((void **) zScoreExtraArgs)[0]);
+        fastEventMap = (stHash *)((void **) zScoreExtraArgs)[1];
+    }
+
+    for (int64_t i = iStart; i < iLimit; i += 2) {
+        Cap *_3Cap = capsArr[i];
+        assert(!cap_getSide(_3Cap));
+        const int64_t _3CapSize = capSizes[i];
+        const int64_t _3Node = capNodes[i];
+        const int64_t _3Coord = capCoords[i];
+        int64_t unaligned = 0;
+        for (int64_t k = 0; k < maxWalkForCalculatingZ; k++) {
+            const int64_t j = k * 2 + i + 1;
+            if (j >= nCaps) {
+                break;
+            }
+            Cap *_5Cap = capsArr[j];
+            assert(cap_getSide(_5Cap));
+            assert(cap_getAdjacency(_5Cap) != NULL);
+            if (ignoreUnalignedGaps) {
+                assert(capCoords[j] - capAdjCoords[j] - 1 >= 0);
+                unaligned += capCoords[j] - capAdjCoords[j] - 1;
+            }
+            const int64_t _5Node = capNodes[j];
+            const int64_t _5CapSize = capSizes[j];
+            assert(capCoords[j] - _3Coord > 0);
+            const int64_t diff = capCoords[j] - _3Coord - unaligned;
+            assert(diff >= 1);
+
+            double probeScore;
+            double score;
+            if (isWeightedFast) {
+                Event *ev = cap_getEvent(_5Cap);
+                if (ev != cachedEvent) {
+                    cachedEvent = ev;
+                    cachedWeight = stDoubleTuple_getPosition(stHash_search(fastEventMap, ev), 0);
+                }
+                probeScore = calculateZScore(1, 1, diff, fastTheta) * cachedWeight;
+                if (probeScore < 0.0000000001) {
+                    break;
+                }
+                score = calculateZScore(_5CapSize, _3CapSize, diff, fastTheta) * cachedWeight;
+            } else if (isCountFast) {
+                score = 1.0;
+            } else {
+                probeScore = zScoreFn(_5Cap, 1, 1, diff, zScoreExtraArgs);
+                if (probeScore < 0.0000000001) {
+                    break;
+                }
+                score = zScoreFn(_5Cap, _5CapSize, _3CapSize, diff, zScoreExtraArgs);
+            }
+            assert(score >= -0.0001);
+            if (score <= 0.0) {
+                score = 1e-10;
+            }
+            assert(score > 0.0);
+            if (outShards != NULL) {
+                int64_t su = refAdjList_getSlot(aL, _3Node);
+                int64_t sv = refAdjList_getSlot(aL, _5Node);
+                zDirVecPush(&outShards[su & (Z_REPLAY_SHARDS - 1)], su, _5Node, score);
+                zDirVecPush(&outShards[sv & (Z_REPLAY_SHARDS - 1)], sv, _3Node, score);
+            } else {
+                refAdjList_addToWeight(aL, _3Node, _5Node, score);
+                assert(refAdjList_getWeight(aL, _3Node, _5Node) == refAdjList_getWeight(aL, _5Node, _3Node));
+                assert(refAdjList_getWeight(aL, _3Node, _5Node) >= 0.0);
+            }
+        }
+    }
 }
 
 static void calculateZForOneStartCap(Cap *startCap, stHash *endsToNodes,
                                      int64_t maxWalkForCalculatingZ, bool ignoreUnalignedGaps,
                                      double (*zScoreFn)(Cap *, int64_t, int64_t, int64_t, void *),
                                      void *zScoreExtraArgs,
-                                     refAdjList *aLDirect, ZWeightVec *outVec) {
-    stList *caps = calculateZP(startCap, endsToNodes);
-    int64_t nCaps = stList_length(caps);
-    int64_t *capSizes = st_malloc(sizeof(int64_t) * (size_t)(nCaps > 0 ? nCaps : 1));
-    for (int64_t i = 0; i < nCaps; i++) {
-        Cap *c = stList_get(caps, i);
-        capSizes[i] = calculateZP2(c, endsToNodes);
+                                     refAdjList *aLDirect) {
+    ZSeqPrep prep;
+    prepareZSeq(startCap, endsToNodes, ignoreUnalignedGaps, &prep);
+    if (prep.nCaps > 0) {
+        int64_t i0 = cap_getSide(prep.capsArr[0]) ? 1 : 0;
+        evaluateZSeqSlice(&prep, i0, prep.nCaps, maxWalkForCalculatingZ, ignoreUnalignedGaps,
+                          zScoreFn, zScoreExtraArgs, aLDirect, NULL);
     }
-    for (int64_t i = (nCaps > 0 && cap_getSide(stList_get(caps, 0))) ? 1 : 0; i < nCaps; i += 2) {
-        Cap *_3Cap = stList_get(caps, i);
-        assert(!cap_getSide(_3Cap));
-        int64_t _3CapSize = capSizes[i];
-        int64_t _3Node = stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(_3Cap))), 0);
-        int64_t unaligned = 0;
-        for (int64_t k = 0; k < maxWalkForCalculatingZ; k++) {
-            int64_t j = k * 2 + i + 1;
-            if (j >= nCaps) {
-                break;
-            }
-            Cap *_5Cap = stList_get(caps, j);
-            assert(cap_getSide(_5Cap));
-            assert(cap_getAdjacency(_5Cap) != NULL);
-            if (ignoreUnalignedGaps) {
-                assert(cap_getCoordinate(_5Cap) - cap_getCoordinate(cap_getAdjacency(_5Cap)) - 1 >= 0);
-                unaligned += cap_getCoordinate(_5Cap) - cap_getCoordinate(cap_getAdjacency(_5Cap)) - 1;
-            }
-            int64_t _5Node = stIntTuple_get(stHash_search(endsToNodes, end_getPositiveOrientation(cap_getEnd(_5Cap))), 0);
-            int64_t _5CapSize = capSizes[j];
-            assert(cap_getCoordinate(_5Cap) - cap_getCoordinate(_3Cap) > 0);
-            int64_t diff = cap_getCoordinate(_5Cap) - cap_getCoordinate(_3Cap) - unaligned;
-            assert(diff >= 1);
-            if (zScoreFn(_5Cap, 1, 1, diff, zScoreExtraArgs) < 0.0000000001) {
-                break;
-            }
-            double score = zScoreFn(_5Cap, _5CapSize, _3CapSize, diff, zScoreExtraArgs);
-            assert(score >= -0.0001);
-            if (score <= 0.0) {
-                score = 1e-10;
-            }
-            assert(score > 0.0);
-            if (outVec != NULL) {
-                zWeightVecPush(outVec, _3Node, _5Node, score);
-            } else {
-                refAdjList_addToWeight(aLDirect, _3Node, _5Node, score);
-                assert(refAdjList_getWeight(aLDirect, _3Node, _5Node) == refAdjList_getWeight(aLDirect, _5Node, _3Node));
-                assert(refAdjList_getWeight(aLDirect, _3Node, _5Node) >= 0.0);
-            }
-        }
-    }
-    stList_destruct(caps);
-    free(capSizes);
+    freeZSeqPrep(&prep);
 }
 
 refAdjList *calculateZ(Flower *flower, stHash *endsToNodes, int64_t nodeNumber, int64_t maxWalkForCalculatingZ,
 bool ignoreUnalignedGaps, double (*zScoreFn)(Cap *, int64_t, int64_t, int64_t, void *), void *zScoreExtraArgs) {
     /*
      * Calculate the zScores between all ends.
-     * On top-level (root) flowers (!omp_in_parallel()), walk all sequence cap chains in parallel
-     * and replay refAdjList_addToWeight in exact iterator order for 0-ULP IEEE-754 determinism!
+     * On top-level (root) flowers (!omp_in_parallel()), prepare sequence cap arrays in parallel,
+     * tile long macrochromosomes + batch short contigs into balanced ZTileTasks, and replay
+     * 32 disjoint node-slot shards in parallel in exact sequential order (0-ULP IEEE-754 exact).
      */
     refAdjList *aL = refAdjList_construct(nodeNumber);
     size_t capStart = 256, nStart = 0;
@@ -424,23 +537,105 @@ bool ignoreUnalignedGaps, double (*zScoreFn)(Cap *, int64_t, int64_t, int64_t, v
     flower_destructEndIterator(endIt);
 
 #if defined(_OPENMP)
-    if (nStart >= 4 && !omp_in_parallel()) {
-        ZWeightVec *vecs = st_calloc(nStart, sizeof(ZWeightVec));
-        #pragma omp parallel for schedule(dynamic, 1)
-        for (int64_t idx = 0; idx < (int64_t)nStart; idx++) {
-            calculateZForOneStartCap(startCaps[idx], endsToNodes, maxWalkForCalculatingZ,
-                                     ignoreUnalignedGaps, zScoreFn, zScoreExtraArgs,
-                                     NULL, &vecs[idx]);
-        }
-        for (size_t idx = 0; idx < nStart; idx++) {
-            const ZWeightAdd *arr = vecs[idx].data;
-            const size_t m = vecs[idx].len;
-            for (size_t e = 0; e < m; e++) {
-                refAdjList_addToWeight(aL, arr[e].u, arr[e].v, arr[e].score);
+    if (nStart >= 1 && !omp_in_parallel()) {
+        ZSeqPrep *preps = st_calloc(nStart, sizeof(ZSeqPrep));
+        if (nStart >= 4) {
+            #pragma omp parallel for schedule(dynamic, 16)
+            for (int64_t idx = 0; idx < (int64_t)nStart; idx++) {
+                prepareZSeq(startCaps[idx], endsToNodes, ignoreUnalignedGaps, &preps[idx]);
             }
-            free(vecs[idx].data);
+        } else {
+            for (size_t idx = 0; idx < nStart; idx++) {
+                prepareZSeq(startCaps[idx], endsToNodes, ignoreUnalignedGaps, &preps[idx]);
+            }
         }
-        free(vecs);
+
+        size_t capTasks = 64, nTasks = 0;
+        ZTileTask *tasks = st_malloc(capTasks * sizeof(ZTileTask));
+        size_t batchBegin = 0;
+        int64_t batchCaps = 0;
+        for (size_t idx = 0; idx < nStart; idx++) {
+            int64_t nCaps = preps[idx].nCaps;
+            if (nCaps > Z_TILE_CAPS) {
+                if (batchCaps > 0) {
+                    if (nTasks == capTasks) { capTasks *= 2; tasks = st_realloc(tasks, capTasks * sizeof(ZTileTask)); }
+                    tasks[nTasks++] = (ZTileTask){ batchBegin, idx, 0, -1 };
+                    batchCaps = 0;
+                }
+                int64_t i0 = cap_getSide(preps[idx].capsArr[0]) ? 1 : 0;
+                for (int64_t ib = i0; ib < nCaps; ib += Z_TILE_CAPS) {
+                    int64_t ie = (ib + Z_TILE_CAPS < nCaps) ? (ib + Z_TILE_CAPS) : nCaps;
+                    if (nTasks == capTasks) { capTasks *= 2; tasks = st_realloc(tasks, capTasks * sizeof(ZTileTask)); }
+                    tasks[nTasks++] = (ZTileTask){ idx, idx + 1, ib, ie };
+                }
+            } else {
+                if (batchCaps == 0) {
+                    batchBegin = idx;
+                }
+                batchCaps += (nCaps > 0 ? nCaps : 1);
+                if (batchCaps >= Z_TILE_CAPS) {
+                    if (nTasks == capTasks) { capTasks *= 2; tasks = st_realloc(tasks, capTasks * sizeof(ZTileTask)); }
+                    tasks[nTasks++] = (ZTileTask){ batchBegin, idx + 1, 0, -1 };
+                    batchCaps = 0;
+                }
+            }
+        }
+        if (batchCaps > 0) {
+            if (nTasks == capTasks) { capTasks *= 2; tasks = st_realloc(tasks, capTasks * sizeof(ZTileTask)); }
+            tasks[nTasks++] = (ZTileTask){ batchBegin, nStart, 0, -1 };
+        }
+
+        if (nTasks >= 2) {
+            ZDirVec *taskShards = st_calloc(nTasks * Z_REPLAY_SHARDS, sizeof(ZDirVec));
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (int64_t t = 0; t < (int64_t)nTasks; t++) {
+                ZTileTask tk = tasks[t];
+                ZDirVec *myShards = &taskShards[(size_t)t * Z_REPLAY_SHARDS];
+                if (tk.iEnd >= 0) {
+                    evaluateZSeqSlice(&preps[tk.seqBegin], tk.iBegin, tk.iEnd,
+                                      maxWalkForCalculatingZ, ignoreUnalignedGaps,
+                                      zScoreFn, zScoreExtraArgs, aL, myShards);
+                } else {
+                    for (size_t s = tk.seqBegin; s < tk.seqEnd; s++) {
+                        if (preps[s].nCaps > 0) {
+                            int64_t i0 = cap_getSide(preps[s].capsArr[0]) ? 1 : 0;
+                            evaluateZSeqSlice(&preps[s], i0, preps[s].nCaps,
+                                              maxWalkForCalculatingZ, ignoreUnalignedGaps,
+                                              zScoreFn, zScoreExtraArgs, aL, myShards);
+                        }
+                    }
+                }
+            }
+
+            #pragma omp parallel for schedule(static, 1)
+            for (int sh = 0; sh < Z_REPLAY_SHARDS; sh++) {
+                for (size_t t = 0; t < nTasks; t++) {
+                    ZDirVec *dv = &taskShards[t * Z_REPLAY_SHARDS + (size_t)sh];
+                    const ZDirAdd *arr = dv->data;
+                    const size_t m = dv->len;
+                    for (size_t e = 0; e < m; e++) {
+                        refAdjList_addToSlotWeight(aL, arr[e].slot, arr[e].to, arr[e].score);
+                    }
+                    free(dv->data);
+                }
+            }
+            free(taskShards);
+        } else {
+            for (size_t idx = 0; idx < nStart; idx++) {
+                if (preps[idx].nCaps > 0) {
+                    int64_t i0 = cap_getSide(preps[idx].capsArr[0]) ? 1 : 0;
+                    evaluateZSeqSlice(&preps[idx], i0, preps[idx].nCaps,
+                                      maxWalkForCalculatingZ, ignoreUnalignedGaps,
+                                      zScoreFn, zScoreExtraArgs, aL, NULL);
+                }
+            }
+        }
+
+        for (size_t idx = 0; idx < nStart; idx++) {
+            freeZSeqPrep(&preps[idx]);
+        }
+        free(preps);
+        free(tasks);
         free(startCaps);
         return aL;
     }
@@ -448,7 +643,7 @@ bool ignoreUnalignedGaps, double (*zScoreFn)(Cap *, int64_t, int64_t, int64_t, v
     for (size_t idx = 0; idx < nStart; idx++) {
         calculateZForOneStartCap(startCaps[idx], endsToNodes, maxWalkForCalculatingZ,
                                  ignoreUnalignedGaps, zScoreFn, zScoreExtraArgs,
-                                 aL, NULL);
+                                 aL);
     }
     free(startCaps);
     return aL;

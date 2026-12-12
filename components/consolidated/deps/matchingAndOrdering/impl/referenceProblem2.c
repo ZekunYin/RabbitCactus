@@ -7,6 +7,9 @@
 
 #include "stReferenceProblem2.h"
 #include "sonLib.h"
+#include "hashTableC_itr.h"
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <math.h>
 
@@ -91,24 +94,41 @@ static int64_t convertN(refAdjList *aL, int64_t n) {
 
 double refAdjList_getWeight(refAdjList *aL, int64_t n1, int64_t n2) {
     checkN(n2, aL->nodeNumber);
-    stIntTuple *i = stIntTuple_construct1(n2);
-    double *weight = stHash_search(aL->edgeHashes[convertN(aL, n1)], i);
-    stIntTuple_destruct(i);
+    int64_t keyBuf[2] = { 1, n2 };
+    double *weight = stHash_search(aL->edgeHashes[convertN(aL, n1)], (stIntTuple *) keyBuf);
     return weight == NULL ? 0.0 : weight[0];
 }
 
 static void refAdjList_setWeightP(refAdjList *aL, int64_t n1, int64_t n2, double weight, bool addToWeight) {
     stHash *edges = aL->edgeHashes[convertN(aL, n1)];
     checkN(n2, aL->nodeNumber);
-    stIntTuple *i = stIntTuple_construct1(n2);
-    double *w = stHash_search(edges, i);
+    int64_t keyBuf[2] = { 1, n2 };
+    double *w = stHash_search(edges, (stIntTuple *) keyBuf);
     if (w == NULL) {
         w = st_malloc(sizeof(double));
-        stHash_insert(edges, i, w);
+        stHash_insert(edges, stIntTuple_construct1(n2), w);
         w[0] = weight;
     } else {
-        stIntTuple_destruct(i);
         w[0] = addToWeight ? w[0] + weight : weight;
+    }
+}
+
+int64_t refAdjList_getSlot(refAdjList *aL, int64_t n) {
+    return convertN(aL, n);
+}
+
+void refAdjList_addToSlotWeight(refAdjList *aL, int64_t slot1, int64_t n2, double weight) {
+    assert(slot1 >= 0 && slot1 < 2 * aL->nodeNumber);
+    stHash *edges = aL->edgeHashes[slot1];
+    checkN(n2, aL->nodeNumber);
+    int64_t keyBuf[2] = { 1, n2 };
+    double *w = stHash_search(edges, (stIntTuple *) keyBuf);
+    if (w == NULL) {
+        w = st_malloc(sizeof(double));
+        stHash_insert(edges, stIntTuple_construct1(n2), w);
+        w[0] = weight;
+    } else {
+        w[0] += weight;
     }
 }
 
@@ -131,13 +151,14 @@ refAdjListIt adjList_getEdgeIt(refAdjList *aL, int64_t node) {
 
 refEdge refAdjListIt_getNext(refAdjListIt *it) {
     refEdge e;
-    stIntTuple *i = stHash_getNext(it->it);
-    if (i == NULL) {
+    if (it->it->e == NULL) {
         e.to = INT64_MAX;
         e.weight = INT64_MAX;
     } else {
+        stIntTuple *i = (stIntTuple *) hashtable_iterator_key(it->it);
         e.to = stIntTuple_get(i, 0);
-        e.weight = *(double *) stHash_search(it->hash, i);
+        e.weight = *(double *) hashtable_iterator_value(it->it);
+        hashtable_iterator_advance(it->it);
     }
     return e;
 }
@@ -360,24 +381,44 @@ void reference_insertNode(refOrdering *ref, int64_t pNode, int64_t node) {
     reference_insertNodeP(ref, rT);
     //Deal with indices
     assert(rT->nTerm->index - rTP->index >= 1);
-    if (rT->nTerm->index - rTP->index == 1) { //Need to rebalance
-        //Work out the length of the chain
-        referenceTerm *rT2 = rTP->first;
-        int64_t length = 0;
-        while (rT2 != NULL) {
-            length++;
-            rT2 = rT2->nTerm;
-        }
-        //Now give every one equi-distant labels.
-        assert(length > 1);
-        st_logDebug("Rebalancing a reference string with %" PRIi64 " elements\n", length);
-        int64_t spacer = INT64_MAX / (length - 1);
-        assert(spacer > 0);
-        rT2 = rTP->first;
-        rT2->index = 0;
-        while (rT2->nTerm != NULL) {
-            rT2->nTerm->index = rT2->index + spacer;
-            rT2 = rT2->nTerm;
+    if (rT->nTerm->index - rTP->index == 1) { //Need to rebalance: Bender-Demaine O(log^2 N) aligned tag-bucket relabeling
+        uint64_t baseTag = (uint64_t) rTP->index;
+        referenceTerm *L = rTP;
+        referenceTerm *R = rT->nTerm;
+        uint64_t count = 3; // L, rT, R
+        for (int b = 24; b <= 63; b++) {
+            uint64_t mask = (b == 63) ? 0x7fffffffffffffffULL : ((1ULL << b) - 1ULL);
+            int64_t lowB = (int64_t) (baseTag & ~mask);
+            int64_t highB = (int64_t) (baseTag | mask);
+            if (R->index > highB) {
+                continue;
+            }
+            while (L->pTerm != NULL && L->pTerm->index >= lowB) {
+                L = L->pTerm;
+                count++;
+            }
+            while (R->nTerm != NULL && R->nTerm->index <= highB) {
+                R = R->nTerm;
+                count++;
+            }
+            uint64_t cap = (b == 63) ? UINT64_MAX : (1ULL << ((3 * (b - 16)) / 4));
+            int64_t edges = (int64_t) (count - 1);
+            int64_t spacer = (highB - lowB) / edges;
+            if ((count <= cap && spacer >= 2) || b == 63) {
+                assert(spacer >= 1);
+                referenceTerm *cur = L;
+                cur->index = lowB;
+                for (int64_t i = 1; i < edges; i++) {
+                    cur = cur->nTerm;
+                    cur->index = lowB + i * spacer;
+                }
+                cur = cur->nTerm;
+                assert(cur == R);
+                cur->index = (R->nTerm == NULL) ? highB : (lowB + edges * spacer);
+                assert(L->pTerm == NULL || L->pTerm->index < L->index);
+                assert(R->nTerm == NULL || R->index < R->nTerm->index);
+                break;
+            }
         }
     }
     assert(rT->nTerm->index - rTP->index > 1);
@@ -569,6 +610,8 @@ static stList *getInsertPointsPrevious(int64_t n, stList *edges, refOrdering *re
     stList *insertPoints = stList_construct();
     long double f = 0.0;
     int64_t intervalName = INT64_MAX;
+    insertPoint *prevIP = NULL;
+    bool sorted = true;
     for (int64_t i = 0; i < stList_length(edges); i++) {
         refEdge *e = stList_get(edges, i);
         if (reference_getFirst(ref, refEdge_to(e)) != intervalName) { //Reset placement
@@ -578,10 +621,17 @@ static stList *getInsertPointsPrevious(int64_t n, stList *edges, refOrdering *re
         if (!reference_getOrientation(ref, refEdge_to(e)) && reference_getNext(ref, refEdge_to(e)) != INT64_MAX) {
             f += refEdge_weight(e);
             assert(reference_getNext(ref, refEdge_to(e)) != INT64_MAX);
-            stList_append(insertPoints, insertPoint_construct(n, refEdge_to(e), 1, f, reference_getNext(ref, reference_getNext(ref, refEdge_to(e))) == INT64_MAX ? 0 : 1));
+            insertPoint *curIP = insertPoint_construct(n, refEdge_to(e), 1, f, reference_getNext(ref, reference_getNext(ref, refEdge_to(e))) == INT64_MAX ? 0 : 1);
+            if (prevIP != NULL && insertPoint_cmp(prevIP, curIP, ref) > 0) {
+                sorted = false;
+            }
+            prevIP = curIP;
+            stList_append(insertPoints, curIP);
         }
     }
-    stList_sort2(insertPoints, (int(*)(const void *, const void *, void *))insertPoint_cmp, ref);
+    if (!sorted) {
+        stList_sort2(insertPoints, (int(*)(const void *, const void *, void *))insertPoint_cmp, ref);
+    }
     return insertPoints;
 }
 
@@ -601,7 +651,17 @@ static stList *getInsertPointsNext(int64_t n, stList *edges, refOrdering *ref) {
             stList_append(insertPoints, insertPoint_construct(n, refEdge_to(e), 0, f, reference_getPrevious(ref, reference_getPrevious(ref, refEdge_to(e))) == INT64_MAX ? 0 : 1));
         }
     }
-    stList_sort2(insertPoints, (int(*)(const void *, const void *, void *))insertPoint_cmp, ref);
+    stList_reverse(insertPoints);
+    bool sorted = true;
+    for (int64_t i = 1; i < stList_length(insertPoints); i++) {
+        if (insertPoint_cmp(stList_get(insertPoints, i - 1), stList_get(insertPoints, i), ref) > 0) {
+            sorted = false;
+            break;
+        }
+    }
+    if (!sorted) {
+        stList_sort2(insertPoints, (int(*)(const void *, const void *, void *))insertPoint_cmp, ref);
+    }
     return insertPoints;
 }
 
