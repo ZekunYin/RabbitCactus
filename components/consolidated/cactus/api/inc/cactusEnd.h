@@ -36,6 +36,12 @@ End *end_construct2(bool side, bool isAttached, Flower *flower);
  */
 End *end_copyConstruct(End *end, Flower *newFlower);
 
+End *end_copyConstructShell(End *end, Flower *newFlower);
+
+void end_populateCopiedCapsDeferred(End *dstEnd, End *originEnd,
+        Cap ***capsBuf, int64_t *capsCount, int64_t *capsCap,
+        Sequence ***seqsBuf, int64_t *seqsCount, int64_t *seqsCap);
+
 /*
  * Like end_copyConstruct, but adds a set of ends in bulk. Allows the addition to be more efficient.
  */

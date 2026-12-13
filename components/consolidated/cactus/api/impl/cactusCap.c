@@ -229,29 +229,48 @@ int64_t cap_getCoordinate(Cap *cap) {
     return cap_getCoreContents(cap)->coordinate;
 }
 
-Cap *cap_copyConstruct2(End *end, Cap *cap, bool setFlower) {
+Cap *cap_copyConstructDeferredFast(End *end, Cap *cap, Sequence **outSeq) {
     assert(end_getName(cap_getEnd(cap)) == end_getName(end));
     assert(end_getSide(end) == cap_getSide(cap));
 
-    Flower *flower = end_getFlower(end);
-    if (cap_getSequence(cap) != NULL) { //cap_getCoordinate(cap) != INT64_MAX) {
-        Name sequenceName = sequence_getName(cap_getSequence(cap));
-        Sequence *sequence = flower_getSequence(flower, sequenceName);
-        if (sequence == NULL) { //add sequence to the flower.
-            sequence = cactusDisk_getSequence(flower_getCactusDisk(flower), sequenceName);
-            flower_addSequence(flower, sequence);
-            assert(sequence != NULL);
+    Sequence *sequence = cap_getSequence(cap);
+    if (sequence != NULL) {
+        Flower *dstFlower = end_getFlower(end);
+        Flower *srcFlower = end_getFlower(cap_getEnd(cap));
+        if (srcFlower == NULL || flower_getCactusDisk(dstFlower) != flower_getCactusDisk(srcFlower)) {
+            sequence = cactusDisk_getSequence(flower_getCactusDisk(dstFlower), sequence_getName(sequence));
         }
-        Cap *newCap = cap_construct5(cap_getName(cap), sequence_getEvent(sequence), end, setFlower);
+        assert(sequence != NULL);
+        if (outSeq != NULL) *outSeq = sequence;
+        Cap *newCap = cap_construct5(cap_getName(cap), sequence_getEvent(sequence), end, 0);
         cap_setCoordinates(newCap, cap_getCoordinate(cap), cap_getStrand(cap), sequence);
         return newCap;
     } else {
-        Event *event = eventTree_getEvent(flower_getEventTree(flower), event_getName(cap_getEvent(cap)));
+        if (outSeq != NULL) *outSeq = NULL;
+        Flower *dstFlower = end_getFlower(end);
+        Flower *srcFlower = end_getFlower(cap_getEnd(cap));
+        Event *event = cap_getEvent(cap);
+        if (srcFlower == NULL || flower_getEventTree(dstFlower) != flower_getEventTree(srcFlower)) {
+            event = eventTree_getEvent(flower_getEventTree(dstFlower), event_getName(event));
+        }
         assert(event != NULL);
-        Cap *cap2 = cap_construct5(cap_getName(cap), event, end, setFlower);
+        Cap *cap2 = cap_construct5(cap_getName(cap), event, end, 0);
         cap_setCoordinates(cap2, cap_getCoordinate(cap), cap_getStrand(cap), NULL);
         return cap2;
     }
+}
+
+Cap *cap_copyConstruct2(End *end, Cap *cap, bool setFlower) {
+    Sequence *seq = NULL;
+    Cap *newCap = cap_copyConstructDeferredFast(end, cap, &seq);
+    Flower *flower = end_getFlower(end);
+    if (seq != NULL && flower_getSequence(flower, sequence_getName(seq)) == NULL) {
+        flower_addSequence(flower, seq);
+    }
+    if (setFlower) {
+        flower_addCap(flower, newCap);
+    }
+    return newCap;
 }
 
 Cap *cap_copyConstruct(End *end, Cap *cap) {

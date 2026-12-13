@@ -23,21 +23,31 @@
  */
 #define ST_PINCH_END_CHUNK_SIZE 4096
 
+typedef struct _stPinchBlockEnds stPinchBlockEnds;
+
 struct _stPinchThreadSet {
     stList *threads;
     stHash *threadsHash;
-    stList *endChunks; //arrays of ST_PINCH_END_CHUNK_SIZE stPinchBlockEnds, NULL when ends are not attached
-    int64_t endChunkUsed; //records used in the last chunk
+    stPinchBlockEnds *endRecords; //flat contiguous array of endRecordsCount records, NULL when ends are not attached
+    int64_t endRecordsCount;
     int64_t blockEpoch; //bumped whenever a block is made or a block's first segment changes, i.e. whenever
                         //the order the block iterator visits the blocks in may no longer be the records' order
     int64_t attachedEpoch; //the blockEpoch the records were made at
+    uint64_t mutationEpoch; //bumped whenever any block or adjacency in the graph changes
+    bool blocksSorted; //every live block's segments are sorted by (thread->name, start) with positive head
     int64_t *threadComponentParent; //union-find over thread indices, filled by the adjacency component search
     int64_t threadComponentParentLength;
     bool threadComponentsValid; //the parent array describes the current graph; cleared when a block changes
-    uint16_t adjacencyEpoch; //stamped on the block ends the adjacency component search reaches, so that
-                             //it needs no pass to clear the marks of the previous search
     stPinchAdjacencyComponents *adjacencyComponents; //the last flat components made, or NULL
-    bool suppressGlobalInvalidation; //set during component-parallel regions so workers don't race on threadSet metadata
+    int64_t *csrOffsets; //cached CSR offsets [0 .. 2*csrRecordCount]
+    uint32_t *csrTargets; //cached CSR targets (endId = (recIdx << 1) | orient, or ST_PINCH_CSR_NONE)
+    int64_t csrRecordCount;
+    uint64_t csrMutationEpoch;
+    int64_t csrAttachedEpoch;
+    bool suppressGlobalInvalidation; //set during parallel regions so workers don't race on threadSet metadata
+    bool deferJoinBlockFree; //set during Pass 2 candidate replay so absorbed blocks aren't freed mid-scan
+    stPinchBlock **deferredDeadBlocks;
+    int64_t deferredDeadCount, deferredDeadCap;
 };
 
 #define ST_PINCH_COMPONENT_CHUNK_SIZE 65536
@@ -105,6 +115,18 @@ void stPinchComponent_append(stPinchComponent *component, stPinchEnd *end) {
         component->ends = st_realloc(component->ends, component->capacity * sizeof(stPinchEnd *));
     }
     component->ends[component->length++] = end;
+}
+
+static void stPinchThreadSet_forgetCSR(stPinchThreadSet *threadSet) {
+    free(threadSet->csrOffsets);
+    free(threadSet->csrTargets);
+    threadSet->csrOffsets = NULL;
+    threadSet->csrTargets = NULL;
+    threadSet->csrRecordCount = 0;
+}
+
+void stPinchThreadSet_dropAdjacencyCSR(stPinchThreadSet *threadSet) {
+    stPinchThreadSet_forgetCSR(threadSet);
 }
 
 /*
@@ -244,6 +266,8 @@ static inline void stPinchThreadSet_noteBlockOrderChange(stPinchSegment *segment
     stPinchThreadSet *ts = segment->thread->threadSet;
     if (!ts->suppressGlobalInvalidation) {
         ts->blockEpoch++;
+        ts->mutationEpoch++;
+        ts->blocksSorted = 0;
         ts->threadComponentsValid = 0;
     }
 }
@@ -254,6 +278,7 @@ static inline void stPinchThreadSet_noteBlockOrderChange(stPinchSegment *segment
 static inline void stPinchThreadSet_noteThreadComponentChange(stPinchSegment *segment) {
     stPinchThreadSet *ts = segment->thread->threadSet;
     if (!ts->suppressGlobalInvalidation) {
+        ts->mutationEpoch++;
         ts->threadComponentsValid = 0;
     }
 }
@@ -339,6 +364,9 @@ stPinchBlock *stPinchBlock_pinch2(stPinchBlock *block, stPinchSegment *segment, 
     assert(block->tailSegment != NULL);
     assert(block->tailSegment->nBlockSegment == NULL);
     stPinchThreadSet_noteThreadComponentChange(segment);
+    if (!segment->thread->threadSet->suppressGlobalInvalidation) {
+        segment->thread->threadSet->blocksSorted = 0;
+    }
     assert(stPinchSegment_getLength(segment) == block->length);
     block->tailSegment->nBlockSegment = segment;
     connectBlockToSegment(segment, orientation, block, NULL); // sets the modified flag
@@ -462,6 +490,11 @@ bool stPinchSegment_getBlockOrientation(stPinchSegment *segment) {
 }
 
 void stPinchSegment_setBlockOrientation(stPinchSegment *segment, bool orientation) {
+    stPinchThreadSet *ts = segment->thread->threadSet;
+    if (!ts->suppressGlobalInvalidation) {
+        ts->mutationEpoch++;
+        ts->blocksSorted = 0;
+    }
     stPinchSegment_setBlockAndOrientation(segment, stPinchSegment_block(segment), orientation);
 }
 
@@ -1020,186 +1053,151 @@ static int stPinchThread_equals(const stPinchThread *thread1, const stPinchThrea
 //Thread set
 
 stPinchThreadSet *stPinchThreadSet_construct() {
-    stPinchThreadSet *threadSet = st_malloc(sizeof(stPinchThreadSet));
+    stPinchThreadSet *threadSet = st_calloc(1, sizeof(stPinchThreadSet));
     threadSet->threads = stList_construct3(0, (void(*)(void *)) stPinchThread_destruct);
     threadSet->threadsHash = stHash_construct3((uint64_t(*)(const void *)) stPinchThread_hashKey,
             (int(*)(const void *, const void *)) stPinchThread_equals, NULL, NULL);
-    threadSet->endChunks = NULL;
-    threadSet->endChunkUsed = 0;
-    threadSet->blockEpoch = 0;
-    threadSet->attachedEpoch = 0;
-    threadSet->threadComponentParent = NULL;
-    threadSet->threadComponentParentLength = 0;
-    threadSet->threadComponentsValid = 0;
-    threadSet->adjacencyEpoch = 0;
-    threadSet->adjacencyComponents = NULL;
-    threadSet->suppressGlobalInvalidation = 0;
     return threadSet;
 }
 
 void stPinchThreadSet_destruct(stPinchThreadSet *threadSet) {
     stPinchThreadSet_forgetAdjacencyComponents(threadSet);
+    stPinchThreadSet_forgetCSR(threadSet);
     //The threads go first: tearing them down destructs their blocks, and a block clears the
     //record it points at as it goes, so the records have to outlive them
     stList_destruct(threadSet->threads);
-    if (threadSet->endChunks != NULL) {
-        stList_destruct(threadSet->endChunks);
-    }
+    free(threadSet->endRecords);
     stHash_destruct(threadSet->threadsHash);
     free(threadSet->threadComponentParent);
+    free(threadSet->deferredDeadBlocks);
     free(threadSet);
 }
 
 //Block end records
 
 bool stPinchThreadSet_endsAttached(stPinchThreadSet *threadSet) {
-    return threadSet->endChunks != NULL;
+    return threadSet->endRecords != NULL;
 }
 
-static stPinchBlockEnds *stPinchThreadSet_allocateEnds(stPinchThreadSet *threadSet) {
-    if (threadSet->endChunkUsed == ST_PINCH_END_CHUNK_SIZE || stList_length(threadSet->endChunks) == 0) {
-        stList_append(threadSet->endChunks, st_malloc(ST_PINCH_END_CHUNK_SIZE * sizeof(stPinchBlockEnds)));
-        threadSet->endChunkUsed = 0;
-    }
-    stPinchBlockEnds *chunk = stList_peek(threadSet->endChunks);
-    return &chunk[threadSet->endChunkUsed++];
+bool stPinchThreadSet_endsAttachedAndCurrent(stPinchThreadSet *threadSet) {
+    return threadSet->endRecords != NULL && threadSet->attachedEpoch == threadSet->blockEpoch;
+}
+
+int64_t stPinchThreadSet_getAttachedRecordCount(stPinchThreadSet *threadSet) {
+    return threadSet->endRecords != NULL ? threadSet->endRecordsCount : 0;
+}
+
+stPinchBlock *stPinchThreadSet_getAttachedRecordBlock(stPinchThreadSet *threadSet, int64_t recordIdx) {
+    assert(threadSet->endRecords != NULL && recordIdx >= 0 && recordIdx < threadSet->endRecordsCount);
+    return threadSet->endRecords[recordIdx].ends[0].block;
 }
 
 void stPinchThreadSet_attachEnds(stPinchThreadSet *threadSet) {
     stPinchThreadSet_forgetAdjacencyComponents(threadSet); //they hold the previous search's components
-    if (threadSet->endChunks != NULL) {
+    if (threadSet->endRecords != NULL) {
         if (threadSet->attachedEpoch == threadSet->blockEpoch) {
-            //No block has been made and no block's first segment has moved since the records were made, and
-            //destroying a block leaves the others where they were, so the live records still enumerate the
-            //blocks in the block iterator's order: only the slots need to be emptied, which walks the
-            //contiguous records rather than every segment of every thread.
-            const int64_t nChunks = stList_length(threadSet->endChunks);
-            const int64_t lastUsed = threadSet->endChunkUsed;
+            const int64_t nRecs = threadSet->endRecordsCount;
+            stPinchBlockEnds *recs = threadSet->endRecords;
 #if defined(_OPENMP)
-            #pragma omp parallel for schedule(static) if(nChunks > 1 && omp_get_max_threads() > 1)
+            #pragma omp parallel for schedule(static) if(nRecs >= 4096 && omp_get_max_threads() > 1)
 #endif
-            for (int64_t i = 0; i < nChunks; i++) {
-                stPinchBlockEnds *chunk = stList_get(threadSet->endChunks, i);
-                int64_t used = (i + 1 == nChunks) ? lastUsed : ST_PINCH_END_CHUNK_SIZE;
-                for (int64_t j = 0; j < used; j++) {
-                    chunk[j].component[0] = NULL;
-                    chunk[j].component[1] = NULL;
-                    chunk[j].data[0] = NULL;
-                    chunk[j].data[1] = NULL;
-                }
+            for (int64_t i = 0; i < nRecs; i++) {
+                recs[i].component[0] = NULL;
+                recs[i].component[1] = NULL;
+                recs[i].data[0] = NULL;
+                recs[i].data[1] = NULL;
             }
             return;
         }
         stPinchThreadSet_detachEnds(threadSet);
     }
-    threadSet->endChunks = stList_construct3(0, free);
-    threadSet->endChunkUsed = 0;
+    stPinchThreadSet_forgetCSR(threadSet);
     const int64_t nThreads = stList_length(threadSet->threads);
+    int64_t *counts = st_calloc((size_t)(nThreads > 0 ? nThreads : 1), sizeof(int64_t));
 #if defined(_OPENMP)
-    if (nThreads >= 2 && omp_get_max_threads() > 1) {
-        int64_t *counts = st_calloc((size_t)nThreads, sizeof(int64_t));
-        #pragma omp parallel for schedule(dynamic, 1)
+    #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+#endif
+    for (int64_t ti = 0; ti < nThreads; ti++) {
+        stPinchThread *th = stList_get(threadSet->threads, ti);
+        int64_t cnt = 0;
+        for (stPinchSegment *seg = th->firstSegment; seg != th->terminatorSegment; seg = seg->nSegment) {
+            stPinchBlock *blk = stPinchSegment_block(seg);
+            if (blk != NULL && blk->headSegment == seg) {
+                cnt++;
+            }
+        }
+        counts[ti] = cnt;
+    }
+    int64_t *offsets = st_malloc((size_t)(nThreads > 0 ? nThreads : 1) * sizeof(int64_t));
+    int64_t totalBlocks = 0;
+    for (int64_t ti = 0; ti < nThreads; ti++) {
+        offsets[ti] = totalBlocks;
+        totalBlocks += counts[ti];
+    }
+    stPinchBlockEnds *recs = st_malloc((size_t)(totalBlocks > 0 ? totalBlocks : 1) * sizeof(stPinchBlockEnds));
+    threadSet->endRecords = recs;
+    threadSet->endRecordsCount = totalBlocks;
+    if (totalBlocks > 0) {
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+#endif
         for (int64_t ti = 0; ti < nThreads; ti++) {
+            if (counts[ti] == 0) continue;
             stPinchThread *th = stList_get(threadSet->threads, ti);
-            int64_t cnt = 0;
+            int64_t idx = offsets[ti];
             for (stPinchSegment *seg = th->firstSegment; seg != th->terminatorSegment; seg = seg->nSegment) {
                 stPinchBlock *blk = stPinchSegment_block(seg);
                 if (blk != NULL && blk->headSegment == seg) {
-                    cnt++;
+                    stPinchBlockEnds *ends = &recs[idx++];
+                    ends->ends[0].block = blk;
+                    ends->ends[0].orientation = 0;
+                    ends->component[0] = NULL;
+                    ends->data[0] = NULL;
+                    ends->ends[1].block = blk;
+                    ends->ends[1].orientation = 1;
+                    ends->component[1] = NULL;
+                    ends->data[1] = NULL;
+                    blk->ends = ends;
                 }
             }
-            counts[ti] = cnt;
         }
-        int64_t *offsets = st_malloc((size_t)nThreads * sizeof(int64_t));
-        int64_t totalBlocks = 0;
-        for (int64_t ti = 0; ti < nThreads; ti++) {
-            offsets[ti] = totalBlocks;
-            totalBlocks += counts[ti];
-        }
-        if (totalBlocks > 0) {
-            const int64_t nChunks = (totalBlocks + ST_PINCH_END_CHUNK_SIZE - 1) / ST_PINCH_END_CHUNK_SIZE;
-            stPinchBlockEnds **chunkArr = st_malloc((size_t)nChunks * sizeof(stPinchBlockEnds *));
-            for (int64_t ci = 0; ci < nChunks; ci++) {
-                stPinchBlockEnds *cptr = st_malloc(ST_PINCH_END_CHUNK_SIZE * sizeof(stPinchBlockEnds));
-                chunkArr[ci] = cptr;
-                stList_append(threadSet->endChunks, cptr);
-            }
-            threadSet->endChunkUsed = totalBlocks - (nChunks - 1) * ST_PINCH_END_CHUNK_SIZE;
-            #pragma omp parallel for schedule(dynamic, 1)
-            for (int64_t ti = 0; ti < nThreads; ti++) {
-                if (counts[ti] == 0) continue;
-                stPinchThread *th = stList_get(threadSet->threads, ti);
-                int64_t idx = offsets[ti];
-                for (stPinchSegment *seg = th->firstSegment; seg != th->terminatorSegment; seg = seg->nSegment) {
-                    stPinchBlock *blk = stPinchSegment_block(seg);
-                    if (blk != NULL && blk->headSegment == seg) {
-                        stPinchBlockEnds *ends = &chunkArr[idx / ST_PINCH_END_CHUNK_SIZE][idx % ST_PINCH_END_CHUNK_SIZE];
-                        ends->ends[0].block = blk;
-                        ends->ends[0].orientation = 0;
-                        ends->component[0] = NULL;
-                        ends->data[0] = NULL;
-                        ends->ends[1].block = blk;
-                        ends->ends[1].orientation = 1;
-                        ends->component[1] = NULL;
-                        ends->data[1] = NULL;
-                        blk->ends = ends;
-                        idx++;
-                    }
-                }
-            }
-            free(chunkArr);
-        }
-        free(counts);
-        free(offsets);
-        threadSet->attachedEpoch = threadSet->blockEpoch;
-        return;
     }
-#endif
-    stPinchThreadSetBlockIt blockIt = stPinchThreadSet_getBlockIt(threadSet);
-    stPinchBlock *block;
-    while ((block = stPinchThreadSetBlockIt_getNext(&blockIt)) != NULL) {
-        assert(block->ends == NULL);
-        stPinchBlockEnds *ends = stPinchThreadSet_allocateEnds(threadSet);
-        for (int64_t i = 0; i < 2; i++) {
-            ends->ends[i].block = block;
-            ends->ends[i].orientation = i;
-            ends->component[i] = NULL;
-            ends->data[i] = NULL;
-        }
-        block->ends = ends;
-    }
+    free(counts);
+    free(offsets);
     threadSet->attachedEpoch = threadSet->blockEpoch;
 }
 
 void stPinchThreadSet_detachEnds(stPinchThreadSet *threadSet) {
-    assert(threadSet->endChunks != NULL);
+    assert(threadSet->endRecords != NULL);
     stPinchThreadSet_forgetAdjacencyComponents(threadSet);
-    //Walk the records rather than the segments: a record whose block is still alive points back at it,
-    //and blocks made since the attach have no record and are already NULL
-    for (int64_t i = 0; i < stList_length(threadSet->endChunks); i++) {
-        stPinchBlockEnds *chunk = stList_get(threadSet->endChunks, i);
-        int64_t used = i + 1 == stList_length(threadSet->endChunks) ? threadSet->endChunkUsed : ST_PINCH_END_CHUNK_SIZE;
-        for (int64_t j = 0; j < used; j++) {
-            if (chunk[j].ends[0].block != NULL) {
-                assert(chunk[j].ends[0].block->ends == &chunk[j]);
-                chunk[j].ends[0].block->ends = NULL;
-            }
+    stPinchThreadSet_forgetCSR(threadSet);
+    const int64_t nRecs = threadSet->endRecordsCount;
+    stPinchBlockEnds *recs = threadSet->endRecords;
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+#endif
+    for (int64_t i = 0; i < nRecs; i++) {
+        stPinchBlock *blk = recs[i].ends[0].block;
+        if (blk != NULL) {
+            assert(blk->ends == &recs[i]);
+            blk->ends = NULL;
         }
     }
-    stList_destruct(threadSet->endChunks);
-    threadSet->endChunks = NULL;
-    threadSet->endChunkUsed = 0;
+    free(recs);
+    threadSet->endRecords = NULL;
+    threadSet->endRecordsCount = 0;
 }
 
 void stPinchThreadSet_clearEndData(stPinchThreadSet *threadSet) {
-    assert(threadSet->endChunks != NULL);
-    for (int64_t i = 0; i < stList_length(threadSet->endChunks); i++) {
-        stPinchBlockEnds *chunk = stList_get(threadSet->endChunks, i);
-        int64_t used = i + 1 == stList_length(threadSet->endChunks) ? threadSet->endChunkUsed : ST_PINCH_END_CHUNK_SIZE;
-        for (int64_t j = 0; j < used; j++) {
-            chunk[j].data[0] = NULL;
-            chunk[j].data[1] = NULL;
-        }
+    assert(threadSet->endRecords != NULL);
+    const int64_t nRecs = threadSet->endRecordsCount;
+    stPinchBlockEnds *recs = threadSet->endRecords;
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+#endif
+    for (int64_t i = 0; i < nRecs; i++) {
+        recs[i].data[0] = NULL;
+        recs[i].data[1] = NULL;
     }
 }
 
@@ -1253,10 +1251,13 @@ static inline int64_t sortOnePinchBlockSegments(stPinchBlock *block, stPinchSegm
 }
 
 int64_t stPinchThreadSet_sortBlockSegments(stPinchThreadSet *threadSet) {
+    if (threadSet->blocksSorted) {
+        return 0;
+    }
     int64_t changed = 0;
-    if (threadSet->endChunks != NULL && threadSet->attachedEpoch == threadSet->blockEpoch) {
-        const int64_t nChunks = stList_length(threadSet->endChunks);
-        const int64_t lastUsed = threadSet->endChunkUsed;
+    if (threadSet->endRecords != NULL && threadSet->attachedEpoch == threadSet->blockEpoch) {
+        const int64_t nRecs = threadSet->endRecordsCount;
+        stPinchBlockEnds *recs = threadSet->endRecords;
 #if defined(_OPENMP)
         #pragma omp parallel reduction(+:changed)
 #endif
@@ -1264,59 +1265,80 @@ int64_t stPinchThreadSet_sortBlockSegments(stPinchThreadSet *threadSet) {
             stPinchSegment **segments = NULL;
             int64_t capacity = 0;
 #if defined(_OPENMP)
-            #pragma omp for schedule(dynamic, 1)
+            #pragma omp for schedule(dynamic, 4096)
 #endif
-            for (int64_t ci = 0; ci < nChunks; ci++) {
-                stPinchBlockEnds *chunk = stList_get(threadSet->endChunks, ci);
-                const int64_t used = (ci + 1 == nChunks) ? lastUsed : ST_PINCH_END_CHUNK_SIZE;
-                for (int64_t j = 0; j < used; j++) {
-                    changed += sortOnePinchBlockSegments(chunk[j].ends[0].block, &segments, &capacity);
-                }
+            for (int64_t i = 0; i < nRecs; i++) {
+                changed += sortOnePinchBlockSegments(recs[i].ends[0].block, &segments, &capacity);
             }
             free(segments);
         }
     } else {
-        // Snapshot all unique blocks first (before mutating any block->headSegment!) so each block is
-        // visited strictly once and can be sorted in lock-free OpenMP parallel across blocks!
-        int64_t capBlocks = 1024, numBlocks = 0;
-        stPinchBlock **blocks = st_malloc((size_t)capBlocks * sizeof(stPinchBlock *));
         const int64_t nThreads = stList_length(threadSet->threads);
+        int64_t *counts = st_calloc((size_t)(nThreads > 0 ? nThreads : 1), sizeof(int64_t));
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+#endif
         for (int64_t ti = 0; ti < nThreads; ti++) {
             stPinchThread *th = stList_get(threadSet->threads, ti);
+            int64_t cnt = 0;
             for (stPinchSegment *seg = th->firstSegment; seg != th->terminatorSegment; seg = seg->nSegment) {
                 stPinchBlock *blk = stPinchSegment_getBlock(seg);
                 if (blk != NULL && blk->headSegment == seg) {
-                    if (numBlocks == capBlocks) {
-                        capBlocks *= 2;
-                        blocks = st_realloc(blocks, (size_t)capBlocks * sizeof(stPinchBlock *));
-                    }
-                    blocks[numBlocks++] = blk;
+                    cnt++;
                 }
             }
+            counts[ti] = cnt;
         }
+        int64_t *offsets = st_malloc((size_t)(nThreads > 0 ? nThreads : 1) * sizeof(int64_t));
+        int64_t numBlocks = 0;
+        for (int64_t ti = 0; ti < nThreads; ti++) {
+            offsets[ti] = numBlocks;
+            numBlocks += counts[ti];
+        }
+        stPinchBlock **blocks = st_malloc((size_t)(numBlocks > 0 ? numBlocks : 1) * sizeof(stPinchBlock *));
+        if (numBlocks > 0) {
 #if defined(_OPENMP)
-        #pragma omp parallel reduction(+:changed)
+            #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
 #endif
-        {
-            stPinchSegment **segments = NULL;
-            int64_t capacity = 0;
-#if defined(_OPENMP)
-            #pragma omp for schedule(dynamic, 1024)
-#endif
-            for (int64_t bi = 0; bi < numBlocks; bi++) {
-                changed += sortOnePinchBlockSegments(blocks[bi], &segments, &capacity);
+            for (int64_t ti = 0; ti < nThreads; ti++) {
+                if (counts[ti] == 0) continue;
+                stPinchThread *th = stList_get(threadSet->threads, ti);
+                int64_t idx = offsets[ti];
+                for (stPinchSegment *seg = th->firstSegment; seg != th->terminatorSegment; seg = seg->nSegment) {
+                    stPinchBlock *blk = stPinchSegment_getBlock(seg);
+                    if (blk != NULL && blk->headSegment == seg) {
+                        blocks[idx++] = blk;
+                    }
+                }
             }
-            free(segments);
+#if defined(_OPENMP)
+            #pragma omp parallel reduction(+:changed)
+#endif
+            {
+                stPinchSegment **segments = NULL;
+                int64_t capacity = 0;
+#if defined(_OPENMP)
+                #pragma omp for schedule(dynamic, 4096)
+#endif
+                for (int64_t bi = 0; bi < numBlocks; bi++) {
+                    changed += sortOnePinchBlockSegments(blocks[bi], &segments, &capacity);
+                }
+                free(segments);
+            }
         }
+        free(counts);
+        free(offsets);
         free(blocks);
     }
     if (changed > 0) {
         //first segments have moved, and blocks turned round have their ends the other way, so any records are stale
         threadSet->blockEpoch++;
-        if (threadSet->endChunks != NULL) {
+        threadSet->mutationEpoch++;
+        if (threadSet->endRecords != NULL) {
             stPinchThreadSet_detachEnds(threadSet);
         }
     }
+    threadSet->blocksSorted = 1;
     return changed;
 }
 
@@ -1420,69 +1442,50 @@ int64_t stPinchThreadSet_joinTrivialBoundaries(stPinchThreadSet *threadSet) {
                 }
             } while ((segment = stPinchSegment_get3Prime(segment)) != NULL);
         }
-        // Pass 2: component-parallel block trivial-boundary joins
-        const int64_t *parent = stPinchThreadSet_getThreadComponentParent(threadSet);
-        int64_t *rootToComp = st_malloc((size_t)nThreads * sizeof(int64_t));
-        for (int64_t i = 0; i < nThreads; i++) rootToComp[i] = -1;
-        int64_t nComps = 0;
-        int64_t *threadComp = st_malloc((size_t)nThreads * sizeof(int64_t));
-        int64_t *compSizes = st_calloc((size_t)nThreads, sizeof(int64_t));
+        // Pass 2: 36-core read-only pre-filter across all threads (works even inside a single giant component!),
+        // followed by deterministic (threadIndex, start)-order replay of only the candidate trivial-boundary blocks.
+        stPinchBlock ***perThreadCands = st_calloc((size_t)nThreads, sizeof(stPinchBlock **));
+        int64_t *perThreadCounts = st_calloc((size_t)nThreads, sizeof(int64_t));
+        #pragma omp parallel for schedule(dynamic, 1)
         for (int64_t ti = 0; ti < nThreads; ti++) {
-            int64_t r = stPinchThreadSet_findThreadComponentRoot(parent, ti);
-            if (rootToComp[r] < 0) {
-                rootToComp[r] = nComps++;
-            }
-            int64_t c = rootToComp[r];
-            threadComp[ti] = c;
-            compSizes[c]++;
-        }
-        if (nComps >= 2) {
-            int64_t *compOffsets = st_malloc((size_t)(nComps + 1) * sizeof(int64_t));
-            int64_t pos = 0;
-            for (int64_t c = 0; c < nComps; c++) {
-                compOffsets[c] = pos;
-                pos += compSizes[c];
-                compSizes[c] = compOffsets[c];
-            }
-            compOffsets[nComps] = pos;
-            int64_t *compThreads = st_malloc((size_t)nThreads * sizeof(int64_t));
-            for (int64_t ti = 0; ti < nThreads; ti++) {
-                int64_t c = threadComp[ti];
-                compThreads[compSizes[c]++] = ti;
-            }
-            stPinchThreadSet_setSuppressGlobalInvalidation(threadSet, 1);
-            #pragma omp parallel for schedule(dynamic, 1) reduction(+:changes)
-            for (int64_t c = 0; c < nComps; c++) {
-                for (int64_t k = compOffsets[c]; k < compOffsets[c + 1]; k++) {
-                    stPinchThread *thread = stList_get(threadSet->threads, compThreads[k]);
-                    stPinchSegment *segment = stPinchThread_getFirst(thread);
-                    do {
-                        stPinchBlock *block = stPinchSegment_block(segment);
-                        if (block != NULL && stPinchBlock_getFirst(block) == segment) {
-                            changes += stPinchBlock_joinTrivialBoundaries(block);
+            stPinchThread *thread = stList_get(threadSet->threads, ti);
+            stPinchBlock **cands = NULL;
+            int64_t cnt = 0, cap = 0;
+            for (stPinchSegment *segment = thread->firstSegment; segment != thread->terminatorSegment; segment = segment->nSegment) {
+                stPinchBlock *block = stPinchSegment_block(segment);
+                if (block != NULL && block->headSegment == segment) {
+                    stPinchEnd e0 = { block, 0 }, e1 = { block, 1 };
+                    if (stPinchEnd_boundaryIsTrivial(e0) || stPinchEnd_boundaryIsTrivial(e1)) {
+                        if (cnt == cap) {
+                            cap = cap == 0 ? 16 : cap * 2;
+                            cands = st_realloc(cands, (size_t)cap * sizeof(stPinchBlock *));
                         }
-                    } while ((segment = stPinchSegment_get3Prime(segment)) != NULL);
+                        cands[cnt++] = block;
+                    }
                 }
             }
-            stPinchThreadSet_setSuppressGlobalInvalidation(threadSet, 0);
-            free(compOffsets);
-            free(compThreads);
-        } else {
-            stPinchThreadSetIt threadIt = stPinchThreadSet_getIt(threadSet);
-            stPinchThread *thread;
-            while ((thread = stPinchThreadSetIt_getNext(&threadIt)) != NULL) {
-                stPinchSegment *segment = stPinchThread_getFirst(thread);
-                do {
-                    stPinchBlock *block = stPinchSegment_block(segment);
-                    if (block != NULL && stPinchBlock_getFirst(block) == segment) {
-                        changes += stPinchBlock_joinTrivialBoundaries(block);
-                    }
-                } while ((segment = stPinchSegment_get3Prime(segment)) != NULL);
-            }
+            perThreadCands[ti] = cands;
+            perThreadCounts[ti] = cnt;
         }
-        free(rootToComp);
-        free(threadComp);
-        free(compSizes);
+        threadSet->deferJoinBlockFree = 1;
+        threadSet->deferredDeadCount = 0;
+        for (int64_t ti = 0; ti < nThreads; ti++) {
+            stPinchBlock **cands = perThreadCands[ti];
+            int64_t cnt = perThreadCounts[ti];
+            for (int64_t k = 0; k < cnt; k++) {
+                if (cands[k]->degree > 0) {
+                    changes += stPinchBlock_joinTrivialBoundaries(cands[k]);
+                }
+            }
+            free(cands);
+        }
+        threadSet->deferJoinBlockFree = 0;
+        for (int64_t i = 0; i < threadSet->deferredDeadCount; i++) {
+            free(threadSet->deferredDeadBlocks[i]);
+        }
+        threadSet->deferredDeadCount = 0;
+        free(perThreadCands);
+        free(perThreadCounts);
         return changes;
     }
 #endif
@@ -1555,11 +1558,17 @@ stPinchBlock *stPinchThreadSetBlockIt_getNext(stPinchThreadSetBlockIt *blockIt) 
 
 int64_t stPinchThreadSet_getTotalBlockNumber(stPinchThreadSet *threadSet) {
     int64_t blockCount = 0;
-    if (threadSet->endChunks != NULL && threadSet->attachedEpoch == threadSet->blockEpoch) {
+    if (threadSet->endRecords != NULL && threadSet->attachedEpoch == threadSet->blockEpoch) {
         //every live block has a record, so the records can be counted instead of walking every segment
-        stPinchThreadSetAttachedBlockIt blockIt = stPinchThreadSet_getAttachedBlockIt(threadSet);
-        while (stPinchThreadSetAttachedBlockIt_getNext(&blockIt) != NULL) {
-            blockCount++;
+        const int64_t nRecs = threadSet->endRecordsCount;
+        const stPinchBlockEnds *recs = threadSet->endRecords;
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) reduction(+:blockCount) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+#endif
+        for (int64_t i = 0; i < nRecs; i++) {
+            if (recs[i].ends[0].block != NULL) {
+                blockCount++;
+            }
         }
         return blockCount;
     }
@@ -1602,6 +1611,37 @@ static int64_t *stPinchThreadSet_resetThreadComponentParent(stPinchThreadSet *th
  * The search reads every segment of every block anyway, so it also joins the threads of each block
  * in the union-find, which spares stPinchThreadSet_getThreadComponents a second pass over them.
  */
+static inline void threadComponentUnionAtomic(int64_t *parent, int64_t a, int64_t b) {
+    while (1) {
+        int64_t pa = __atomic_load_n(&parent[a], __ATOMIC_RELAXED);
+        while (pa != a) {
+            int64_t gpa = __atomic_load_n(&parent[pa], __ATOMIC_RELAXED);
+            __atomic_store_n(&parent[a], gpa, __ATOMIC_RELAXED);
+            a = gpa;
+            pa = __atomic_load_n(&parent[a], __ATOMIC_RELAXED);
+        }
+        int64_t pb = __atomic_load_n(&parent[b], __ATOMIC_RELAXED);
+        while (pb != b) {
+            int64_t gpb = __atomic_load_n(&parent[pb], __ATOMIC_RELAXED);
+            __atomic_store_n(&parent[b], gpb, __ATOMIC_RELAXED);
+            b = gpb;
+            pb = __atomic_load_n(&parent[b], __ATOMIC_RELAXED);
+        }
+        if (a == b) {
+            return;
+        }
+        if (a > b) {
+            int64_t tmp = a;
+            a = b;
+            b = tmp;
+        }
+        int64_t expected = b;
+        if (__atomic_compare_exchange_n(&parent[b], &expected, a, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
 static inline void stPinchAdjacencyComponents_appendEnd(stPinchAdjacencyComponents *components, stPinchComponent *component, stPinchEnd *end) {
     assert(components->numEnds < components->endsCapacity);
     assert(component->ends + component->length == components->ends + components->numEnds); //the component being built is the last
@@ -1609,74 +1649,8 @@ static inline void stPinchAdjacencyComponents_appendEnd(stPinchAdjacencyComponen
     component->length++;
 }
 
-static void stPinchThreadSet_getAdjacencyComponentsP2(stPinchAdjacencyComponents *components, stPinchComponent *adjacencyComponent, stPinchEnd *end, stList *stack, int64_t *threadComponentParent, uint16_t epoch) {
-    assert(stList_length(stack) == 0);
-    assert(end->block->visited[end->orientation] != epoch);
-    end->block->visited[end->orientation] = epoch;
-    stPinchAdjacencyComponents_appendEnd(components, adjacencyComponent, end);
-    stPinchEnd_setComponent(end, adjacencyComponent);
-    stList_append(stack, end);
-    while (stList_length(stack) > 0) {
-        end = stList_pop(stack);
-        stPinchBlockIt blockIt = stPinchBlock_getSegmentIterator(end->block);
-        stPinchSegment *segment;
-        int64_t root = -1; //each block is reached from both its ends; its threads are joined at the first
-        while ((segment = stPinchBlockIt_getNext(&blockIt)) != NULL) {
-            if (!end->orientation) {
-                int64_t root2 = threadComponentFind(threadComponentParent, segment->thread->threadIndex);
-                if (root == -1) {
-                    root = root2;
-                } else if (root2 != root) {
-                    threadComponentParent[root2] = root;
-                }
-            }
-            bool _5PrimeTraversal = stPinchEnd_traverse5Prime(end->orientation, segment);
-            while (1) {
-                segment = _5PrimeTraversal ? stPinchSegment_get5Prime(segment) : stPinchSegment_get3Prime(segment);
-                if (segment == NULL) {
-                    break;
-                }
-                stPinchBlock *block = stPinchSegment_getBlock(segment);
-                if (block != NULL) {
-                    //The visit mark is read from the block, which is in hand, rather than from the end
-                    //record, which is another line to fetch; the record is only touched when the end is new
-                    bool orientation2 = stPinchEnd_endOrientation(_5PrimeTraversal, segment);
-                    if (block->visited[orientation2] != epoch) {
-                        block->visited[orientation2] = epoch;
-                        stPinchEnd *end2 = stPinchBlock_getEnd(block, orientation2);
-                        assert(end2 != NULL);
-                        stPinchAdjacencyComponents_appendEnd(components, adjacencyComponent, end2);
-                        stPinchEnd_setComponent(end2, adjacencyComponent);
-                        stList_append(stack, end2);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-}
-
-static void stPinchThreadSet_getAdjacencyComponentsP(stPinchAdjacencyComponents *components, stPinchBlock *block, bool orientation, stList *stack, int64_t *threadComponentParent, uint16_t epoch) {
-    if (block->visited[orientation] != epoch) {
-        //An end's component slot may still hold the component of an earlier search: the search
-        //overwrites it for every end it reaches, and reaches all of them, so only the visit
-        //epoch says whether this end has been seen in this one
-        stPinchEnd *end = stPinchBlock_getEnd(block, orientation);
-        assert(end != NULL);
-        stPinchComponent *adjacencyComponent = stPinchAdjacencyComponents_newComponent(components);
-        adjacencyComponent->ends = components->ends + components->numEnds; //a view into the shared array
-        adjacencyComponent->capacity = -1;
-        stPinchThreadSet_getAdjacencyComponentsP2(components, adjacencyComponent, end, stack, threadComponentParent, epoch);
-    }
-}
-
-/*
- * Iteration over the blocks that have a record, in the order the records were made, which is the order
- * stPinchThreadSet_getBlockIt visited the blocks at the attach. Walking the contiguous records is much
- * cheaper than the block iterator, which walks every segment of every thread.
- */
 stPinchThreadSetAttachedBlockIt stPinchThreadSet_getAttachedBlockIt(stPinchThreadSet *threadSet) {
-    assert(threadSet->endChunks != NULL);
+    assert(threadSet->endRecords != NULL);
     stPinchThreadSetAttachedBlockIt it;
     it.threadSet = threadSet;
     it.chunk = 0;
@@ -1685,53 +1659,241 @@ stPinchThreadSetAttachedBlockIt stPinchThreadSet_getAttachedBlockIt(stPinchThrea
 }
 
 stPinchBlock *stPinchThreadSetAttachedBlockIt_getNext(stPinchThreadSetAttachedBlockIt *it) {
-    stList *chunks = it->threadSet->endChunks;
-    while (it->chunk < stList_length(chunks)) {
-        int64_t used = it->chunk + 1 == stList_length(chunks) ? it->threadSet->endChunkUsed : ST_PINCH_END_CHUNK_SIZE;
-        while (it->i < used) {
-            stPinchBlockEnds *ends = &((stPinchBlockEnds *) stList_get(chunks, it->chunk))[it->i++];
-            if (ends->ends[0].block != NULL) { //a dead record is one whose block was destroyed after the attach
-                return ends->ends[0].block;
-            }
+    stPinchBlockEnds *recs = it->threadSet->endRecords;
+    const int64_t nRecs = it->threadSet->endRecordsCount;
+    while (it->i < nRecs) {
+        stPinchBlock *blk = recs[it->i++].ends[0].block;
+        if (blk != NULL) {
+            return blk;
         }
-        it->chunk++;
-        it->i = 0;
     }
     return NULL;
 }
 
-stPinchAdjacencyComponents *stPinchThreadSet_getFlatAdjacencyComponents(stPinchThreadSet *threadSet) {
-    assert(threadSet->endChunks != NULL);
-    stPinchThreadSet_forgetAdjacencyComponents(threadSet);
-    //Every live record contributes two ends, so the shared array can be sized exactly up front
-    int64_t liveBlocks = 0;
-    stPinchThreadSetAttachedBlockIt countIt = stPinchThreadSet_getAttachedBlockIt(threadSet);
-    while (stPinchThreadSetAttachedBlockIt_getNext(&countIt) != NULL) {
-        liveBlocks++;
+static int64_t stPinchThreadSet_ensureAdjacencyCSR(stPinchThreadSet *threadSet) {
+    assert(threadSet->endRecords != NULL);
+    const int64_t nRecs = threadSet->endRecordsCount;
+    assert((uint64_t)nRecs * 2ULL < (uint64_t)ST_PINCH_CSR_NONE);
+    stPinchBlockEnds *recs = threadSet->endRecords;
+    if (threadSet->csrOffsets != NULL &&
+        threadSet->csrRecordCount == nRecs &&
+        threadSet->csrMutationEpoch == threadSet->mutationEpoch &&
+        threadSet->csrAttachedEpoch == threadSet->attachedEpoch) {
+        int64_t liveBlocks = 0;
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) reduction(+:liveBlocks) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+#endif
+        for (int64_t i = 0; i < nRecs; i++) {
+            if (recs[i].ends[0].block != NULL) liveBlocks++;
+        }
+        return liveBlocks;
     }
+
+    stPinchThreadSet_forgetCSR(threadSet);
+    int64_t *csrOffsets = st_malloc((size_t)(2 * nRecs + 1) * sizeof(int64_t));
+    int64_t liveBlocks = 0;
+
+#if defined(_OPENMP)
+    int nWorkers = (nRecs >= 4096 && omp_get_max_threads() > 1) ? omp_get_max_threads() : 1;
+#else
+    int nWorkers = 1;
+#endif
+    if (nWorkers > 1) {
+        int64_t *partSums = st_calloc((size_t)(nWorkers + 1), sizeof(int64_t));
+        int64_t chunk = (nRecs + nWorkers - 1) / nWorkers;
+#if defined(_OPENMP)
+        #pragma omp parallel num_threads(nWorkers) reduction(+:liveBlocks)
+#endif
+        {
+#if defined(_OPENMP)
+            int tid = omp_get_thread_num();
+#else
+            int tid = 0;
+#endif
+            int64_t s = (int64_t)tid * chunk;
+            int64_t e = s + chunk;
+            if (e > nRecs) e = nRecs;
+            int64_t acc = 0;
+            for (int64_t bid = s; bid < e; bid++) {
+                stPinchBlock *blk = recs[bid].ends[0].block;
+                int64_t deg = blk != NULL ? (int64_t)blk->degree : 0;
+                if (blk != NULL) liveBlocks++;
+                csrOffsets[2 * bid] = acc;
+                acc += deg;
+                csrOffsets[2 * bid + 1] = acc;
+                acc += deg;
+            }
+            partSums[tid + 1] = acc;
+        }
+        for (int t = 0; t < nWorkers; t++) {
+            partSums[t + 1] += partSums[t];
+        }
+#if defined(_OPENMP)
+        #pragma omp parallel num_threads(nWorkers)
+#endif
+        {
+#if defined(_OPENMP)
+            int tid = omp_get_thread_num();
+#else
+            int tid = 0;
+#endif
+            int64_t s = (int64_t)tid * chunk;
+            int64_t e = s + chunk;
+            if (e > nRecs) e = nRecs;
+            int64_t base = partSums[tid];
+            if (base != 0) {
+                for (int64_t k = 2 * s; k < 2 * e; k++) {
+                    csrOffsets[k] += base;
+                }
+            }
+        }
+        csrOffsets[2 * nRecs] = partSums[nWorkers];
+        free(partSums);
+    } else {
+        int64_t acc = 0;
+        for (int64_t bid = 0; bid < nRecs; bid++) {
+            stPinchBlock *blk = recs[bid].ends[0].block;
+            int64_t deg = blk != NULL ? (int64_t)blk->degree : 0;
+            if (blk != NULL) liveBlocks++;
+            csrOffsets[2 * bid] = acc;
+            acc += deg;
+            csrOffsets[2 * bid + 1] = acc;
+            acc += deg;
+        }
+        csrOffsets[2 * nRecs] = acc;
+    }
+
+    const int64_t totalEdges = csrOffsets[2 * nRecs];
+    uint32_t *csrTargets = st_malloc((size_t)(totalEdges > 0 ? totalEdges : 1) * sizeof(uint32_t));
+    int64_t *threadParent = stPinchThreadSet_resetThreadComponentParent(threadSet);
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(dynamic, 4096) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+#endif
+    for (int64_t bid = 0; bid < nRecs; bid++) {
+        stPinchBlock *blk = recs[bid].ends[0].block;
+        if (blk == NULL) continue;
+        int64_t off0 = csrOffsets[2 * bid];
+        int64_t off1 = csrOffsets[2 * bid + 1];
+        int64_t firstTi = -1;
+        int64_t k = 0;
+        for (stPinchSegment *seg = blk->headSegment; seg != NULL; seg = seg->nBlockSegment, k++) {
+            int64_t ti = seg->thread->threadIndex;
+            if (firstTi < 0) {
+                firstTi = ti;
+            } else if (ti != firstTi) {
+                threadComponentUnionAtomic(threadParent, firstTi, ti);
+            }
+            uint32_t n5 = ST_PINCH_CSR_NONE;
+            for (stPinchSegment *s5 = seg->pSegment; s5 != NULL; s5 = s5->pSegment) {
+                stPinchBlock *b5 = stPinchSegment_block(s5);
+                if (b5 != NULL) {
+                    assert(b5->ends != NULL);
+                    uint32_t o5 = (uint32_t)(1 ^ stPinchSegment_orientation(s5));
+                    n5 = ((uint32_t)(b5->ends - recs) << 1) | o5;
+                    break;
+                }
+            }
+            uint32_t n3 = ST_PINCH_CSR_NONE;
+            for (stPinchSegment *s3 = seg->nSegment; s3->nSegment != NULL; s3 = s3->nSegment) {
+                stPinchBlock *b3 = stPinchSegment_block(s3);
+                if (b3 != NULL) {
+                    assert(b3->ends != NULL);
+                    uint32_t o3 = (uint32_t)stPinchSegment_orientation(s3);
+                    n3 = ((uint32_t)(b3->ends - recs) << 1) | o3;
+                    break;
+                }
+            }
+            bool segOrient = stPinchSegment_orientation(seg);
+            csrTargets[off0 + k] = segOrient ? n3 : n5;
+            csrTargets[off1 + k] = segOrient ? n5 : n3;
+        }
+    }
+
+    threadSet->threadComponentsValid = 1;
+    threadSet->csrOffsets = csrOffsets;
+    threadSet->csrTargets = csrTargets;
+    threadSet->csrRecordCount = nRecs;
+    threadSet->csrMutationEpoch = threadSet->mutationEpoch;
+    threadSet->csrAttachedEpoch = threadSet->attachedEpoch;
+    return liveBlocks;
+}
+
+bool stPinchThreadSet_getEndCSRSlice(stPinchThreadSet *threadSet, const stPinchEnd *end,
+                                     const uint32_t **targetsOut, int64_t *lenOut) {
+    if (threadSet == NULL || threadSet->endRecords == NULL || threadSet->csrOffsets == NULL ||
+        threadSet->csrMutationEpoch != threadSet->mutationEpoch ||
+        threadSet->csrAttachedEpoch != threadSet->attachedEpoch ||
+        end == NULL || end->block == NULL || end->block->ends == NULL) {
+        return 0;
+    }
+    int64_t recIdx = (int64_t)(end->block->ends - threadSet->endRecords);
+    assert(recIdx >= 0 && recIdx < threadSet->csrRecordCount);
+    int64_t eid = (recIdx << 1) | (end->orientation ? 1 : 0);
+    int64_t s = threadSet->csrOffsets[eid];
+    int64_t e = threadSet->csrOffsets[eid + 1];
+    *targetsOut = threadSet->csrTargets + s;
+    *lenOut = e - s;
+    return 1;
+}
+
+stPinchEnd *stPinchThreadSet_getEndById(stPinchThreadSet *threadSet, uint32_t endId) {
+    assert(threadSet != NULL && threadSet->endRecords != NULL);
+    int64_t recIdx = (int64_t)(endId >> 1);
+    assert(recIdx >= 0 && recIdx < threadSet->endRecordsCount);
+    return &threadSet->endRecords[recIdx].ends[endId & 1U];
+}
+
+stPinchAdjacencyComponents *stPinchThreadSet_getFlatAdjacencyComponents(stPinchThreadSet *threadSet) {
+    assert(threadSet->endRecords != NULL);
+    stPinchThreadSet_forgetAdjacencyComponents(threadSet);
+    const int64_t liveBlocks = stPinchThreadSet_ensureAdjacencyCSR(threadSet);
+    const int64_t nRecs = threadSet->endRecordsCount;
+    stPinchBlockEnds *recs = threadSet->endRecords;
+    const int64_t *csrOffsets = threadSet->csrOffsets;
+    const uint32_t *csrTargets = threadSet->csrTargets;
+
     stPinchAdjacencyComponents *adjacencyComponents = stPinchAdjacencyComponents_construct(2 * liveBlocks);
     threadSet->adjacencyComponents = adjacencyComponents;
-    stList *stack = stList_construct();
-    int64_t *threadComponentParent = stPinchThreadSet_resetThreadComponentParent(threadSet);
-    //A new epoch makes every block end unvisited without a pass over the blocks; when the counter
-    //wraps the marks are reset once, through the records
-    stPinchThreadSetAttachedBlockIt blockIt = stPinchThreadSet_getAttachedBlockIt(threadSet);
-    stPinchBlock *block;
-    if (++threadSet->adjacencyEpoch == 0) {
-        while ((block = stPinchThreadSetAttachedBlockIt_getNext(&blockIt)) != NULL) {
-            block->visited[0] = 0;
-            block->visited[1] = 0;
+    if (liveBlocks == 0) {
+        return adjacencyComponents;
+    }
+
+    uint8_t *vis = st_calloc((size_t)(2 * nRecs), sizeof(uint8_t));
+    uint32_t *stack = st_malloc((size_t)(2 * liveBlocks) * sizeof(uint32_t));
+    for (int64_t bid = 0; bid < nRecs; bid++) {
+        if (recs[bid].ends[0].block == NULL) continue;
+        for (uint32_t o = 0; o < 2; o++) {
+            uint32_t rootEid = ((uint32_t)bid << 1) | o;
+            if (vis[rootEid]) continue;
+            vis[rootEid] = 1;
+            stPinchComponent *comp = stPinchAdjacencyComponents_newComponent(adjacencyComponents);
+            comp->ends = adjacencyComponents->ends + adjacencyComponents->numEnds;
+            comp->capacity = -1;
+            stPinchEnd *rootEnd = &recs[bid].ends[o];
+            stPinchAdjacencyComponents_appendEnd(adjacencyComponents, comp, rootEnd);
+            recs[bid].component[o] = comp;
+            int64_t sp = 0;
+            stack[sp++] = rootEid;
+            while (sp > 0) {
+                uint32_t u = stack[--sp];
+                int64_t eStart = csrOffsets[u], eEnd = csrOffsets[u + 1];
+                for (int64_t e = eStart; e < eEnd; e++) {
+                    uint32_t v = csrTargets[e];
+                    if (v != ST_PINCH_CSR_NONE && !vis[v]) {
+                        vis[v] = 1;
+                        stPinchBlockEnds *recV = &recs[v >> 1];
+                        uint32_t ov = v & 1U;
+                        stPinchAdjacencyComponents_appendEnd(adjacencyComponents, comp, &recV->ends[ov]);
+                        recV->component[ov] = comp;
+                        stack[sp++] = v;
+                    }
+                }
+            }
         }
-        threadSet->adjacencyEpoch = 1;
-        blockIt = stPinchThreadSet_getAttachedBlockIt(threadSet);
     }
-    uint16_t epoch = threadSet->adjacencyEpoch;
-    while ((block = stPinchThreadSetAttachedBlockIt_getNext(&blockIt)) != NULL) {
-        stPinchThreadSet_getAdjacencyComponentsP(adjacencyComponents, block, 0, stack, threadComponentParent, epoch);
-        stPinchThreadSet_getAdjacencyComponentsP(adjacencyComponents, block, 1, stack, threadComponentParent, epoch);
-    }
-    stList_destruct(stack);
-    threadSet->threadComponentsValid = 1;
+    free(stack);
+    free(vis);
     assert(adjacencyComponents->numEnds == 2 * liveBlocks);
     return adjacencyComponents;
 }
@@ -1755,33 +1917,9 @@ stList *stPinchThreadSet_getAdjacencyComponents(stPinchThreadSet *threadSet) {
 }
 
 stSortedSet *stPinchThreadSet_getThreadComponents(stPinchThreadSet *threadSet) {
-    //Union-find over thread indices in a flat array: one entry per thread, no hashing per segment. The
-    //adjacency component search fills it in as it reads the blocks, so when the graph has not changed
-    //since then (the caller in caf asks right after it) the pass over the blocks is skipped.
     int64_t threadNumber = stPinchThreadSet_getSize(threadSet);
+    (void)stPinchThreadSet_getThreadComponentParent(threadSet);
     int64_t *parent = threadSet->threadComponentParent;
-    if (!threadSet->threadComponentsValid) {
-        parent = stPinchThreadSet_resetThreadComponentParent(threadSet);
-        //Join components progressively according to blocks; the blocks come from the end records when they are
-        //attached and current, which spares a walk over every segment
-        stPinchThreadSetBlockIt blockIt = stPinchThreadSet_getBlockIt(threadSet);
-        stPinchThreadSetAttachedBlockIt blockEndsIt = { threadSet, 0, 0 };
-        bool attached = threadSet->endChunks != NULL && threadSet->attachedEpoch == threadSet->blockEpoch;
-        stPinchBlock *block;
-        while ((block = attached ? stPinchThreadSetAttachedBlockIt_getNext(&blockEndsIt) : stPinchThreadSetBlockIt_getNext(&blockIt)) != NULL) {
-            stPinchBlockIt segmentIt = stPinchBlock_getSegmentIterator(block);
-            stPinchSegment *segment = stPinchBlockIt_getNext(&segmentIt);
-            assert(segment != NULL);
-            int64_t root = threadComponentFind(parent, stPinchSegment_getThread(segment)->threadIndex);
-            while ((segment = stPinchBlockIt_getNext(&segmentIt)) != NULL) {
-                int64_t root2 = threadComponentFind(parent, stPinchSegment_getThread(segment)->threadIndex);
-                if (root2 != root) {
-                    parent[root2] = root;
-                }
-            }
-        }
-        threadSet->threadComponentsValid = 1;
-    }
 
     //Get a list of the components, each holding its threads in thread set order
     stSortedSet *threadComponentsSet = stSortedSet_construct2((void(*)(void *)) stList_destruct);
@@ -1811,19 +1949,37 @@ const int64_t *stPinchThreadSet_getThreadComponentParent(stPinchThreadSet *threa
     int64_t *parent = threadSet->threadComponentParent;
     if (!threadSet->threadComponentsValid) {
         parent = stPinchThreadSet_resetThreadComponentParent(threadSet);
-        stPinchThreadSetBlockIt blockIt = stPinchThreadSet_getBlockIt(threadSet);
-        stPinchThreadSetAttachedBlockIt blockEndsIt = { threadSet, 0, 0 };
-        bool attached = threadSet->endChunks != NULL && threadSet->attachedEpoch == threadSet->blockEpoch;
-        stPinchBlock *block;
-        while ((block = attached ? stPinchThreadSetAttachedBlockIt_getNext(&blockEndsIt) : stPinchThreadSetBlockIt_getNext(&blockIt)) != NULL) {
-            stPinchBlockIt segmentIt = stPinchBlock_getSegmentIterator(block);
-            stPinchSegment *segment = stPinchBlockIt_getNext(&segmentIt);
-            assert(segment != NULL);
-            int64_t root = threadComponentFind(parent, stPinchSegment_getThread(segment)->threadIndex);
-            while ((segment = stPinchBlockIt_getNext(&segmentIt)) != NULL) {
-                int64_t root2 = threadComponentFind(parent, stPinchSegment_getThread(segment)->threadIndex);
-                if (root2 != root) {
-                    parent[root2] = root;
+        if (threadSet->endRecords != NULL && threadSet->attachedEpoch == threadSet->blockEpoch) {
+            const int64_t nRecs = threadSet->endRecordsCount;
+            stPinchBlockEnds *recs = threadSet->endRecords;
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(dynamic, 4096) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+#endif
+            for (int64_t i = 0; i < nRecs; i++) {
+                stPinchBlock *block = recs[i].ends[0].block;
+                if (block == NULL) continue;
+                int64_t firstTi = -1;
+                for (stPinchSegment *seg = block->headSegment; seg != NULL; seg = seg->nBlockSegment) {
+                    int64_t ti = seg->thread->threadIndex;
+                    if (firstTi < 0) firstTi = ti;
+                    else if (ti != firstTi) threadComponentUnionAtomic(parent, firstTi, ti);
+                }
+            }
+        } else {
+            const int64_t nThreads = stList_length(threadSet->threads);
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+#endif
+            for (int64_t ti = 0; ti < nThreads; ti++) {
+                stPinchThread *th = stList_get(threadSet->threads, ti);
+                for (stPinchSegment *seg = th->firstSegment; seg != th->terminatorSegment; seg = seg->nSegment) {
+                    stPinchBlock *block = stPinchSegment_block(seg);
+                    if (block != NULL && block->headSegment == seg) {
+                        for (stPinchSegment *s2 = seg->nBlockSegment; s2 != NULL; s2 = s2->nBlockSegment) {
+                            int64_t ti2 = s2->thread->threadIndex;
+                            if (ti2 != ti) threadComponentUnionAtomic(parent, ti, ti2);
+                        }
+                    }
                 }
             }
         }
@@ -1832,12 +1988,215 @@ const int64_t *stPinchThreadSet_getThreadComponentParent(stPinchThreadSet *threa
     return parent;
 }
 
-void stPinchThreadSet_setSuppressGlobalInvalidation(stPinchThreadSet *threadSet, bool suppress) {
+void stPinchThreadSet_setSuppressGlobalInvalidation2(stPinchThreadSet *threadSet, bool suppress, bool bumpBlockOrder) {
     threadSet->suppressGlobalInvalidation = suppress ? 1 : 0;
     if (!suppress) {
-        threadSet->blockEpoch++;
+        threadSet->mutationEpoch++;
         threadSet->threadComponentsValid = 0;
+        if (bumpBlockOrder) {
+            threadSet->blockEpoch++;
+            threadSet->blocksSorted = 0;
+        }
     }
+}
+
+void stPinchThreadSet_setSuppressGlobalInvalidation(stPinchThreadSet *threadSet, bool suppress) {
+    stPinchThreadSet_setSuppressGlobalInvalidation2(threadSet, suppress, 1);
+}
+
+void stPinchThreadSet_destroyBlocksJoiningRunsParallel(stPinchThreadSet *threadSet, stPinchBlock **blocks, int64_t nBlocks) {
+    if (nBlocks <= 0) {
+        return;
+    }
+    const int64_t nThreads = stList_length(threadSet->threads);
+    uint8_t *dirtyThreads = st_calloc((size_t)(nThreads > 0 ? nThreads : 1), sizeof(uint8_t));
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(dynamic, 1024) if(nBlocks >= 256 && omp_get_max_threads() > 1)
+#endif
+    for (int64_t i = 0; i < nBlocks; i++) {
+        stPinchBlock *blk = blocks[i];
+        if (blk == NULL) continue;
+        stPinchSegment *seg = blk->headSegment;
+        while (seg != NULL) {
+            stPinchSegment *next = seg->nBlockSegment;
+            int64_t ti = seg->thread->threadIndex;
+            if (!__atomic_load_n(&dirtyThreads[ti], __ATOMIC_RELAXED)) {
+                __atomic_store_n(&dirtyThreads[ti], 1, __ATOMIC_RELAXED);
+            }
+            stPinchSegment_setBlockAndOrientation(seg, NULL, 0);
+            seg->nBlockSegment = NULL;
+            seg = next;
+        }
+        stPinchBlock_killEnds(blk);
+        free(blk);
+    }
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+#endif
+    for (int64_t ti = 0; ti < nThreads; ti++) {
+        if (dirtyThreads[ti]) {
+            stPinchThread_joinTrivialBoundaries(stList_get(threadSet->threads, ti));
+        }
+    }
+    free(dirtyThreads);
+    threadSet->mutationEpoch++;
+    threadSet->threadComponentsValid = 0;
+}
+
+void stPinchThreadSet_trimNonEndBlocksInPlace(stPinchThreadSet *threadSet, int64_t blockEndTrim) {
+    if (blockEndTrim <= 0) {
+        return;
+    }
+    const int64_t nThreads = stList_length(threadSet->threads);
+    if (nThreads == 0) {
+        return;
+    }
+    stPinchBlock **blocks = NULL;
+    int64_t numBlocks = 0;
+    if (threadSet->endRecords != NULL && threadSet->attachedEpoch == threadSet->blockEpoch) {
+        const int64_t nRecs = threadSet->endRecordsCount;
+        blocks = st_malloc((size_t)(nRecs > 0 ? nRecs : 1) * sizeof(stPinchBlock *));
+        for (int64_t i = 0; i < nRecs; i++) {
+            stPinchBlock *b = threadSet->endRecords[i].ends[0].block;
+            if (b != NULL) {
+                blocks[numBlocks++] = b;
+            }
+        }
+    } else {
+        int64_t *counts = st_calloc((size_t)nThreads, sizeof(int64_t));
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+#endif
+        for (int64_t ti = 0; ti < nThreads; ti++) {
+            stPinchThread *th = stList_get(threadSet->threads, ti);
+            int64_t cnt = 0;
+            for (stPinchSegment *seg = th->firstSegment; seg != th->terminatorSegment; seg = seg->nSegment) {
+                stPinchBlock *blk = stPinchSegment_block(seg);
+                if (blk != NULL && blk->headSegment == seg) cnt++;
+            }
+            counts[ti] = cnt;
+        }
+        int64_t *offsets = st_malloc((size_t)nThreads * sizeof(int64_t));
+        for (int64_t ti = 0; ti < nThreads; ti++) {
+            offsets[ti] = numBlocks;
+            numBlocks += counts[ti];
+        }
+        blocks = st_malloc((size_t)(numBlocks > 0 ? numBlocks : 1) * sizeof(stPinchBlock *));
+        if (numBlocks > 0) {
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+#endif
+            for (int64_t ti = 0; ti < nThreads; ti++) {
+                if (counts[ti] == 0) continue;
+                stPinchThread *th = stList_get(threadSet->threads, ti);
+                int64_t idx = offsets[ti];
+                for (stPinchSegment *seg = th->firstSegment; seg != th->terminatorSegment; seg = seg->nSegment) {
+                    stPinchBlock *blk = stPinchSegment_block(seg);
+                    if (blk != NULL && blk->headSegment == seg) blocks[idx++] = blk;
+                }
+            }
+        }
+        free(counts);
+        free(offsets);
+    }
+
+    if (numBlocks == 0) {
+        free(blocks);
+        return;
+    }
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static, 4096) if(numBlocks >= 4096 && omp_get_max_threads() > 1)
+#endif
+    for (int64_t bi = 0; bi < numBlocks; bi++) {
+        stPinchBlock *blk = blocks[bi];
+        stPinchSegment *hs = blk->headSegment;
+        bool isEnd = (hs != NULL) && (stPinchSegment_get3Prime(hs) == NULL || stPinchSegment_get5Prime(hs) == NULL);
+        if (isEnd) {
+            blk->visited[0] = 0;
+        } else if (blk->length <= 2 * blockEndTrim) {
+            blk->visited[0] = 2;
+        } else {
+            blk->visited[0] = 1;
+            blk->length -= 2 * blockEndTrim;
+            stPinchBlock_setModifiedFlag(blk, 1);
+            stPinchBlock_setFilterFlag(blk, 0);
+        }
+    }
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+#endif
+    for (int64_t ti = 0; ti < nThreads; ti++) {
+        stPinchThread *th = stList_get(threadSet->threads, ti);
+        stPinchSegment *term = th->terminatorSegment;
+        bool modified = 0;
+        for (stPinchSegment *seg = th->firstSegment; seg != term; ) {
+            stPinchSegment *nextSeg = seg->nSegment;
+            stPinchBlock *blk = stPinchSegment_block(seg);
+            if (blk != NULL) {
+                uint16_t act = blk->visited[0];
+                if (act == 2) {
+                    stPinchSegment_setBlockAndOrientation(seg, NULL, 0);
+                    seg->nBlockSegment = NULL;
+                    modified = 1;
+                } else if (act == 1) {
+                    int64_t origStart = seg->start;
+                    int64_t origEnd = nextSeg->start;
+                    stPinchSegment *prev = seg->pSegment;
+                    if (prev != NULL && stPinchSegment_block(prev) == NULL) {
+                        seg->start = origStart + blockEndTrim;
+                    } else {
+                        stPinchSegment *leftGap = stPinchSegment_construct(origStart, th);
+                        leftGap->pSegment = prev;
+                        leftGap->nSegment = seg;
+                        if (prev != NULL) prev->nSegment = leftGap;
+                        else th->firstSegment = leftGap;
+                        seg->pSegment = leftGap;
+                        seg->start = origStart + blockEndTrim;
+                        th->segmentCount++;
+                    }
+                    if (nextSeg != term && stPinchSegment_block(nextSeg) == NULL) {
+                        nextSeg->start = origEnd - blockEndTrim;
+                    } else {
+                        stPinchSegment *rightGap = stPinchSegment_construct(origEnd - blockEndTrim, th);
+                        rightGap->pSegment = seg;
+                        rightGap->nSegment = nextSeg;
+                        seg->nSegment = rightGap;
+                        nextSeg->pSegment = rightGap;
+                        th->segmentCount++;
+                    }
+                    assert(seg->nSegment->start - seg->start == blk->length);
+                    modified = 1;
+                }
+            }
+            seg = nextSeg;
+        }
+        if (modified) {
+            th->indexStale = 1;
+            th->lastLookup = NULL;
+            if (th->segmentCount >= th->indexResizeAt) {
+                stPinchThread_indexResize(th);
+            }
+        }
+    }
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static, 4096) if(numBlocks >= 4096 && omp_get_max_threads() > 1)
+#endif
+    for (int64_t bi = 0; bi < numBlocks; bi++) {
+        stPinchBlock *blk = blocks[bi];
+        if (blk->visited[0] == 2) {
+            stPinchBlock_killEnds(blk);
+            free(blk);
+        } else {
+            blk->visited[0] = 0;
+        }
+    }
+
+    free(blocks);
+    threadSet->mutationEpoch++;
+    threadSet->threadComponentsValid = 0;
 }
 
 //stPinchEnd
@@ -2364,14 +2723,42 @@ static void merge5Prime(stPinchSegment *segment) {
     stPinchSegment_destruct(pSegment);
 }
 
+static void stPinchBlock_detachForDeferredFree(stPinchBlock *block, stPinchThreadSet *ts) {
+    stPinchBlockIt blockIt = stPinchBlock_getSegmentIterator(block);
+    stPinchSegment *segment = stPinchBlockIt_getNext(&blockIt);
+    if (segment != NULL) {
+        stPinchThreadSet_noteThreadComponentChange(segment);
+    }
+    while (segment != NULL) {
+        stPinchSegment *nSegment = stPinchBlockIt_getNext(&blockIt);
+        connectBlockToSegment(segment, 0, NULL, NULL);
+        segment = nSegment;
+    }
+    stPinchBlock_killEnds(block);
+    block->degree = 0;
+    block->headSegment = NULL;
+    block->tailSegment = NULL;
+    if (ts->deferredDeadCount == ts->deferredDeadCap) {
+        ts->deferredDeadCap = ts->deferredDeadCap == 0 ? 1024 : ts->deferredDeadCap * 2;
+        ts->deferredDeadBlocks = st_realloc(ts->deferredDeadBlocks, (size_t)ts->deferredDeadCap * sizeof(stPinchBlock *));
+    }
+    ts->deferredDeadBlocks[ts->deferredDeadCount++] = block;
+}
+
 void stPinchEnd_joinTrivialBoundary(stPinchEnd end) {
     stPinchSegment *segment = stPinchBlock_getFirst(end.block);
     assert(segment != NULL);
     bool _5PrimeTraversal = stPinchEnd_traverse5Prime(end.orientation, segment);
     segment = _5PrimeTraversal ? stPinchSegment_get5Prime(segment) : stPinchSegment_get3Prime(segment);
     assert(segment != NULL && stPinchSegment_getBlock(segment) != NULL && stPinchSegment_getBlock(segment) != end.block);
-    end.block->length += stPinchBlock_getLength(stPinchSegment_getBlock(segment)); //every segment absorbs its neighbour in that block
-    stPinchBlock_destruct(stPinchSegment_getBlock(segment)); //get rid of the old block
+    stPinchBlock *deadBlock = stPinchSegment_getBlock(segment);
+    end.block->length += stPinchBlock_getLength(deadBlock); //every segment absorbs its neighbour in that block
+    stPinchThreadSet *ts = segment->thread->threadSet;
+    if (ts != NULL && ts->deferJoinBlockFree) {
+        stPinchBlock_detachForDeferredFree(deadBlock, ts);
+    } else {
+        stPinchBlock_destruct(deadBlock); //get rid of the old block
+    }
     stPinchBlockIt segmentIt = stPinchBlock_getSegmentIterator(end.block);
     while ((segment = stPinchBlockIt_getNext(&segmentIt)) != NULL) {
         bool _5PrimeTraversal = stPinchEnd_traverse5Prime(end.orientation, segment);
@@ -2497,7 +2884,7 @@ void stPinchThreadSet_getLabelIntervalsP(stPinchThread *thread, stSortedSet *pin
 }
 
 stSortedSet *stPinchThreadSet_getLabelIntervals(stPinchThreadSet *threadSet) {
-    assert(threadSet->endChunks != NULL);
+    assert(threadSet->endRecords != NULL);
     stSortedSet *pinchIntervals = stSortedSet_construct3((int(*)(const void *, const void *)) stPinchInterval_compareFunction,
             (void(*)(void *)) stPinchInterval_destruct);
     stPinchThread *thread;
@@ -2611,7 +2998,7 @@ static void buildFlatIntervalsForThread(stPinchThread *thread, stPinchFlatThread
 }
 
 stPinchFlatIntervals *stPinchThreadSet_constructFlatLabelIntervals(stPinchThreadSet *threadSet) {
-    assert(threadSet->endChunks != NULL);
+    assert(threadSet->endRecords != NULL);
     const int64_t nThreads = stList_length(threadSet->threads);
     stPinchFlatIntervals *res = st_malloc(sizeof(stPinchFlatIntervals));
     res->numThreads = nThreads;

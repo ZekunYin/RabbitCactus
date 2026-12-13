@@ -218,6 +218,80 @@ stList *end_bulkCopyConstruct(stList *ends, Flower *newFlower) {
     return newEnds;
 }
 
+End *end_copyConstructShell(End *end, Flower *newFlower) {
+    end = end_getPositiveOrientation(end);
+    cactus_assertExpensive(flower_getEnd(newFlower, end_getName(end)) == NULL);
+    return end_construct3(end_getName(end), end_isBlockEnd(end) ? 1 : end_isAttached(end),
+                          end_getSide(end), newFlower);
+}
+
+void end_populateCopiedCapsDeferred(End *dstEnd, End *originEnd,
+        Cap ***capsBuf, int64_t *capsCount, int64_t *capsCap,
+        Sequence ***seqsBuf, int64_t *seqsCount, int64_t *seqsCap) {
+    originEnd = end_getPositiveOrientation(originEnd);
+    dstEnd = end_getPositiveOrientation(dstEnd);
+    Cap *stackCaps[32];
+    Cap **caps = stackCaps;
+    int64_t capNumber = 0, capCapacity = 32;
+    struct _end_instanceIterator it;
+    it.end = originEnd;
+    it.cap = end_partOfBlock(originEnd) ? block_getFirst(end_getBlock(originEnd)) : end_getContents(originEnd)->firstCap;
+    Cap *cap;
+    while ((cap = end_getNext(&it)) != NULL) {
+        if (capNumber == capCapacity) {
+            capCapacity *= 2;
+            Cap **caps2 = st_malloc((size_t)capCapacity * sizeof(Cap *));
+            memcpy(caps2, caps, (size_t)capNumber * sizeof(Cap *));
+            if (caps != stackCaps) {
+                free(caps);
+            }
+            caps = caps2;
+        }
+        caps[capNumber++] = cap;
+    }
+    if (capNumber <= 32) {
+        for (int64_t i = 1; i < capNumber; i++) {
+            Cap *cap2 = caps[i];
+            int64_t j = i;
+            while (j > 0 && cactusMisc_nameCompare(cap_getName(caps[j - 1]), cap_getName(cap2)) > 0) {
+                caps[j] = caps[j - 1];
+                j--;
+            }
+            caps[j] = cap2;
+        }
+    } else {
+        qsort(caps, (size_t)capNumber, sizeof(Cap *), sort_capsP);
+    }
+    if (*capsCount + capNumber > *capsCap) {
+        int64_t newCap = *capsCap < 64 ? 64 : *capsCap;
+        while (newCap < *capsCount + capNumber) newCap *= 2;
+        *capsBuf = st_realloc(*capsBuf, (size_t)newCap * sizeof(Cap *));
+        *capsCap = newCap;
+    }
+    if (*seqsCount + capNumber > *seqsCap) {
+        int64_t newCap = *seqsCap < 32 ? 32 : *seqsCap;
+        while (newCap < *seqsCount + capNumber) newCap *= 2;
+        *seqsBuf = st_realloc(*seqsBuf, (size_t)newCap * sizeof(Sequence *));
+        *seqsCap = newCap;
+    }
+    Cap **cOut = *capsBuf;
+    Sequence **sOut = *seqsBuf;
+    int64_t cCnt = *capsCount, sCnt = *seqsCount;
+    for (int64_t i = 0; i < capNumber; i++) {
+        Sequence *seq = NULL;
+        Cap *newCap = cap_copyConstructDeferredFast(dstEnd, caps[i], &seq);
+        cOut[cCnt++] = cap_getPositiveOrientation(newCap);
+        if (seq != NULL) {
+            sOut[sCnt++] = seq;
+        }
+    }
+    *capsCount = cCnt;
+    *seqsCount = sCnt;
+    if (caps != stackCaps) {
+        free(caps);
+    }
+}
+
 End *end_copyConstruct(End *end, Flower *newFlower) {
     end = end_getPositiveOrientation(end);
     cactus_assertExpensive(flower_getEnd(newFlower, end_getName(end)) == NULL);

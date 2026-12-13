@@ -69,6 +69,10 @@ int64_t stCactusNode_getTotalEdgeLengthOfFlower(stCactusNode *node);
 
 int64_t stCactusNode_getChainNumber(stCactusNode *node);
 
+int64_t stCactusNode_getIndex(stCactusNode *node);
+
+void stCactusNode_setIndex(stCactusNode *node, int64_t index);
+
 //Edge functions
 
 stCactusEdgeEnd *stCactusEdgeEnd_construct(stCactusGraph *graph,
@@ -98,6 +102,15 @@ void stCactusEdgeEnd_demote(stCactusEdgeEnd *edgeEnd);
 //Graph functions
 
 stCactusGraph *stCactusGraph_construct2(void (*destructNodeObjectFn)(void *), void (*destructEdgeEndObjectFn)(void *));
+
+stCactusGraph *stCactusGraph_constructWithCapacity(void (*destructNodeObjectFn)(void *),
+        void (*destructEdgeEndObjectFn)(void *), int64_t nodeCapacity, int64_t edgeEndCapacity);
+
+void stCactusGraph_parallelForEachInternalChainEnd(stCactusGraph *graph,
+        void (*evalFn)(stCactusEdgeEnd *, void *),
+        void *(*createThreadCtx)(void *),
+        void (*destroyThreadCtx)(void *),
+        void *sharedArg);
 
 stCactusGraph *stCactusGraph_construct(void);
 

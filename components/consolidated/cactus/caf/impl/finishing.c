@@ -1,3 +1,7 @@
+#include <stdlib.h>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 #include "sonLib.h"
 #include "cactus.h"
 #include "stPinchGraphs.h"
@@ -7,6 +11,56 @@
 ///////////////////////////////////////////////////////////////////////////
 // Convert the complete cactus graph/pinch graph into filled out set of flowers
 ///////////////////////////////////////////////////////////////////////////
+
+typedef struct _cafPendingBlock {
+    Block *block;
+    stPinchBlock *pinchBlock;
+    Name segBaseName;
+    int64_t flowerIdx;
+    bool pinchEndOrient;
+} CafPendingBlock;
+
+typedef struct _cafPendingEndCopy {
+    End *dstEnd;
+    End *originEnd;
+    int64_t flowerIdx;
+} CafPendingEndCopy;
+
+typedef struct _cafFinishState {
+    Flower *parentFlower;
+    Flower **nodeFlowers;
+    uint8_t *flowerAlive;
+    int64_t numNodes;
+    CafPendingBlock *blocks;
+    int64_t numBlocks, capBlocks;
+    CafPendingEndCopy *endCopies;
+    int64_t numEndCopies, capEndCopies;
+} CafFinishState;
+
+static inline void cafFinishState_addBlock(CafFinishState *s, Block *block, stPinchBlock *pinchBlock,
+                                           Name segBaseName, int64_t flowerIdx, bool pinchEndOrient) {
+    if (s->numBlocks == s->capBlocks) {
+        s->capBlocks = s->capBlocks == 0 ? 4096 : s->capBlocks * 2;
+        s->blocks = st_realloc(s->blocks, (size_t)s->capBlocks * sizeof(CafPendingBlock));
+    }
+    CafPendingBlock *pb = &s->blocks[s->numBlocks++];
+    pb->block = block;
+    pb->pinchBlock = pinchBlock;
+    pb->segBaseName = segBaseName;
+    pb->flowerIdx = flowerIdx;
+    pb->pinchEndOrient = pinchEndOrient;
+}
+
+static inline void cafFinishState_addEndCopy(CafFinishState *s, End *dstEnd, End *originEnd, int64_t flowerIdx) {
+    if (s->numEndCopies == s->capEndCopies) {
+        s->capEndCopies = s->capEndCopies == 0 ? 4096 : s->capEndCopies * 2;
+        s->endCopies = st_realloc(s->endCopies, (size_t)s->capEndCopies * sizeof(CafPendingEndCopy));
+    }
+    CafPendingEndCopy *pe = &s->endCopies[s->numEndCopies++];
+    pe->dstEnd = dstEnd;
+    pe->originEnd = originEnd;
+    pe->flowerIdx = flowerIdx;
+}
 
 // Functions used to record the flower ends on the pinch ends. Every pinch end's data slot holds the End (of
 // some flower) it corresponds to, or NULL where that end's block has not yet been made into a flower block.
@@ -51,10 +105,10 @@ static void setPinchEndsToEnds(stPinchThreadSet *threadSet, Flower *parentFlower
 // Functions used to build the empty flower hierarchy
 
 static stList *makeEmptyFlowers(stCactusNode *cactusNode, Flower *flower, stPinchThreadSet *threadSet,
-                                stHash *cactusNodesToFlowers, bool isRoot);
+                                CafFinishState *state, bool isRoot);
 
 static void makeEmptyFlowers2(stCactusEdgeEnd *cactusEdgeEnd, Flower *flower, stPinchThreadSet *threadSet,
-                              stHash *cactusNodesToFlowers, stList *containedStubEnds) {
+                              CafFinishState *state, stList *containedStubEnds) {
     // Iterate around a chain in the flower creating the nested flowers
     cactusEdgeEnd = stCactusEdgeEnd_getOtherEdgeEnd(cactusEdgeEnd);
     if (!stCactusEdgeEnd_isChainEnd(cactusEdgeEnd)) { //We have a non-trivial chain
@@ -71,13 +125,13 @@ static void makeEmptyFlowers2(stCactusEdgeEnd *cactusEdgeEnd, Flower *flower, st
             //Make a nested flower
             Flower *nestedFlower = group_makeEmptyNestedFlower(group);
 
-            // Add to hash of cactusNodes to nested flowers
-            assert(stHash_search(cactusNodesToFlowers, cactusNode) == NULL);
-            stHash_insert(cactusNodesToFlowers, cactusNode, nestedFlower);
+            int64_t childIdx = stCactusNode_getIndex(cactusNode);
+            assert(state->nodeFlowers[childIdx] == NULL);
+            state->nodeFlowers[childIdx] = nestedFlower;
 
             //Fill out stack
             stList *nestedStubEnds =
-                    makeEmptyFlowers(cactusNode, nestedFlower, threadSet, cactusNodesToFlowers, 0);
+                    makeEmptyFlowers(cactusNode, nestedFlower, threadSet, state, 0);
             assert(nestedStubEnds != NULL);
 
             // Add all the stub ends in the nested flower
@@ -98,7 +152,7 @@ static int sort_pinch_ends(const void *a, const void *b) {
 }
 
 static stList *makeEmptyFlowers(stCactusNode *cactusNode, Flower *flower, stPinchThreadSet *threadSet,
-                                stHash *cactusNodesToFlowers, bool isRoot) {
+                                CafFinishState *state, bool isRoot) {
     stList *containedStubEnds = stList_construct(); // The stub ends that are contained in this flower or nested
     // versions of it
 
@@ -109,12 +163,13 @@ static stList *makeEmptyFlowers(stCactusNode *cactusNode, Flower *flower, stPinc
         // If is a chain end and in the right orientation
         if (stCactusEdgeEnd_isChainEnd(cactusEdgeEnd) && stCactusEdgeEnd_getLinkOrientation(cactusEdgeEnd)) {
             makeEmptyFlowers2(cactusEdgeEnd, flower, threadSet,
-                              cactusNodesToFlowers, containedStubEnds); // Make the empty flowers
+                              state, containedStubEnds); // Make the empty flowers
         }
     }
 
     if(!isRoot) {
         assert(flower_getEndNumber(flower) == 0);
+        const int64_t nodeIdx = stCactusNode_getIndex(cactusNode);
 
         // Add in the stub ends that are contained in this flower
         for (stPinchComponent *adjacencyComponent = stCactusNode_getObject(cactusNode); adjacencyComponent != NULL; adjacencyComponent = adjacencyComponent->next) {
@@ -134,13 +189,16 @@ static stList *makeEmptyFlowers(stCactusNode *cactusNode, Flower *flower, stPinc
         // Sort the stub ends so they are added in order
         stList_sort(containedStubEnds, sort_pinch_ends);
 
-        // Add the stub ends into the flower
+        // Add stub end shells into the flower (caps populated in Parallel Pass B)
         for (int64_t i = 0; i < stList_length(containedStubEnds); i++) {
             stPinchEnd *pinchEnd = stList_get(containedStubEnds, i);
             End *end = stPinchEnd_getData(pinchEnd);
             assert(end != NULL);
             assert(flower_getEnd(flower, end_getName(end)) == NULL);
-            End *end2 = end_copyConstruct(end_getPositiveOrientation(end), flower);
+            End *originEnd = flower_getEnd(state->parentFlower, end_getName(end));
+            assert(originEnd != NULL);
+            End *end2 = end_copyConstructShell(end_getPositiveOrientation(end), flower);
+            cafFinishState_addEndCopy(state, end2, originEnd, nodeIdx);
 
             // The end now maps to its copy in this flower
             stPinchEnd_setData(pinchEnd, end2);
@@ -202,28 +260,14 @@ static void makeBlockP(stPinchEnd *pinchEnd, End *end) {
     stPinchEnd_setData(pinchEnd, end);
 }
 
-static void makeBlock(stCactusEdgeEnd *cactusEdgeEnd, Flower *parentFlower, Flower *flower) {
+static void makeBlock(stCactusEdgeEnd *cactusEdgeEnd, Flower *flower, int64_t flowerIdx, CafFinishState *state) {
     stPinchEnd *pinchEnd = stCactusEdgeEnd_getObject(cactusEdgeEnd);
     assert(pinchEnd != NULL);
     stPinchBlock *pinchBlock = stPinchEnd_getBlock(pinchEnd);
-    Block *block = block_construct(stPinchBlock_getLength(pinchBlock), flower);
-    stPinchSegment *pinchSegment;
-    stPinchBlockIt pinchSegmentIt = stPinchBlock_getSegmentIterator(pinchBlock);
-    while ((pinchSegment = stPinchBlockIt_getNext(&pinchSegmentIt))) {
-        Cap *parentCap = stCaf_getThreadCap(pinchSegment, parentFlower); //The following three lines isolates the sequence associated with a segment.
-        assert(parentCap != NULL);
-        Sequence *parentSequence = cap_getSequence(parentCap);
-        assert(parentSequence != NULL);
-        Sequence *sequence = flower_getSequence(flower, sequence_getName(parentSequence));
-        if (sequence == NULL) {
-            sequence = cactusDisk_getSequence(flower_getCactusDisk(flower), sequence_getName(parentSequence));
-            flower_addSequence(flower, sequence);
-        }
-        assert(sequence != NULL);
-        segment_construct2(
-                stPinchEnd_getOrientation(pinchEnd) ^ stPinchSegment_getBlockOrientation(pinchSegment) ? block_getReverse(block) : block,
-                stPinchSegment_getStart(pinchSegment), 1, sequence);
-    }
+    int64_t degree = (int64_t)stPinchBlock_getDegree(pinchBlock);
+    Name baseName = cactusDisk_getUniqueIDInterval(flower_getCactusDisk(flower), 3 + 3 * degree);
+    Block *block = block_constructWithName(baseName, stPinchBlock_getLength(pinchBlock), flower);
+    cafFinishState_addBlock(state, block, pinchBlock, baseName + 3, flowerIdx, stPinchEnd_getOrientation(pinchEnd));
     makeBlockP(pinchEnd, block_get5End(block));
     stPinchEnd *otherPinchBlockEnd = stCactusEdgeEnd_getObject(stCactusEdgeEnd_getOtherEdgeEnd(cactusEdgeEnd));
     makeBlockP(otherPinchBlockEnd, block_get3End(block));
@@ -233,23 +277,24 @@ static void makeBlock(stCactusEdgeEnd *cactusEdgeEnd, Flower *parentFlower, Flow
 
 static void fillOutFlowers(stCactusNode *cactusNode, Flower *flower, bool orientation, stPinchThreadSet *threadSet,
                            Flower *parentFlower, stPinchComponent *deadEndComponent,
-                           stHash *cactusNodesToFlowers);
+                           CafFinishState *state);
 
-static void fillOutChain(stCactusEdgeEnd *cactusEdgeEnd, Flower *flower, bool orientation,
-                         stPinchThreadSet *threadSet,  Flower *parentFlower, stPinchComponent *deadEndComponent,
-                         stHash *cactusNodesToFlowers, bool fillOutNestedFlowers) {
+static void fillOutChain(stCactusEdgeEnd *cactusEdgeEnd, Flower *flower, int64_t flowerIdx, bool orientation,
+                         stPinchThreadSet *threadSet, Flower *parentFlower, stPinchComponent *deadEndComponent,
+                         CafFinishState *state, bool fillOutNestedFlowers) {
     cactusEdgeEnd = stCactusEdgeEnd_getOtherEdgeEnd(cactusEdgeEnd);
     if (!stCactusEdgeEnd_isChainEnd(cactusEdgeEnd)) { //We have a non-trivial chain
         Chain *chain = fillOutNestedFlowers ? chain_construct(flower) : NULL;
         do {
             stCactusEdgeEnd *linkedCactusEdgeEnd = stCactusEdgeEnd_getLink(cactusEdgeEnd);
             if (convertCactusEdgeEndToEnd(linkedCactusEdgeEnd, flower) == NULL) { //Make subsequent block
-                makeBlock(linkedCactusEdgeEnd, parentFlower, flower);
+                makeBlock(linkedCactusEdgeEnd, flower, flowerIdx, state);
             }
 
             if(fillOutNestedFlowers) {
                 stCactusNode *cactusNode = stCactusEdgeEnd_getNode(cactusEdgeEnd);
-                Flower *nestedFlower = stHash_search(cactusNodesToFlowers, cactusNode);
+                int64_t childIdx = stCactusNode_getIndex(cactusNode);
+                Flower *nestedFlower = state->nodeFlowers[childIdx];
                 assert(nestedFlower != NULL);
 
                 assert(cactusNode == stCactusEdgeEnd_getNode(linkedCactusEdgeEnd));
@@ -275,22 +320,36 @@ static void fillOutChain(stCactusEdgeEnd *cactusEdgeEnd, Flower *flower, bool or
                 assert(end_getGroup(end2) == group);
                 link_construct(end1, end2, group, chain);
 
-                //Add flowers to nested
-                if (end_getName(end1) > end_getName(end2)) { // Swap order so added
+                stPinchEnd *pe1 = stCactusEdgeEnd_getObject(cactusEdgeEnd);
+                stPinchEnd *pe2 = stCactusEdgeEnd_getObject(linkedCactusEdgeEnd);
+
+                //Add ends to nested flower in ascending Name order
+                if (end_getName(end1) > end_getName(end2)) {
                     End *e = end1;
                     end1 = end2;
                     end2 = e;
+                    stPinchEnd *pe = pe1;
+                    pe1 = pe2;
+                    pe2 = pe;
                 }
                 if (flower_getEnd(nestedFlower, end_getName(end1)) == NULL) {
-                    end_copyConstruct(end1, nestedFlower);
+                    End *d1 = stPinchEnd_getData(pe1);
+                    End *orig1 = end_partOfBlock(d1) ? end_getPositiveOrientation(d1) : flower_getEnd(parentFlower, end_getName(end1));
+                    assert(orig1 != NULL);
+                    End *ec1 = end_copyConstructShell(end1, nestedFlower);
+                    cafFinishState_addEndCopy(state, ec1, orig1, childIdx);
                 }
                 if (flower_getEnd(nestedFlower, end_getName(end2)) == NULL) {
-                    end_copyConstruct(end2, nestedFlower);
+                    End *d2 = stPinchEnd_getData(pe2);
+                    End *orig2 = end_partOfBlock(d2) ? end_getPositiveOrientation(d2) : flower_getEnd(parentFlower, end_getName(end2));
+                    assert(orig2 != NULL);
+                    End *ec2 = end_copyConstructShell(end2, nestedFlower);
+                    cafFinishState_addEndCopy(state, ec2, orig2, childIdx);
                 }
 
                 //Fill out stack
                 fillOutFlowers(cactusNode, nestedFlower, orientation, threadSet,
-                               parentFlower, deadEndComponent, cactusNodesToFlowers);
+                               parentFlower, deadEndComponent, state);
             }
 
             cactusEdgeEnd = stCactusEdgeEnd_getOtherEdgeEnd(linkedCactusEdgeEnd);
@@ -298,9 +357,9 @@ static void fillOutChain(stCactusEdgeEnd *cactusEdgeEnd, Flower *flower, bool or
     }
 }
 
-static void fillOutChains(stCactusNode *cactusNode, Flower *flower, bool orientation,
-                          stPinchThreadSet *threadSet,  Flower *parentFlower,
-                          stPinchComponent *deadEndComponent, stHash *cactusNodesToFlowers, bool fillOutNestedFlowers) {
+static void fillOutChains(stCactusNode *cactusNode, Flower *flower, int64_t flowerIdx, bool orientation,
+                          stPinchThreadSet *threadSet, Flower *parentFlower,
+                          stPinchComponent *deadEndComponent, CafFinishState *state, bool fillOutNestedFlowers) {
     stCactusNodeEdgeEndIt cactusEdgeEndIt = stCactusNode_getEdgeEndIt(cactusNode);
     stCactusEdgeEnd *cactusEdgeEnd;
     while ((cactusEdgeEnd = stCactusNodeEdgeEndIt_getNext(&cactusEdgeEndIt))) {
@@ -324,27 +383,25 @@ static void fillOutChains(stCactusNode *cactusNode, Flower *flower, bool orienta
                     if (end_getSide(end)) {
                         startCactusEdgeEnd = linkedCactusEdgeEnd;
                     } else {
-                        makeBlock(cactusEdgeEnd, parentFlower, flower);
+                        makeBlock(cactusEdgeEnd, flower, flowerIdx, state);
                         startCactusEdgeEnd = cactusEdgeEnd;
                     }
                     orientation2 = !end_getSide(end);
                 } else {
                     if(orientation) {
-                        makeBlock(cactusEdgeEnd, parentFlower, flower);
+                        makeBlock(cactusEdgeEnd, flower, flowerIdx, state);
                         startCactusEdgeEnd = cactusEdgeEnd;
                     }
                     else {
-                        makeBlock(linkedCactusEdgeEnd, parentFlower, flower);
+                        makeBlock(linkedCactusEdgeEnd, flower, flowerIdx, state);
                         startCactusEdgeEnd = linkedCactusEdgeEnd;
                     }
                     orientation2 = orientation;
                 }
             }
             assert(startCactusEdgeEnd != NULL);
-            fillOutChain(startCactusEdgeEnd, flower, orientation2, threadSet, parentFlower,
-                         deadEndComponent, cactusNodesToFlowers, fillOutNestedFlowers);
-            //fillOutChain(startCactusEdgeEnd, flower, orientation2, threadSet, parentFlower,
-            //             deadEndComponent, cactusNodesToFlowers, 1);
+            fillOutChain(startCactusEdgeEnd, flower, flowerIdx, orientation2, threadSet, parentFlower,
+                         deadEndComponent, state, fillOutNestedFlowers);
         }
     }
 }
@@ -385,41 +442,185 @@ static void makeTangles(stCactusNode *cactusNode, Flower *flower, stPinchCompone
  */
 static void fillOutFlowers(stCactusNode *cactusNode, Flower *flower, bool orientation, stPinchThreadSet *threadSet,
                            Flower *parentFlower, stPinchComponent *deadEndComponent,
-                           stHash *cactusNodesToFlowers) {
+                           CafFinishState *state) {
     assert(flower_getAttachedStubEndNumber(flower) > 0);
-    fillOutChains(cactusNode, flower, orientation, threadSet, parentFlower, deadEndComponent,
-                  cactusNodesToFlowers, 0);
-    fillOutChains(cactusNode, flower, orientation, threadSet, parentFlower, deadEndComponent,
-                  cactusNodesToFlowers, 1); //This call is recursive
+    const int64_t flowerIdx = stCactusNode_getIndex(cactusNode);
+    fillOutChains(cactusNode, flower, flowerIdx, orientation, threadSet, parentFlower, deadEndComponent,
+                  state, 0);
+    fillOutChains(cactusNode, flower, flowerIdx, orientation, threadSet, parentFlower, deadEndComponent,
+                  state, 1); //This call is recursive
     makeTangles(cactusNode, flower, deadEndComponent);
-    stCaf_addAdjacencies(flower);
     if(flower_isLeaf(flower) && flower_getBlockNumber(flower) == 0 && flower != parentFlower) { //We have a leaf with no blocks - it's effectively empty and can be removed.
         flower_destruct(flower, 1, 1); //This removes the flower completely from the database.
     }
     else {
         flower_setBuiltBlocks(flower, 1);
+        state->flowerAlive[flowerIdx] = 1;
     }
 }
 
 //Main function
 
-static void stCaf_convertCactusGraphToFlowers(stPinchThreadSet *threadSet, stCactusNode *startCactusNode,
-                                              Flower *parentFlower, stPinchComponent *deadEndComponent) {
+static void stCaf_convertCactusGraphToFlowers(stCactusGraph *cactusGraph, stPinchThreadSet *threadSet,
+                                              stCactusNode *startCactusNode, Flower *parentFlower,
+                                              stPinchComponent *deadEndComponent) {
     double t = stCaf_now();
     setPinchEndsToEnds(threadSet, parentFlower);
-    stHash *cactusNodesToFlowers = stHash_construct();
+
+    const int64_t numNodes = stCactusGraph_getNodeNumber(cactusGraph);
+    stCactusGraphNodeIt *nodeIt = stCactusGraphNodeIterator_construct(cactusGraph);
+    stCactusNode *cn;
+    int64_t idx = 0;
+    while ((cn = stCactusGraphNodeIterator_getNext(nodeIt)) != NULL) {
+        stCactusNode_setIndex(cn, idx++);
+    }
+    stCactusGraphNodeIterator_destruct(nodeIt);
+    assert(idx == numNodes);
+
+    CafFinishState state;
+    state.parentFlower = parentFlower;
+    state.nodeFlowers = st_calloc((size_t)(numNodes > 0 ? numNodes : 1), sizeof(Flower *));
+    state.flowerAlive = st_calloc((size_t)(numNodes > 0 ? numNodes : 1), sizeof(uint8_t));
+    state.numNodes = numNodes;
+    state.blocks = NULL;
+    state.numBlocks = 0;
+    state.capBlocks = 0;
+    state.endCopies = NULL;
+    state.numEndCopies = 0;
+    state.capEndCopies = 0;
+    state.nodeFlowers[stCactusNode_getIndex(startCactusNode)] = parentFlower;
+
     double endsHashTime = stCaf_now() - t;
     t = stCaf_now();
-    makeEmptyFlowers(startCactusNode, parentFlower, threadSet, cactusNodesToFlowers, 1);
+    makeEmptyFlowers(startCactusNode, parentFlower, threadSet, &state, 1);
     double emptyFlowersTime = stCaf_now() - t;
     t = stCaf_now();
-    fillOutFlowers(startCactusNode, parentFlower, 1, threadSet, parentFlower, deadEndComponent,
-                   cactusNodesToFlowers);
-    double fillOutTime = stCaf_now() - t;
+    fillOutFlowers(startCactusNode, parentFlower, 1, threadSet, parentFlower, deadEndComponent, &state);
+    double skeletonTime = stCaf_now() - t;
     t = stCaf_now();
-    stHash_destruct(cactusNodesToFlowers);
-    st_logDebug("caf-timing: convert endsHash %.3fs emptyFlowers %.3fs fillOut %.3fs cleanup %.3fs\n",
-               endsHashTime, emptyFlowersTime, fillOutTime, stCaf_now() - t);
+
+    // Parallel Pass A: Construct all Segments across all Blocks with pre-reserved deterministic Names
+    const int64_t numBlocks = state.numBlocks;
+    CafPendingBlock *pBlocks = state.blocks;
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(dynamic, 4096) if(numBlocks >= 1024 && omp_get_max_threads() > 1)
+#endif
+    for (int64_t bi = 0; bi < numBlocks; bi++) {
+        const CafPendingBlock *pb = &pBlocks[bi];
+        stPinchBlockIt segIt = stPinchBlock_getSegmentIterator(pb->pinchBlock);
+        stPinchSegment *pinchSegment;
+        Name segInst = pb->segBaseName;
+        while ((pinchSegment = stPinchBlockIt_getNext(&segIt)) != NULL) {
+            Cap *parentCap = stCaf_getThreadCap(pinchSegment, parentFlower);
+            assert(parentCap != NULL);
+            Sequence *parentSequence = cap_getSequence(parentCap);
+            assert(parentSequence != NULL);
+            Block *bTarget = (pb->pinchEndOrient ^ stPinchSegment_getBlockOrientation(pinchSegment))
+                    ? block_getReverse(pb->block) : pb->block;
+            segment_constructWithInstanceDeferred(bTarget, segInst, stPinchSegment_getStart(pinchSegment), 1, parentSequence);
+            segInst += 3;
+        }
+    }
+    double passATime = stCaf_now() - t;
+    t = stCaf_now();
+
+    // Build per-flower CSR over PendingBlocks and live PendingEndCopies
+    int64_t *blkCounts = st_calloc((size_t)(numNodes + 1), sizeof(int64_t));
+    for (int64_t bi = 0; bi < numBlocks; bi++) {
+        blkCounts[pBlocks[bi].flowerIdx + 1]++;
+    }
+    for (int64_t fi = 0; fi < numNodes; fi++) {
+        blkCounts[fi + 1] += blkCounts[fi];
+    }
+    int64_t *blkCursor = st_malloc((size_t)(numNodes + 1) * sizeof(int64_t));
+    for (int64_t fi = 0; fi <= numNodes; fi++) blkCursor[fi] = blkCounts[fi];
+    int64_t *blkOrder = st_malloc((size_t)(numBlocks > 0 ? numBlocks : 1) * sizeof(int64_t));
+    for (int64_t bi = 0; bi < numBlocks; bi++) {
+        blkOrder[blkCursor[pBlocks[bi].flowerIdx]++] = bi;
+    }
+    free(blkCursor);
+
+    const int64_t numEndCopies = state.numEndCopies;
+    CafPendingEndCopy *pEnds = state.endCopies;
+    int64_t *ecCounts = st_calloc((size_t)(numNodes + 1), sizeof(int64_t));
+    for (int64_t ei = 0; ei < numEndCopies; ei++) {
+        int64_t fi = pEnds[ei].flowerIdx;
+        if (state.flowerAlive[fi]) {
+            ecCounts[fi + 1]++;
+        }
+    }
+    for (int64_t fi = 0; fi < numNodes; fi++) {
+        ecCounts[fi + 1] += ecCounts[fi];
+    }
+    int64_t *ecCursor = st_malloc((size_t)(numNodes + 1) * sizeof(int64_t));
+    for (int64_t fi = 0; fi <= numNodes; fi++) ecCursor[fi] = ecCounts[fi];
+    int64_t totalLiveEC = ecCounts[numNodes];
+    int64_t *ecOrder = st_malloc((size_t)(totalLiveEC > 0 ? totalLiveEC : 1) * sizeof(int64_t));
+    for (int64_t ei = 0; ei < numEndCopies; ei++) {
+        int64_t fi = pEnds[ei].flowerIdx;
+        if (state.flowerAlive[fi]) {
+            ecOrder[ecCursor[fi]++] = ei;
+        }
+    }
+    free(ecCursor);
+
+    // Parallel Pass B: Populate copied stub End Caps, sort Flower caps/sequences, and build Adjacencies per Flower
+#if defined(_OPENMP)
+    #pragma omp parallel if(numNodes >= 256 && omp_get_max_threads() > 1)
+#endif
+    {
+        Cap **capBuf = NULL;
+        int64_t capCap = 0;
+        Sequence **seqBuf = NULL;
+        int64_t seqCap = 0;
+        void *adjScratch = NULL;
+        int64_t adjCap = 0;
+#if defined(_OPENMP)
+        #pragma omp for schedule(dynamic, 256)
+#endif
+        for (int64_t fi = 0; fi < numNodes; fi++) {
+            if (!state.flowerAlive[fi]) continue;
+            Flower *F = state.nodeFlowers[fi];
+            assert(F != NULL);
+            int64_t nCaps = 0, nSeqs = 0;
+            for (int64_t k = ecCounts[fi]; k < ecCounts[fi + 1]; k++) {
+                const CafPendingEndCopy *ec = &pEnds[ecOrder[k]];
+                end_populateCopiedCapsDeferred(ec->dstEnd, ec->originEnd,
+                                               &capBuf, &nCaps, &capCap,
+                                               &seqBuf, &nSeqs, &seqCap);
+            }
+            for (int64_t k = blkCounts[fi]; k < blkCounts[fi + 1]; k++) {
+                const CafPendingBlock *pb = &pBlocks[blkOrder[k]];
+                block_appendCapsAndSequencesToBuffers(pb->block,
+                                                      &capBuf, &nCaps, &capCap,
+                                                      &seqBuf, &nSeqs, &seqCap);
+            }
+            flower_finalizeDeferredCapsAndSequences(F, capBuf, nCaps, seqBuf, nSeqs);
+            stCaf_addAdjacenciesWithScratch(F, &adjScratch, &adjCap);
+        }
+        free(capBuf);
+        free(seqBuf);
+        free(adjScratch);
+    }
+    double passBTime = stCaf_now() - t;
+    t = stCaf_now();
+
+    free(blkCounts);
+    free(blkOrder);
+    free(ecCounts);
+    free(ecOrder);
+    free(state.blocks);
+    free(state.endCopies);
+    free(state.nodeFlowers);
+    free(state.flowerAlive);
+    double cleanupTime = stCaf_now() - t;
+    if (getenv("RC_CONS_TIMING") != NULL) {
+        st_logInfo("caf-timing: convert endsHash %.3fs emptyFlowers %.3fs skeleton %.3fs passA %.3fs passB %.3fs cleanup %.3fs\n",
+                   endsHashTime, emptyFlowersTime, skeletonTime, passATime, passBTime, cleanupTime);
+    } else {
+        st_logDebug("caf-timing: convert endsHash %.3fs emptyFlowers %.3fs skeleton %.3fs passA %.3fs passB %.3fs cleanup %.3fs\n",
+                    endsHashTime, emptyFlowersTime, skeletonTime, passATime, passBTime, cleanupTime);
+    }
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -453,14 +654,19 @@ void stCaf_finish(Flower *flower, stPinchThreadSet *threadSet, int64_t minLength
     stCactusGraph *cactusGraph = stCaf_getCactusGraphForThreadSet(flower, threadSet, &startCactusNode, &deadEndComponent, 1, minLengthForChromosome,
                                                                   proportionOfUnalignedBasesForNewChromosome, 0, INT64_MAX);
     double graphTime = stCaf_now() - t;
+    stPinchThreadSet_dropAdjacencyCSR(threadSet);
     t = stCaf_now();
 
     //Convert cactus graph/pinch graph to API
-    stCaf_convertCactusGraphToFlowers(threadSet, startCactusNode, flower, deadEndComponent);
+    stCaf_convertCactusGraphToFlowers(cactusGraph, threadSet, startCactusNode, flower, deadEndComponent);
     double convertTime = stCaf_now() - t;
     t = stCaf_now();
 
     //Cleanup
     stCaf_destructCactusGraph(cactusGraph, threadSet);
-    st_logDebug("caf-timing: finish graph %.3fs convert %.3fs destruct %.3fs\n", graphTime, convertTime, stCaf_now() - t);
+    if (getenv("RC_CONS_TIMING") != NULL) {
+        st_logInfo("caf-timing: finish graph %.3fs convert %.3fs destruct %.3fs\n", graphTime, convertTime, stCaf_now() - t);
+    } else {
+        st_logDebug("caf-timing: finish graph %.3fs convert %.3fs destruct %.3fs\n", graphTime, convertTime, stCaf_now() - t);
+    }
 }

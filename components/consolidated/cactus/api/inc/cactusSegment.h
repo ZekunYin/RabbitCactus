@@ -33,6 +33,9 @@ Segment *segment_construct(Block *block, Event *event);
 Segment *segment_construct2(Block *block,
 		int64_t startCoordinate, bool strand, Sequence *sequence);
 
+Segment *segment_constructWithInstanceDeferred(Block *block, Name instance,
+		int64_t startCoordinate, bool strand, Sequence *sequence);
+
 /*
  * Gets the encompassing block.
  */

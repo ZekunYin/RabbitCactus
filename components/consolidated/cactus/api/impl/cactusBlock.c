@@ -23,10 +23,8 @@ int blockConstruct_constructP(const void *o1, const void *o2) {
 	return cactusMisc_nameCompare(segment_getName((Segment *)o1), segment_getName((Segment *)o2));
 }
 
-Block *block_construct(int64_t length, Flower *flower) {
+Block *block_constructWithName(Name name, int64_t length, Flower *flower) {
     assert(flower != NULL);
-
-    Name name = cactusDisk_getUniqueIDInterval(flower_getCactusDisk(flower), 3);
 
 	Block *block = st_calloc(1, 6*sizeof(Block) + sizeof(BlockEndContents));
     // Bits: (0) orientation / (1) part_of_block / (2) is_block / (3) left / (4) is_attached / (5) side
@@ -67,6 +65,12 @@ Block *block_construct(int64_t length, Flower *flower) {
     cactus_assertExpensive(flower_getEnd(flower, name+2) == block_get3End(block));
 
 	return block;
+}
+
+Block *block_construct(int64_t length, Flower *flower) {
+    assert(flower != NULL);
+    Name name = cactusDisk_getUniqueIDInterval(flower_getCactusDisk(flower), 3);
+    return block_constructWithName(name, length, flower);
 }
 
 bool block_getOrientation(Block *block) {
@@ -236,6 +240,44 @@ bool block_isTrivialChain(Block *block) {
 /*
  * Private functions.
  */
+
+void block_appendCapsAndSequencesToBuffers(Block *block,
+        Cap ***capsBuf, int64_t *capsCount, int64_t *capsCap,
+        Sequence ***seqsBuf, int64_t *seqsCount, int64_t *seqsCap) {
+    block = block_getPositiveOrientation(block);
+    int64_t deg = 0;
+    for (Segment *s = block_getContents(block)->firstSegment; s != NULL; s = segment_getContents(s)->nSegment) {
+        deg++;
+    }
+    if (deg == 0) return;
+    if (*capsCount + 2 * deg > *capsCap) {
+        int64_t newCap = *capsCap < 64 ? 64 : *capsCap;
+        while (newCap < *capsCount + 2 * deg) newCap *= 2;
+        *capsBuf = st_realloc(*capsBuf, (size_t)newCap * sizeof(Cap *));
+        *capsCap = newCap;
+    }
+    if (*seqsCount + deg > *seqsCap) {
+        int64_t newCap = *seqsCap < 32 ? 32 : *seqsCap;
+        while (newCap < *seqsCount + deg) newCap *= 2;
+        *seqsBuf = st_realloc(*seqsBuf, (size_t)newCap * sizeof(Sequence *));
+        *seqsCap = newCap;
+    }
+    Cap **cOut = *capsBuf;
+    Sequence **sOut = *seqsBuf;
+    int64_t cCnt = *capsCount, sCnt = *seqsCount;
+    for (Segment *s = block_getContents(block)->firstSegment; s != NULL; s = segment_getContents(s)->nSegment) {
+        Cap *c5 = cap_getPositiveOrientation(segment_get5Cap(s));
+        Cap *c3 = cap_getPositiveOrientation(segment_get3Cap(s));
+        cOut[cCnt++] = c5;
+        cOut[cCnt++] = c3;
+        Sequence *seq = cap_getSequence(c5);
+        if (seq != NULL) {
+            sOut[sCnt++] = seq;
+        }
+    }
+    *capsCount = cCnt;
+    *seqsCount = sCnt;
+}
 
 void block_addInstance(Block *block, Segment *segment) {
     assert(end_isBlock(block));

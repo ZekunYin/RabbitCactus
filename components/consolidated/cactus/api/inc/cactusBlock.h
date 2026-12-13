@@ -22,6 +22,12 @@
  */
 Block *block_construct(int64_t length, Flower *flower);
 
+Block *block_constructWithName(Name name, int64_t length, Flower *flower);
+
+void block_appendCapsAndSequencesToBuffers(Block *block,
+        Cap ***capsBuf, int64_t *capsCount, int64_t *capsCap,
+        Sequence ***seqsBuf, int64_t *seqsCount, int64_t *seqsCap);
+
 /*
  * Returns string name of the block.
  */

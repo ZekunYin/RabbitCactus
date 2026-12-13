@@ -69,7 +69,69 @@ static int64_t getChainLength(stCactusEdgeEnd *cactusEdgeEnd) {
     return length;
 }
 
+typedef struct _blockPtrBuf {
+    stPinchBlock **items;
+    int64_t len, cap;
+} BlockPtrBuf;
+
+static void addBlockToBuf(stPinchBlock *block, void *extraArg) {
+    if (!isThreadEnd(block)) {
+        BlockPtrBuf *b = (BlockPtrBuf *)extraArg;
+        if (b->len == b->cap) {
+            b->cap = b->cap == 0 ? 256 : b->cap * 2;
+            b->items = st_realloc(b->items, (size_t)b->cap * sizeof(stPinchBlock *));
+        }
+        b->items[b->len++] = block;
+    }
+}
+
 static stList *stCaf_getBlocksInChainsLessThanGivenLength(stCactusGraph *cactusGraph, int64_t minimumChainLength) {
+    const int64_t nNodes = stCactusGraph_getNodeNumber(cactusGraph);
+#if defined(_OPENMP)
+    if (nNodes >= 256 && omp_get_max_threads() > 1 && !omp_in_parallel()) {
+        stCactusNode **nodes = st_malloc((size_t)nNodes * sizeof(stCactusNode *));
+        stCactusGraphNodeIt *nodeIt = stCactusGraphNodeIterator_construct(cactusGraph);
+        int64_t idx = 0;
+        stCactusNode *cn;
+        while ((cn = stCactusGraphNodeIterator_getNext(nodeIt)) != NULL) {
+            nodes[idx++] = cn;
+        }
+        stCactusGraphNodeIterator_destruct(nodeIt);
+        assert(idx == nNodes);
+
+        const int nWorkers = omp_get_max_threads();
+        BlockPtrBuf *bufs = st_calloc((size_t)nWorkers, sizeof(BlockPtrBuf));
+        #pragma omp parallel num_threads(nWorkers)
+        {
+            int tid = omp_get_thread_num();
+            BlockPtrBuf *myBuf = &bufs[tid];
+            #pragma omp for schedule(dynamic, 1024)
+            for (int64_t ni = 0; ni < nNodes; ni++) {
+                stCactusNodeEdgeEndIt it = stCactusNode_getEdgeEndIt(nodes[ni]);
+                stCactusEdgeEnd *ee;
+                while ((ee = stCactusNodeEdgeEndIt_getNext(&it)) != NULL) {
+                    if (stCactusEdgeEnd_isChainEnd(ee) && stCactusEdgeEnd_getLinkOrientation(ee)) {
+                        if (getChainLength(ee) < minimumChainLength) {
+                            processChain(ee, addBlockToBuf, myBuf, 0);
+                        }
+                    }
+                }
+            }
+        }
+        free(nodes);
+        int64_t total = 0;
+        for (int t = 0; t < nWorkers; t++) total += bufs[t].len;
+        stList *blocksToDelete = stList_constructWithCapacity(total > 0 ? total : 1, (void(*)(void *)) stPinchBlock_destruct);
+        for (int t = 0; t < nWorkers; t++) {
+            for (int64_t k = 0; k < bufs[t].len; k++) {
+                stList_append(blocksToDelete, bufs[t].items[k]);
+            }
+            free(bufs[t].items);
+        }
+        free(bufs);
+        return blocksToDelete;
+    }
+#endif
     stList *blocksToDelete = stList_construct3(0, (void(*)(void *)) stPinchBlock_destruct);
     stCactusGraphNodeIt *nodeIt = stCactusGraphNodeIterator_construct(cactusGraph);
     stCactusNode *cactusNode;
@@ -89,30 +151,34 @@ static stList *stCaf_getBlocksInChainsLessThanGivenLength(stCactusGraph *cactusG
 }
 
 static void trimAlignments(stPinchThreadSet *threadSet, int64_t blockEndTrim) {
-    stPinchThreadSetBlockIt blockIt = stPinchThreadSet_getBlockIt(threadSet);
-    stPinchBlock *block = stPinchThreadSetBlockIt_getNext(&blockIt);
-    while (block != NULL) {
-        stPinchBlock *block2 = stPinchThreadSetBlockIt_getNext(&blockIt);
-        if (!isThreadEnd(block)) {
-            stPinchBlock_trim(block, blockEndTrim);
-        }
-        block = block2;
-    }
+    stPinchThreadSet_trimNonEndBlocksInPlace(threadSet, blockEndTrim);
 }
 
 static void filterAlignments(stPinchThreadSet *threadSet, bool(*blockFilterFn)(stPinchBlock *, void *extraArg),
                              void *extraArg) {
     int64_t cap = 256, nBlocks = 0;
-    stPinchBlock **blocks = st_malloc((size_t)cap * sizeof(stPinchBlock *));
-    stPinchThreadSetBlockIt blockIt = stPinchThreadSet_getBlockIt(threadSet);
-    stPinchBlock *block;
-    while ((block = stPinchThreadSetBlockIt_getNext(&blockIt)) != NULL) {
-        if (!isThreadEnd(block)) {
-            if (nBlocks == cap) {
-                cap *= 2;
-                blocks = st_realloc(blocks, (size_t)cap * sizeof(stPinchBlock *));
+    stPinchBlock **blocks = NULL;
+    if (stPinchThreadSet_endsAttachedAndCurrent(threadSet)) {
+        int64_t nRecs = stPinchThreadSet_getAttachedRecordCount(threadSet);
+        blocks = st_malloc((size_t)(nRecs > 0 ? nRecs : 1) * sizeof(stPinchBlock *));
+        for (int64_t i = 0; i < nRecs; i++) {
+            stPinchBlock *block = stPinchThreadSet_getAttachedRecordBlock(threadSet, i);
+            if (block != NULL && !isThreadEnd(block)) {
+                blocks[nBlocks++] = block;
             }
-            blocks[nBlocks++] = block;
+        }
+    } else {
+        blocks = st_malloc((size_t)cap * sizeof(stPinchBlock *));
+        stPinchThreadSetBlockIt blockIt = stPinchThreadSet_getBlockIt(threadSet);
+        stPinchBlock *block;
+        while ((block = stPinchThreadSetBlockIt_getNext(&blockIt)) != NULL) {
+            if (!isThreadEnd(block)) {
+                if (nBlocks == cap) {
+                    cap *= 2;
+                    blocks = st_realloc(blocks, (size_t)cap * sizeof(stPinchBlock *));
+                }
+                blocks[nBlocks++] = block;
+            }
         }
     }
     if (nBlocks > 0) {
@@ -125,10 +191,14 @@ static void filterAlignments(stPinchThreadSet *threadSet, bool(*blockFilterFn)(s
                 killMask[bi] = 1;
             }
         }
+        int64_t nKilled = 0;
         for (int64_t bi = 0; bi < nBlocks; bi++) {
             if (killMask[bi]) {
-                stPinchBlock_destruct(blocks[bi]);
+                blocks[nKilled++] = blocks[bi];
             }
+        }
+        if (nKilled > 0) {
+            stPinchThreadSet_destroyBlocksJoiningRunsParallel(threadSet, blocks, nKilled);
         }
         free(killMask);
     }
@@ -182,8 +252,14 @@ int64_t stCaf_melt(Flower *flower, stPinchThreadSet *threadSet, bool blockFilter
     }
     //Now heal up the trivial boundaries
     stCaf_joinTrivialBoundaries(threadSet);
-    st_logDebug("caf-timing: melt minChain=%" PRIi64 " trim %.3fs filter %.3fs graph %.3fs scan %.3fs delete %.3fs join %.3fs destroyed %" PRIi64 "\n",
-               minimumChainLength, trimTime, filterTime, graphTime, scanTime, deleteTime, stCaf_now() - t, blocksDestroyed);
+    double joinTime = stCaf_now() - t;
+    if (getenv("RC_CONS_TIMING") != NULL) {
+        st_logInfo("caf-timing: melt minChain=%" PRIi64 " trim %.3fs filter %.3fs graph %.3fs scan %.3fs delete %.3fs join %.3fs destroyed %" PRIi64 "\n",
+                   minimumChainLength, trimTime, filterTime, graphTime, scanTime, deleteTime, joinTime, blocksDestroyed);
+    } else {
+        st_logDebug("caf-timing: melt minChain=%" PRIi64 " trim %.3fs filter %.3fs graph %.3fs scan %.3fs delete %.3fs join %.3fs destroyed %" PRIi64 "\n",
+                    minimumChainLength, trimTime, filterTime, graphTime, scanTime, deleteTime, joinTime, blocksDestroyed);
+    }
     return blocksDestroyed;
 }
 
@@ -247,61 +323,13 @@ static void destroyOneBlockJoiningRuns(stPinchBlock *block) {
 
 static void destroyBlocksJoiningRuns(stPinchThreadSet *threadSet, stList *blocksToDelete) {
     const int64_t nBlocks = stList_length(blocksToDelete);
-#if defined(_OPENMP)
-    const int64_t nThreads = stPinchThreadSet_getSize(threadSet);
-    if (nBlocks >= 64 && nThreads >= 2 && omp_get_max_threads() > 1) {
-        const int64_t *parent = stPinchThreadSet_getThreadComponentParent(threadSet);
-        int64_t *rootToComp = st_malloc((size_t)nThreads * sizeof(int64_t));
-        for (int64_t i = 0; i < nThreads; i++) rootToComp[i] = -1;
-        int64_t nComps = 0;
-        int64_t *blockComp = st_malloc((size_t)nBlocks * sizeof(int64_t));
-        int64_t *compSizes = st_calloc((size_t)nThreads, sizeof(int64_t));
+    if (nBlocks > 0) {
+        stPinchBlock **arr = st_malloc((size_t)nBlocks * sizeof(stPinchBlock *));
         for (int64_t i = 0; i < nBlocks; i++) {
-            stPinchBlock *blk = stList_get(blocksToDelete, i);
-            int64_t ti = stPinchThread_getIndex(stPinchSegment_getThread(stPinchBlock_getFirst(blk)));
-            int64_t r = stPinchThreadSet_findThreadComponentRoot(parent, ti);
-            if (rootToComp[r] < 0) rootToComp[r] = nComps++;
-            int64_t c = rootToComp[r];
-            blockComp[i] = c;
-            compSizes[c]++;
+            arr[i] = stList_get(blocksToDelete, i);
         }
-        if (nComps >= 2) {
-            int64_t *compOffsets = st_malloc((size_t)(nComps + 1) * sizeof(int64_t));
-            int64_t pos = 0;
-            for (int64_t c = 0; c < nComps; c++) {
-                compOffsets[c] = pos;
-                pos += compSizes[c];
-                compSizes[c] = compOffsets[c];
-            }
-            compOffsets[nComps] = pos;
-            stPinchBlock **compBlocks = st_malloc((size_t)nBlocks * sizeof(stPinchBlock *));
-            for (int64_t i = 0; i < nBlocks; i++) {
-                compBlocks[compSizes[blockComp[i]]++] = stList_get(blocksToDelete, i);
-            }
-            stPinchThreadSet_setSuppressGlobalInvalidation(threadSet, 1);
-            #pragma omp parallel for schedule(dynamic, 1)
-            for (int64_t c = 0; c < nComps; c++) {
-                for (int64_t k = compOffsets[c]; k < compOffsets[c + 1]; k++) {
-                    destroyOneBlockJoiningRuns(compBlocks[k]);
-                }
-            }
-            stPinchThreadSet_setSuppressGlobalInvalidation(threadSet, 0);
-            free(compOffsets);
-            free(compBlocks);
-            free(rootToComp);
-            free(blockComp);
-            free(compSizes);
-            stList_setDestructor(blocksToDelete, NULL); //the blocks are gone
-            return;
-        }
-        free(rootToComp);
-        free(blockComp);
-        free(compSizes);
-    }
-#endif
-    (void)threadSet;
-    for (int64_t i = 0; i < nBlocks; i++) {
-        destroyOneBlockJoiningRuns(stList_get(blocksToDelete, i));
+        stPinchThreadSet_destroyBlocksJoiningRunsParallel(threadSet, arr, nBlocks);
+        free(arr);
     }
     stList_setDestructor(blocksToDelete, NULL); //the blocks are gone
 }
@@ -425,115 +453,235 @@ static bool isTelomere(stPinchEnd *end, stPinchComponent *deadEndComponent) {
     return atEndOfThread || inDeadEndComponent;
 }
 
-static bool endSetContainsTelomere(stSet *endSet, stPinchComponent *deadEndComponent) {
-    stSetIterator *it = stSet_getIterator(endSet);
-    bool containsTelomere = false;
-    stPinchEnd *end;
-    while ((end = stSet_getNext(it)) != NULL) {
-        if (isTelomere(end, deadEndComponent)) {
-            containsTelomere = true;
-            break;
+static int cmp_int64_asc(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+static int64_t sortAndDedupInt64(int64_t *arr, int64_t n) {
+    if (n <= 1) return n;
+    if (n <= 32) {
+        for (int64_t i = 1; i < n; i++) {
+            int64_t v = arr[i];
+            int64_t j = i;
+            while (j > 0 && arr[j - 1] > v) {
+                arr[j] = arr[j - 1];
+                j--;
+            }
+            arr[j] = v;
         }
+    } else {
+        qsort(arr, (size_t)n, sizeof(int64_t), cmp_int64_asc);
     }
-    stSet_destructIterator(it);
-    return containsTelomere;
+    int64_t w = 1;
+    for (int64_t i = 1; i < n; i++) {
+        if (arr[i] != arr[w - 1]) arr[w++] = arr[i];
+    }
+    return w;
 }
 
 static bool endsDoNotHaveSameThreadComposition(stPinchEnd *end1, stPinchEnd *end2) {
-    if (stPinchBlock_getDegree(end1->block) != stPinchBlock_getDegree(end2->block)) {
+    int64_t deg1 = (int64_t)stPinchBlock_getDegree(end1->block);
+    int64_t deg2 = (int64_t)stPinchBlock_getDegree(end2->block);
+    if (deg1 != deg2) {
         return true;
     }
+    int64_t s1[64], s2[64];
+    int64_t *t1 = deg1 <= 64 ? s1 : st_malloc((size_t)deg1 * sizeof(int64_t));
+    int64_t *t2 = deg2 <= 64 ? s2 : st_malloc((size_t)deg2 * sizeof(int64_t));
+    int64_t n1 = 0, n2 = 0;
     stPinchBlockIt it1 = stPinchBlock_getSegmentIterator(end1->block);
-    stSet *threads1 = stSet_construct();
     stPinchSegment *segment;
     while ((segment = stPinchBlockIt_getNext(&it1)) != NULL) {
-        stSet_insert(threads1, stPinchSegment_getThread(segment));
+        t1[n1++] = stPinchThread_getIndex(stPinchSegment_getThread(segment));
     }
-
-    stSet *threads2 = stSet_construct();
     stPinchBlockIt it2 = stPinchBlock_getSegmentIterator(end2->block);
     while ((segment = stPinchBlockIt_getNext(&it2)) != NULL) {
-        stSet_insert(threads2, stPinchSegment_getThread(segment));
+        t2[n2++] = stPinchThread_getIndex(stPinchSegment_getThread(segment));
     }
-
-    bool sameThreadComposition = true;
-    stSet *intersection = stSet_getIntersection(threads1, threads2);
-    if (stSet_size(intersection) != stSet_size(threads1) || stSet_size(intersection) != stSet_size(threads2)) {
-        sameThreadComposition = false;
+    int64_t u1 = sortAndDedupInt64(t1, n1);
+    int64_t u2 = sortAndDedupInt64(t2, n2);
+    bool diff = (u1 != u2);
+    if (!diff) {
+        for (int64_t i = 0; i < u1; i++) {
+            if (t1[i] != t2[i]) {
+                diff = true;
+                break;
+            }
+        }
     }
-
-    stSet_destruct(threads1);
-    stSet_destruct(threads2);
-    stSet_destruct(intersection);
-    return !sameThreadComposition;
+    if (t1 != s1) free(t1);
+    if (t2 != s2) free(t2);
+    return diff;
 }
 
-static bool chainConnectsToTelomere(stCactusEdgeEnd *chainEnd, stPinchComponent *deadEndComponent) {
+typedef struct _connectedEndsFlat {
+    stPinchEnd *stackBuf[64];
+    stPinchEnd **items;
+    int64_t count;
+} ConnectedEndsFlat;
+
+static int cmp_ptr_asc(const void *a, const void *b) {
+    uintptr_t x = (uintptr_t)(*(void * const *)a);
+    uintptr_t y = (uintptr_t)(*(void * const *)b);
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+static void getConnectedPinchEndsFlat(stPinchThreadSet *threadSet, stPinchEnd *end, ConnectedEndsFlat *out) {
+    end = stPinchEnd_getCanonical(end);
+    const uint32_t *targets = NULL;
+    int64_t len = 0;
+    if (threadSet != NULL && stPinchThreadSet_getEndCSRSlice(threadSet, end, &targets, &len)) {
+        out->items = len <= 64 ? out->stackBuf : st_malloc((size_t)len * sizeof(stPinchEnd *));
+        int64_t n = 0;
+        for (int64_t i = 0; i < len; i++) {
+            if (targets[i] != ST_PINCH_CSR_NONE) {
+                out->items[n++] = stPinchThreadSet_getEndById(threadSet, targets[i]);
+            }
+        }
+        if (n > 1) {
+            if (n <= 32) {
+                for (int64_t i = 1; i < n; i++) {
+                    stPinchEnd *v = out->items[i];
+                    int64_t j = i;
+                    while (j > 0 && (uintptr_t)out->items[j - 1] > (uintptr_t)v) {
+                        out->items[j] = out->items[j - 1];
+                        j--;
+                    }
+                    out->items[j] = v;
+                }
+            } else {
+                qsort(out->items, (size_t)n, sizeof(stPinchEnd *), cmp_ptr_asc);
+            }
+            int64_t w = 1;
+            for (int64_t i = 1; i < n; i++) {
+                if (out->items[i] != out->items[w - 1]) {
+                    out->items[w++] = out->items[i];
+                }
+            }
+            n = w;
+        }
+        out->count = n;
+        return;
+    }
+
+    int64_t deg = (int64_t)stPinchBlock_getDegree(end->block);
+    out->items = deg <= 64 ? out->stackBuf : st_malloc((size_t)(deg > 0 ? deg : 1) * sizeof(stPinchEnd *));
+    int64_t n = 0;
+    stPinchBlockIt blockIt = stPinchBlock_getSegmentIterator(end->block);
+    stPinchSegment *segment;
+    while ((segment = stPinchBlockIt_getNext(&blockIt)) != NULL) {
+        bool _5PrimeTraversal = stPinchEnd_traverse5Prime(end->orientation, segment);
+        while (1) {
+            segment = _5PrimeTraversal ? stPinchSegment_get5Prime(segment) : stPinchSegment_get3Prime(segment);
+            if (segment == NULL) break;
+            stPinchBlock *block = stPinchSegment_getBlock(segment);
+            if (block != NULL) {
+                stPinchEnd *end2 = stPinchBlock_getEnd(block, stPinchEnd_endOrientation(_5PrimeTraversal, segment));
+                assert(end2 != NULL);
+                out->items[n++] = end2;
+                break;
+            }
+        }
+    }
+    if (n > 1) {
+        if (n <= 32) {
+            for (int64_t i = 1; i < n; i++) {
+                stPinchEnd *v = out->items[i];
+                int64_t j = i;
+                while (j > 0 && (uintptr_t)out->items[j - 1] > (uintptr_t)v) {
+                    out->items[j] = out->items[j - 1];
+                    j--;
+                }
+                out->items[j] = v;
+            }
+        } else {
+            qsort(out->items, (size_t)n, sizeof(stPinchEnd *), cmp_ptr_asc);
+        }
+        int64_t w = 1;
+        for (int64_t i = 1; i < n; i++) {
+            if (out->items[i] != out->items[w - 1]) {
+                out->items[w++] = out->items[i];
+            }
+        }
+        n = w;
+    }
+    out->count = n;
+}
+
+static inline void freeConnectedPinchEndsFlat(ConnectedEndsFlat *c) {
+    if (c->items != c->stackBuf) {
+        free(c->items);
+    }
+}
+
+static bool connectedEndsFlatContainsTelomere(const ConnectedEndsFlat *c, stPinchComponent *deadEndComponent) {
+    for (int64_t i = 0; i < c->count; i++) {
+        if (isTelomere(c->items[i], deadEndComponent)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool connectedEndsFlatIntersect(const ConnectedEndsFlat *a, const ConnectedEndsFlat *b) {
+    int64_t i = 0, j = 0;
+    while (i < a->count && j < b->count) {
+        uintptr_t pa = (uintptr_t)a->items[i], pb = (uintptr_t)b->items[j];
+        if (pa == pb) return true;
+        if (pa < pb) i++;
+        else j++;
+    }
+    return false;
+}
+
+static bool connectedEndsFlatContains(const ConnectedEndsFlat *c, const stPinchEnd *target) {
+    const stPinchEnd *canon = stPinchEnd_getCanonical(target);
+    for (int64_t i = 0; i < c->count; i++) {
+        if (c->items[i] == canon) return true;
+    }
+    return false;
+}
+
+static bool chainConnectsToTelomereFlat(stPinchThreadSet *threadSet, stCactusEdgeEnd *chainEnd,
+                                        const ConnectedEndsFlat *c1, const ConnectedEndsFlat *c2,
+                                        stPinchComponent *deadEndComponent) {
+    (void)threadSet;
     stPinchEnd *end1 = stCactusEdgeEnd_getObject(chainEnd);
     stPinchEnd *end2 = stCactusEdgeEnd_getObject(stCactusEdgeEnd_getLink(chainEnd));
 
     if (endsDoNotHaveSameThreadComposition(end1, end2)) {
-        // One or more of the threads ran into a stub end and
-        // appeared/disappeared partway through the chain
         return true;
     }
-
-    stSet *connectedEnds1 = stPinchEnd_getConnectedPinchEnds(end1);
-    stSet *connectedEnds2 = stPinchEnd_getConnectedPinchEnds(end2);
-
-    bool connectedToTelomere = false;
-    if (endSetContainsTelomere(connectedEnds1, deadEndComponent) ||
-        endSetContainsTelomere(connectedEnds2, deadEndComponent)) {
-        // Connected to one or more attached ends or stub ends.
-        connectedToTelomere = true;
-    }
-
-    stSet_destruct(connectedEnds1);
-    stSet_destruct(connectedEnds2);
-    return connectedToTelomere;
+    return connectedEndsFlatContainsTelomere(c1, deadEndComponent) ||
+           connectedEndsFlatContainsTelomere(c2, deadEndComponent);
 }
 
-// Determine whether the chain is recoverable (i.e. will bar phase be
-// expected to pick it back up?).
-static bool chainIsRecoverable(stCactusEdgeEnd *chainEnd, stPinchComponent *deadEndComponent) {
+static bool chainIsRecoverableFlat(stCactusEdgeEnd *chainEnd,
+                                   const ConnectedEndsFlat *c1, const ConnectedEndsFlat *c2,
+                                   stPinchComponent *deadEndComponent) {
     stPinchEnd *end1 = stCactusEdgeEnd_getObject(chainEnd);
     stPinchEnd *end2 = stCactusEdgeEnd_getObject(stCactusEdgeEnd_getLink(chainEnd));
 
-    stSet *connectedEnds1 = stPinchEnd_getConnectedPinchEnds(end1);
-    stSet *connectedEnds2 = stPinchEnd_getConnectedPinchEnds(end2);
-
-    stSet *sharedEnds = stSet_getIntersection(connectedEnds1, connectedEnds2);
-
-    bool recoverable = true;
     if (isTelomere(end1, deadEndComponent) || isTelomere(end2, deadEndComponent)) {
-        // Chain containing only the telomere/stub end
-        recoverable =  false;
-    } else if (stSet_size(sharedEnds) != 0) {
-        // The two ends link to the same end.
-        recoverable = false;
-    } else if (stSet_size(connectedEnds1) != 1 && stSet_size(connectedEnds2) != 1) {
-        // Both ends link to more than one end.
-        recoverable = false;
-    } else if (stSet_search(connectedEnds1, end2)) {
-        // A duplication (link connecting the two child chain ends).
-        assert(stSet_search(connectedEnds2, end1));
-        recoverable = false;
+        return false;
     }
-
-    stSet_destruct(sharedEnds);
-    stSet_destruct(connectedEnds1);
-    stSet_destruct(connectedEnds2);
-    return recoverable;
+    if (connectedEndsFlatIntersect(c1, c2)) {
+        return false;
+    }
+    if (c1->count != 1 && c2->count != 1) {
+        return false;
+    }
+    if (connectedEndsFlatContains(c1, end2)) {
+        assert(connectedEndsFlatContains(c2, end1));
+        return false;
+    }
+    return true;
 }
 
-// Abstracts out getting the only corresponding chain end from a set of pinch ends of size 1.
-static stCactusEdgeEnd *getChainEndFromSingletonSet(stSet *ends) {
-    assert(stSet_size(ends) == 1);
-    stSetIterator *it = stSet_getIterator(ends);
-    stPinchEnd *connectedPinchEnd = stSet_getNext(it);
-    stSet_destructIterator(it);
-
-    stCactusEdgeEnd *chainEnd = stPinchEnd_getData(connectedPinchEnd);
+static stCactusEdgeEnd *getChainEndFromSingletonFlat(const ConnectedEndsFlat *c) {
+    assert(c->count == 1);
+    stCactusEdgeEnd *chainEnd = stPinchEnd_getData(c->items[0]);
     assert(chainEnd != NULL);
     if (!stCactusEdgeEnd_getLinkOrientation(chainEnd)) {
         chainEnd = stCactusEdgeEnd_getLink(chainEnd);
@@ -541,42 +689,25 @@ static stCactusEdgeEnd *getChainEndFromSingletonSet(stSet *ends) {
     return chainEnd;
 }
 
-// Mark down which chain(s) this (recoverable) chain is recoverable given.
-static void markRecoverableAdjacencies(stCactusEdgeEnd *recoverableChainEnd,
-                                       stHash *chainToRecoverableAdjacencies) {
-    stPinchEnd *end1 = stCactusEdgeEnd_getObject(recoverableChainEnd);
-    stPinchEnd *end2 = stCactusEdgeEnd_getObject(stCactusEdgeEnd_getLink(recoverableChainEnd));
-
-    stSet *connectedEnds1 = stPinchEnd_getConnectedPinchEnds(end1);
-    stSet *connectedEnds2 = stPinchEnd_getConnectedPinchEnds(end2);
-
+static void markRecoverableAdjacenciesFlat(stCactusEdgeEnd *recoverableChainEnd,
+                                           const ConnectedEndsFlat *c1, const ConnectedEndsFlat *c2,
+                                           stHash *chainToRecoverableAdjacencies) {
     stList *recoverableAdjacencies = stList_construct();
-    // We can safely assume there are no shared ends since the chain
-    // is known to be recoverable. So all we have to check for is that
-    // there is only one connected end. If so, this chain is
-    // recoverable given the other.
-    if (stSet_size(connectedEnds1) == 1) {
-        stCactusEdgeEnd *connectedChainEnd = getChainEndFromSingletonSet(connectedEnds1);
-        stList_append(recoverableAdjacencies, connectedChainEnd);
+    if (c1->count == 1) {
+        stList_append(recoverableAdjacencies, getChainEndFromSingletonFlat(c1));
     }
-
-    if (stSet_size(connectedEnds2) == 1) {
-        stCactusEdgeEnd *connectedChainEnd = getChainEndFromSingletonSet(connectedEnds2);
-        stList_append(recoverableAdjacencies, connectedChainEnd);
+    if (c2->count == 1) {
+        stList_append(recoverableAdjacencies, getChainEndFromSingletonFlat(c2));
     }
-
     stHash_insert(chainToRecoverableAdjacencies, recoverableChainEnd, recoverableAdjacencies);
-
-    stSet_destruct(connectedEnds1);
-    stSet_destruct(connectedEnds2);
 }
 
 /*
  * Record on each pinch end (in its data slot) the canonical chain end for its chain.
  */
 
-static void setPinchEndToChainEnd(stCactusGraph *cactusGraph, stPinchThreadSet *threadSet) {
-    if (threadSet != NULL) {
+static void setPinchEndToChainEnd(stCactusGraph *cactusGraph, stPinchThreadSet *threadSet, bool clearEndDataFirst) {
+    if (clearEndDataFirst && threadSet != NULL) {
         stPinchThreadSet_clearEndData(threadSet); //the slots held the cactus nodes while the graph was built
     }
     stCactusGraphNodeIt *nodeIt = stCactusGraphNodeIterator_construct(cactusGraph);
@@ -586,9 +717,6 @@ static void setPinchEndToChainEnd(stCactusGraph *cactusGraph, stPinchThreadSet *
         stCactusEdgeEnd *cactusEdgeEnd;
         while ((cactusEdgeEnd = stCactusNodeEdgeEndIt_getNext(&cactusEdgeEndIt)) != NULL) {
             if (stCactusEdgeEnd_isChainEnd(cactusEdgeEnd) && stCactusEdgeEnd_getLinkOrientation(cactusEdgeEnd)) {
-                // This is the canonical end for an unvisited chain. We
-                // iterate over all the ends in the chain, mapping them to
-                // this canonical end.
                 stCactusEdgeEnd *chainEnd = cactusEdgeEnd;
                 stCactusEdgeEnd *curEnd = cactusEdgeEnd;
                 do {
@@ -609,7 +737,11 @@ static void setPinchEndToChainEnd(stCactusGraph *cactusGraph, stPinchThreadSet *
 // For a given cactus node, recurse through all nodes below it and
 // find recoverable chains below them. Then find recoverable chains
 // below the current node given its parent chain.
-static void getRecoverableChains_R(stCactusNode *cactusNode, stCactusEdgeEnd *parentChain, stPinchComponent *deadEndComponent, Flower *flower, bool (*recoverabilityFilter)(stCactusEdgeEnd *, Flower *), stSet *recoverableChains, stList *telomereAdjacentChains, stHash *chainToRecoverableAdjacencies) {
+static void getRecoverableChains_R(stPinchThreadSet *threadSet, stCactusNode *cactusNode, stCactusEdgeEnd *parentChain,
+                                   stPinchComponent *deadEndComponent, Flower *flower,
+                                   bool (*recoverabilityFilter)(stCactusEdgeEnd *, Flower *),
+                                   stSet *recoverableChains, stList *telomereAdjacentChains,
+                                   stHash *chainToRecoverableAdjacencies) {
     while(1) {
         stCactusNodeEdgeEndIt cactusEdgeEndIt = stCactusNode_getEdgeEndIt(cactusNode);
         stCactusEdgeEnd *cactusEdgeEnd;
@@ -619,9 +751,9 @@ static void getRecoverableChains_R(stCactusNode *cactusNode, stCactusEdgeEnd *pa
                      && cactusEdgeEnd != stCactusEdgeEnd_getLink(parentChain)))
                 && stCactusEdgeEnd_getLinkOrientation(cactusEdgeEnd)
                 && stCactusEdgeEnd_getOtherNode(cactusEdgeEnd) != cactusNode) {
-                // Found a new chain below this node.
                 assert(stCactusEdgeEnd_isChainEnd(cactusEdgeEnd));
-                getRecoverableChains_R(stCactusEdgeEnd_getOtherNode(cactusEdgeEnd),
+                getRecoverableChains_R(threadSet,
+                                       stCactusEdgeEnd_getOtherNode(cactusEdgeEnd),
                                        stCactusEdgeEnd_getOtherEdgeEnd(cactusEdgeEnd),
                                        deadEndComponent,
                                        flower,
@@ -635,13 +767,21 @@ static void getRecoverableChains_R(stCactusNode *cactusNode, stCactusEdgeEnd *pa
         cactusEdgeEndIt = stCactusNode_getEdgeEndIt(cactusNode);
         while ((cactusEdgeEnd = stCactusNodeEdgeEndIt_getNext(&cactusEdgeEndIt)) != NULL) {
             if (stCactusEdgeEnd_isChainEnd(cactusEdgeEnd) && stCactusEdgeEnd_getLinkOrientation(cactusEdgeEnd)) {
-                if ((recoverabilityFilter == NULL || recoverabilityFilter(cactusEdgeEnd, flower)) &&
-                    chainIsRecoverable(cactusEdgeEnd, deadEndComponent)) {
-                    stSet_insert(recoverableChains, cactusEdgeEnd);
-                    markRecoverableAdjacencies(cactusEdgeEnd, chainToRecoverableAdjacencies);
-                    if (chainConnectsToTelomere(cactusEdgeEnd, deadEndComponent)) {
-                        stList_append(telomereAdjacentChains, cactusEdgeEnd);
+                if (recoverabilityFilter == NULL || recoverabilityFilter(cactusEdgeEnd, flower)) {
+                    stPinchEnd *end1 = stCactusEdgeEnd_getObject(cactusEdgeEnd);
+                    stPinchEnd *end2 = stCactusEdgeEnd_getObject(stCactusEdgeEnd_getLink(cactusEdgeEnd));
+                    ConnectedEndsFlat c1, c2;
+                    getConnectedPinchEndsFlat(threadSet, end1, &c1);
+                    getConnectedPinchEndsFlat(threadSet, end2, &c2);
+                    if (chainIsRecoverableFlat(cactusEdgeEnd, &c1, &c2, deadEndComponent)) {
+                        stSet_insert(recoverableChains, cactusEdgeEnd);
+                        markRecoverableAdjacenciesFlat(cactusEdgeEnd, &c1, &c2, chainToRecoverableAdjacencies);
+                        if (chainConnectsToTelomereFlat(threadSet, cactusEdgeEnd, &c1, &c2, deadEndComponent)) {
+                            stList_append(telomereAdjacentChains, cactusEdgeEnd);
+                        }
                     }
+                    freeConnectedPinchEndsFlat(&c1);
+                    freeConnectedPinchEndsFlat(&c2);
                 }
             }
         }
@@ -649,25 +789,27 @@ static void getRecoverableChains_R(stCactusNode *cactusNode, stCactusEdgeEnd *pa
         if (parentChain == NULL) { // If we're not traversing a chain, we're done
             break;
         }
-        // Visit the next node on this chain (unless it's where we started).
         stCactusEdgeEnd *nextEdgeEnd = stCactusEdgeEnd_getOtherEdgeEnd(stCactusEdgeEnd_getLink(parentChain));
         if (stCactusEdgeEnd_isChainEnd(nextEdgeEnd)) { // If at the end, stop
             break;
         }
-        // Now get the next link in the chain
         assert(cactusNode != stCactusEdgeEnd_getNode(nextEdgeEnd));
         cactusNode = stCactusEdgeEnd_getNode(nextEdgeEnd);
         parentChain = nextEdgeEnd;
     }
 }
 
-static stList *getRecoverableChains(stCactusGraph *cactusGraph, stCactusNode *startCactusNode, stPinchComponent *deadEndComponent, Flower *flower, bool (*recoverabilityFilter)(stCactusEdgeEnd *, Flower *), stPinchThreadSet *threadSet) {
-    setPinchEndToChainEnd(cactusGraph, threadSet);
+static stList *getRecoverableChains(stCactusGraph *cactusGraph, stCactusNode *startCactusNode,
+                                    stPinchComponent *deadEndComponent, Flower *flower,
+                                    bool (*recoverabilityFilter)(stCactusEdgeEnd *, Flower *),
+                                    stPinchThreadSet *threadSet, bool clearEndDataFirst) {
+    setPinchEndToChainEnd(cactusGraph, threadSet, clearEndDataFirst);
 
     stSet *recoverableChainSet = stSet_construct();
     stList *telomereAdjacentChains = stList_construct();
     stHash *chainToRecoverableAdjacencies = stHash_construct2(NULL, (void (*)(void *)) stList_destruct);
-    getRecoverableChains_R(startCactusNode, NULL, deadEndComponent, flower, recoverabilityFilter, recoverableChainSet, telomereAdjacentChains, chainToRecoverableAdjacencies);
+    getRecoverableChains_R(threadSet, startCactusNode, NULL, deadEndComponent, flower, recoverabilityFilter,
+                           recoverableChainSet, telomereAdjacentChains, chainToRecoverableAdjacencies);
 
     // Remove anchors that are connected to telomeres and are not
     // transitively connected to an unrecoverable chain. This ensures
@@ -764,7 +906,7 @@ int64_t stCaf_meltRecoverableChains(Flower *flower, stPinchThreadSet *threadSet,
 #endif
             for (int64_t tc = 0; tc < cg->nComps; tc++) {
                 stList *rc = getRecoverableChains(cg->graphs[tc], cg->startNodes[tc], &cg->deadEnds[tc],
-                                                  flower, recoverabilityFilter, NULL);
+                                                  flower, recoverabilityFilter, threadSet, false);
                 stList *del = stList_construct();
                 for (int64_t i = 0; i < stList_length(rc); i++) {
                     stCactusEdgeEnd *chainEnd = stList_get(rc, i);
@@ -781,7 +923,7 @@ int64_t stCaf_meltRecoverableChains(Flower *flower, stPinchThreadSet *threadSet,
             }
             free(perCompBlocks);
         } else {
-            stList *recoverableChains = getRecoverableChains(cactusGraph, startCactusNode, deadEndComponent, flower, recoverabilityFilter, threadSet);
+            stList *recoverableChains = getRecoverableChains(cactusGraph, startCactusNode, deadEndComponent, flower, recoverabilityFilter, threadSet, true);
             for (int64_t i = 0; i < stList_length(recoverableChains); i++) {
                 stCactusEdgeEnd *chainEnd = stList_get(recoverableChains, i);
                 if (getChainLength(chainEnd) <= maxRecoverableChainLength) {

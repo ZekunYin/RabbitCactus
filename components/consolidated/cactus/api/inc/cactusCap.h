@@ -43,6 +43,8 @@ Cap *cap_copyConstruct(End *end, Cap *cap);
  */
 Cap *cap_copyConstruct2(End *end, Cap *cap, bool setFlower);
 
+Cap *cap_copyConstructDeferredFast(End *end, Cap *cap, Sequence **outSeq);
+
 /*
  * Returns the instance's name.
  */

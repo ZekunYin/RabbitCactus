@@ -700,6 +700,101 @@ void flower_removeGroup(Flower *flower, Group *group) {
     removeFromFlower(flower->groups, group);
 }
 
+Cap *flower_getCapAt(Flower *flower, int64_t index) {
+    assert(flower->caps2 == NULL);
+    return stList_get(flower->caps, index);
+}
+
+static int sort_caps_ptr(const void *a, const void *b) {
+    return cactusMisc_nameCompare(cap_getName(*(Cap * const *)a), cap_getName(*(Cap * const *)b));
+}
+
+static int sort_seqs_ptr(const void *a, const void *b) {
+    return cactusMisc_nameCompare(sequence_getName(*(Sequence * const *)a), sequence_getName(*(Sequence * const *)b));
+}
+
+void flower_finalizeDeferredCapsAndSequences(Flower *flower,
+        Cap **extraCaps, int64_t extraCapCount,
+        Sequence **extraSeqs, int64_t extraSeqCount) {
+    assert(flower->caps2 == NULL);
+    if (extraCapCount > 0) {
+        const int64_t existingCaps = stList_length(flower->caps);
+        if (existingCaps == 0) {
+            if (extraCapCount <= 32) {
+                for (int64_t i = 1; i < extraCapCount; i++) {
+                    Cap *v = extraCaps[i];
+                    Name vn = cap_getName(v);
+                    int64_t j = i;
+                    while (j > 0 && cap_getName(extraCaps[j - 1]) > vn) {
+                        extraCaps[j] = extraCaps[j - 1];
+                        j--;
+                    }
+                    extraCaps[j] = v;
+                }
+            } else {
+                qsort(extraCaps, (size_t)extraCapCount, sizeof(Cap *), sort_caps_ptr);
+            }
+            stList_destruct(flower->caps);
+            flower->caps = stList_constructWithCapacity(extraCapCount, NULL);
+            for (int64_t i = 0; i < extraCapCount; i++) {
+                stList_append(flower->caps, extraCaps[i]);
+            }
+        } else {
+            for (int64_t i = 0; i < extraCapCount; i++) {
+                stList_append(flower->caps, extraCaps[i]);
+            }
+            stList_sort(flower->caps, sort_caps);
+        }
+    }
+    if (extraSeqCount > 0) {
+        const int64_t existingSeqs = stList_length(flower->sequences);
+        if (existingSeqs == 0) {
+            if (extraSeqCount <= 32) {
+                for (int64_t i = 1; i < extraSeqCount; i++) {
+                    Sequence *v = extraSeqs[i];
+                    Name vn = sequence_getName(v);
+                    int64_t j = i;
+                    while (j > 0 && sequence_getName(extraSeqs[j - 1]) > vn) {
+                        extraSeqs[j] = extraSeqs[j - 1];
+                        j--;
+                    }
+                    extraSeqs[j] = v;
+                }
+            } else {
+                qsort(extraSeqs, (size_t)extraSeqCount, sizeof(Sequence *), sort_seqs_ptr);
+            }
+            int64_t uniq = 1;
+            for (int64_t i = 1; i < extraSeqCount; i++) {
+                if (sequence_getName(extraSeqs[i]) != sequence_getName(extraSeqs[uniq - 1])) {
+                    extraSeqs[uniq++] = extraSeqs[i];
+                }
+            }
+            stList_destruct(flower->sequences);
+            flower->sequences = stList_constructWithCapacity(uniq, NULL);
+            for (int64_t i = 0; i < uniq; i++) {
+                stList_append(flower->sequences, extraSeqs[i]);
+            }
+        } else {
+            for (int64_t i = 0; i < extraSeqCount; i++) {
+                stList_append(flower->sequences, extraSeqs[i]);
+            }
+            stList_sort(flower->sequences, flower_constructSequencesP);
+            int64_t total = stList_length(flower->sequences);
+            int64_t uniq = 1;
+            for (int64_t i = 1; i < total; i++) {
+                Sequence *cur = stList_get(flower->sequences, i);
+                Sequence *prev = stList_get(flower->sequences, uniq - 1);
+                if (sequence_getName(cur) != sequence_getName(prev)) {
+                    stList_set(flower->sequences, uniq++, cur);
+                }
+            }
+            if (uniq < total) {
+                stList_removeInterval(flower->sequences, uniq, total - uniq);
+            }
+        }
+    }
+}
+
 void flower_setParentGroup(Flower *flower, Group *group) {
     flower->parentGroup = group;
     flower->parentFlowerName = group != NULL ? flower_getName(group_getFlower(group)) : NULL_NAME;

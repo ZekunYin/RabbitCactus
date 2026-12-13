@@ -182,6 +182,8 @@ void stPinchThreadSet_detachEnds(stPinchThreadSet *threadSet);
 
 bool stPinchThreadSet_endsAttached(stPinchThreadSet *threadSet);
 
+bool stPinchThreadSet_endsAttachedAndCurrent(stPinchThreadSet *threadSet);
+
 /*
  * Lists every block's segments by thread name and then start, and turns the block round if need be so that the first
  * of them is in the block's orientation. Which segment a block lists first, and which way round it is, otherwise come
@@ -280,6 +282,30 @@ const int64_t *stPinchThreadSet_getThreadComponentParent(stPinchThreadSet *threa
 int64_t stPinchThreadSet_findThreadComponentRoot(const int64_t *parent, int64_t idx);
 
 void stPinchThreadSet_setSuppressGlobalInvalidation(stPinchThreadSet *threadSet, bool suppress);
+
+void stPinchThreadSet_setSuppressGlobalInvalidation2(stPinchThreadSet *threadSet, bool suppress, bool bumpBlockOrder);
+
+/*
+ * Direct read-only access to the cached flat CSR block-end adjacency list built by
+ * stPinchThreadSet_getFlatAdjacencyComponents. Valid while ends remain attached and no
+ * block/segment mutation has occurred since the last flat adjacency search.
+ */
+#define ST_PINCH_CSR_NONE UINT32_MAX
+
+bool stPinchThreadSet_getEndCSRSlice(stPinchThreadSet *threadSet, const stPinchEnd *end,
+                                     const uint32_t **targetsOut, int64_t *lenOut);
+
+stPinchEnd *stPinchThreadSet_getEndById(stPinchThreadSet *threadSet, uint32_t endId);
+
+int64_t stPinchThreadSet_getAttachedRecordCount(stPinchThreadSet *threadSet);
+
+stPinchBlock *stPinchThreadSet_getAttachedRecordBlock(stPinchThreadSet *threadSet, int64_t recordIdx);
+
+void stPinchThreadSet_dropAdjacencyCSR(stPinchThreadSet *threadSet);
+
+void stPinchThreadSet_trimNonEndBlocksInPlace(stPinchThreadSet *threadSet, int64_t blockEndTrim);
+
+void stPinchThreadSet_destroyBlocksJoiningRunsParallel(stPinchThreadSet *threadSet, stPinchBlock **blocks, int64_t nBlocks);
 
 /*
  * Get a random set of randomly named threads that share no homology.

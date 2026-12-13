@@ -351,8 +351,70 @@ static bool stCaf_breakAtTooGreatEnoughMedianSeparation(stCactusEdgeEnd *cactusE
     MedianBreakArgs *args = extraArg;
     int64_t maximumMedianSpacingBetweenLinkedEnds = args->maximumMedianSpacingBetweenLinkedEnds;
     assert(maximumMedianSpacingBetweenLinkedEnds >= 0 && maximumMedianSpacingBetweenLinkedEnds < INT64_MAX);
-    int64_t median = stPinchEnd_getMedianSubSequenceLengthConnectingEnds2(stCactusEdgeEnd_getObject(cactusEdgeEnd), stCactusEdgeEnd_getObject(stCactusEdgeEnd_getLink(cactusEdgeEnd)), args->cache);
-    return median >= 0 && median > maximumMedianSpacingBetweenLinkedEnds;
+    stPinchEnd *end = stCactusEdgeEnd_getObject(cactusEdgeEnd);
+    stPinchEnd *otherEnd = stCactusEdgeEnd_getObject(stCactusEdgeEnd_getLink(cactusEdgeEnd));
+    stPinchBlock *otherBlock = stPinchEnd_getBlock(otherEnd);
+    assert(((uintptr_t) otherBlock & (uintptr_t) 7) == 0);
+    uintptr_t orientBit = stPinchEnd_getOrientation(otherEnd) ? (uintptr_t) 4 : (uintptr_t) 0;
+    uintptr_t memo = (uintptr_t) stPinchEnd_getData(end);
+    if ((memo & (uintptr_t) 2) && (memo & ~(uintptr_t) 3) == ((uintptr_t) otherBlock | orientBit)) {
+        return (bool)(memo & (uintptr_t) 1);
+    }
+    int64_t median = stPinchEnd_getMedianSubSequenceLengthConnectingEnds2(end, otherEnd, args->cache);
+    bool tooGreat = median >= 0 && median > maximumMedianSpacingBetweenLinkedEnds;
+    stPinchEnd_setData(end, (void *) ((uintptr_t) otherBlock | orientBit | (uintptr_t) 2 | (tooGreat ? (uintptr_t) 1 : (uintptr_t) 0)));
+    return tooGreat;
+}
+
+static bool stCaf_reversalAtEndMT(stCactusEdgeEnd *cactusEdgeEnd, void *extraArg) {
+    stPinchSortedSegmentsCache *cache = extraArg;
+    stPinchEnd *end = stCactusEdgeEnd_getObject(cactusEdgeEnd);
+    stPinchBlock *otherBlock = stPinchEnd_getBlock(stCactusEdgeEnd_getObject(stCactusEdgeEnd_getLink(cactusEdgeEnd)));
+    uintptr_t memo = (uintptr_t) stPinchEnd_getData(end);
+    if ((memo & (uintptr_t) 2) && (memo & ~(uintptr_t) 3) == (uintptr_t) otherBlock) {
+        return memo & (uintptr_t) 1;
+    }
+    bool reversal = stPinchEnd_hasSelfLoopWithRespectToOtherBlock2(end, otherBlock, cache);
+    stPinchEnd_setData(end, (void *) ((uintptr_t) otherBlock | (uintptr_t) 2 | (reversal ? (uintptr_t) 1 : (uintptr_t) 0)));
+    return reversal;
+}
+
+static void *createTandemCtx(void *sharedArg) {
+    (void)sharedArg;
+    return stPinchSortedSegmentsCache_construct();
+}
+
+static void destroyTandemCtx(void *tctx) {
+    stPinchSortedSegmentsCache_destruct((stPinchSortedSegmentsCache *)tctx);
+}
+
+static void evalTandemEnd(stCactusEdgeEnd *ee, void *tctx) {
+    (void)stCaf_reversalAtEndMT(ee, tctx);
+}
+
+static void stCaf_parallelPrememoTandems(stCactusGraph *g) {
+    stCactusGraph_parallelForEachInternalChainEnd(g, evalTandemEnd, createTandemCtx, destroyTandemCtx, NULL);
+}
+
+static void *createMedianCtx(void *sharedArg) {
+    MedianBreakArgs * a = st_malloc(sizeof(MedianBreakArgs));
+    a->maximumMedianSpacingBetweenLinkedEnds = *(const int64_t *)sharedArg;
+    a->cache = stPinchSortedSegmentsCache_construct();
+    return a;
+}
+
+static void destroyMedianCtx(void *tctx) {
+    MedianBreakArgs *a = (MedianBreakArgs *)tctx;
+    stPinchSortedSegmentsCache_destruct(a->cache);
+    free(a);
+}
+
+static void evalMedianEnd(stCactusEdgeEnd *ee, void *tctx) {
+    (void)stCaf_breakAtTooGreatEnoughMedianSeparation(ee, tctx);
+}
+
+static void stCaf_parallelPrememoMedian(stCactusGraph *g, int64_t maxMedian) {
+    stCactusGraph_parallelForEachInternalChainEnd(g, evalMedianEnd, createMedianCtx, destroyMedianCtx, &maxMedian);
 }
 
 /*
@@ -453,13 +515,17 @@ static stCactusGraph *stCaf_constructCactusGraph(stPinchThreadSet *threadSet, st
      * last, in the order they were moved.
      */
     double t = stCaf_now();
-    //The node objects are chains of components owned by the thread set, so the graph destructs nothing
-    stCactusGraph *cactusGraph = stCactusGraph_construct2(NULL, NULL);
-
     //Make the nodes. The dead end component is the last of the components, so the loops below reach its
     //ends after every other component's, as when it was held apart
     int64_t numComponents = stPinchAdjacencyComponents_getNumber(adjacencyComponents);
     assert(numComponents > 0 && stPinchAdjacencyComponents_get(adjacencyComponents, numComponents - 1) == deadEndComponent);
+    int64_t totalEndsEstimate = 0;
+    for (int64_t i = 0; i < numComponents; i++) {
+        totalEndsEstimate += stPinchAdjacencyComponents_get(adjacencyComponents, i)->length;
+    }
+    //The node objects are chains of components owned by the thread set, so the graph destructs nothing
+    stCactusGraph *cactusGraph = stCactusGraph_constructWithCapacity(NULL, NULL, numComponents + 2, totalEndsEstimate + 2);
+
     *startCactusNode = stCactusNode_construct(cactusGraph, makeNodeObject(deadEndComponent));
     setCactusNodeForComponent(deadEndComponent, *startCactusNode);
     int64_t ends = 0;
@@ -494,6 +560,7 @@ static stCactusGraph *stCaf_constructCactusGraph(stPinchThreadSet *threadSet, st
     int64_t blockReads = stPinchSortedSegmentsCache_getBlockReads();
     if(breakChainsAtReverseTandems) {
         stPinchThreadSet_clearEndData(threadSet); //the slots held the cactus nodes, no longer needed; the predicate memoises in them
+        stCaf_parallelPrememoTandems(cactusGraph);
         stPinchSortedSegmentsCache *cache = stPinchSortedSegmentsCache_construct();
         *startCactusNode = stCactusGraph_breakChainsByEndsNotInChains(cactusGraph, *startCactusNode, stCaf_mergeNodeObjects, stCaf_reversalAtEnd, cache);
         stPinchSortedSegmentsCache_destruct(cache);
@@ -503,6 +570,8 @@ static stCactusGraph *stCaf_constructCactusGraph(stPinchThreadSet *threadSet, st
     timing->tandemCached = reversalAtEndCached;
     t = stCaf_now();
     if(maximumMedianSpacingBetweenLinkedEnds < INT64_MAX) {
+        stPinchThreadSet_clearEndData(threadSet);
+        stCaf_parallelPrememoMedian(cactusGraph, maximumMedianSpacingBetweenLinkedEnds);
         MedianBreakArgs args = { maximumMedianSpacingBetweenLinkedEnds, stPinchSortedSegmentsCache_construct() };
         *startCactusNode = stCactusGraph_breakChainsByEndsNotInChains(cactusGraph, *startCactusNode, stCaf_mergeNodeObjects, stCaf_breakAtTooGreatEnoughMedianSeparation, &args);
         stPinchSortedSegmentsCache_destruct(args.cache);
@@ -546,9 +615,15 @@ stCactusGraph *stCaf_getCactusGraphForThreadSet(Flower *flower, stPinchThreadSet
     stCactusGraph *cactusGraph = stCaf_constructCactusGraph(threadSet, *deadEndComponent, adjacencyComponents, startCactusNode,
             breakChainsAtReverseTandems, maximumMedianSpacingBetweenLinkedEnds, &timing);
 
-    st_logDebug("caf-timing: cactus-graph ends=%" PRIi64 " adjacency %.3fs deadend %.3fs attach %.3fs build %.3fs collapse %.3fs bridges %.3fs tandems %.3fs median %.3fs nodes %" PRIi64 "->%" PRIi64 " tandem-calls %" PRIi64 " cached %" PRIi64 " block-reads %" PRIi64 "\n",
-               timing.ends, timing.adjacency, timing.deadEnd, timing.attach, timing.build, timing.collapse, timing.bridges, timing.tandems, timing.median,
-               timing.nodesBeforeCollapse, timing.nodesAfterCollapse, timing.tandemCalls, timing.tandemCached, timing.blockReads);
+    if (getenv("RC_CONS_TIMING") != NULL) {
+        st_logInfo("caf-timing: cactus-graph ends=%" PRIi64 " adjacency %.3fs deadend %.3fs attach %.3fs build %.3fs collapse %.3fs bridges %.3fs tandems %.3fs median %.3fs nodes %" PRIi64 "->%" PRIi64 " tandem-calls %" PRIi64 " cached %" PRIi64 " block-reads %" PRIi64 "\n",
+                   timing.ends, timing.adjacency, timing.deadEnd, timing.attach, timing.build, timing.collapse, timing.bridges, timing.tandems, timing.median,
+                   timing.nodesBeforeCollapse, timing.nodesAfterCollapse, timing.tandemCalls, timing.tandemCached, timing.blockReads);
+    } else {
+        st_logDebug("caf-timing: cactus-graph ends=%" PRIi64 " adjacency %.3fs deadend %.3fs attach %.3fs build %.3fs collapse %.3fs bridges %.3fs tandems %.3fs median %.3fs nodes %" PRIi64 "->%" PRIi64 " tandem-calls %" PRIi64 " cached %" PRIi64 " block-reads %" PRIi64 "\n",
+                    timing.ends, timing.adjacency, timing.deadEnd, timing.attach, timing.build, timing.collapse, timing.bridges, timing.tandems, timing.median,
+                    timing.nodesBeforeCollapse, timing.nodesAfterCollapse, timing.tandemCalls, timing.tandemCached, timing.blockReads);
+    }
     stCaf_dumpCactusGraph(cactusGraph, *startCactusNode);
 
     return cactusGraph;
@@ -560,19 +635,6 @@ void stCaf_destructCactusGraph(stCactusGraph *cactusGraph, stPinchThreadSet *thr
     //made in between, which is the case between consecutive melting rounds, and remakes them otherwise
 }
 
-static bool stCaf_reversalAtEndMT(stCactusEdgeEnd *cactusEdgeEnd, void *extraArg) {
-    stPinchSortedSegmentsCache *cache = extraArg;
-    stPinchEnd *end = stCactusEdgeEnd_getObject(cactusEdgeEnd);
-    stPinchBlock *otherBlock = stPinchEnd_getBlock(stCactusEdgeEnd_getObject(stCactusEdgeEnd_getLink(cactusEdgeEnd)));
-    uintptr_t memo = (uintptr_t) stPinchEnd_getData(end);
-    if ((memo & (uintptr_t) 2) && (memo & ~(uintptr_t) 3) == (uintptr_t) otherBlock) {
-        return memo & (uintptr_t) 1;
-    }
-    bool reversal = stPinchEnd_hasSelfLoopWithRespectToOtherBlock2(end, otherBlock, cache);
-    stPinchEnd_setData(end, (void *) ((uintptr_t) otherBlock | (uintptr_t) 2 | (reversal ? (uintptr_t) 1 : (uintptr_t) 0)));
-    return reversal;
-}
-
 stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchThreadSet *threadSet,
         bool attachEndsInFlower, int64_t minLengthForChromosome, double proportionOfUnalignedBasesForNewChromosome,
         bool breakChainsAtReverseTandems, int64_t maximumMedianSpacingBetweenLinkedEnds) {
@@ -582,8 +644,12 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
     if (omp_get_max_threads() <= 1) {
         return NULL;
     }
+    double t0 = stCaf_now();
     stPinchThreadSet_attachEnds(threadSet);
+    double tAttachEnds = stCaf_now() - t0;
+    t0 = stCaf_now();
     stPinchAdjacencyComponents *adjacencyComponents = stPinchThreadSet_getFlatAdjacencyComponents(threadSet);
+    double tAdj = stCaf_now() - t0;
     const int64_t nThreads = stPinchThreadSet_getSize(threadSet);
     if (nThreads < 2) {
         return NULL;
@@ -602,7 +668,7 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
         free(rootToComp);
         return NULL;
     }
-
+    t0 = stCaf_now();
     stPinchComponent *globalDead = stCaf_constructDeadEndComponent(flower, threadSet, adjacencyComponents);
     stCaf_attachUnattachedThreadComponents(flower, threadSet, globalDead, attachEndsInFlower,
             minLengthForChromosome, proportionOfUnalignedBasesForNewChromosome);
@@ -672,16 +738,22 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
     free(adjCompTc);
     free(deadCount);
     free(deadEndTc);
+    double tSetup = stCaf_now() - t0;
+    t0 = stCaf_now();
 
     #pragma omp parallel for schedule(dynamic, 1)
     for (int64_t tc = 0; tc < nComps; tc++) {
         stPinchComponent *ld = &cg->deadEnds[tc];
-        stCactusGraph *g = stCactusGraph_construct2(NULL, NULL);
+        int64_t aStart = adjOffsets[tc], aEnd = adjOffsets[tc + 1];
+        int64_t tcEnds = ld->length;
+        for (int64_t i = aStart; i < aEnd; i++) {
+            tcEnds += compAdj[i]->length;
+        }
+        stCactusGraph *g = stCactusGraph_constructWithCapacity(NULL, NULL, (aEnd - aStart) + 2, tcEnds + 2);
         stCactusNode *startNode = stCactusNode_construct(g, ld->length > 0 ? makeNodeObject(ld) : NULL);
         if (ld->length > 0) {
             setCactusNodeForComponent(ld, startNode);
         }
-        int64_t aStart = adjOffsets[tc], aEnd = adjOffsets[tc + 1];
         for (int64_t i = aStart; i < aEnd; i++) {
             stPinchComponent *ac = compAdj[i];
             for (int64_t j = 0; j < ac->length; j++) {
@@ -700,29 +772,45 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
 
         stCactusGraph_collapseToCactus(g, stCaf_mergeNodeObjects, startNode);
         stCactusGraph_collapseBridges(g, startNode, stCaf_mergeNodeObjects);
-
-        if (breakChainsAtReverseTandems || maximumMedianSpacingBetweenLinkedEnds < INT64_MAX) {
-            for (int64_t i = aStart; i < aEnd; i++) {
-                stPinchComponent *ac = compAdj[i];
-                for (int64_t j = 0; j < ac->length; j++) {
-                    stPinchEnd_setData(ac->ends[j], NULL);
-                }
-            }
-            for (int64_t j = 0; j < ld->length; j++) {
-                stPinchEnd_setData(ld->ends[j], NULL);
-            }
-            stPinchSortedSegmentsCache *cache = stPinchSortedSegmentsCache_construct();
-            if (breakChainsAtReverseTandems) {
-                startNode = stCactusGraph_breakChainsByEndsNotInChains(g, startNode, stCaf_mergeNodeObjects, stCaf_reversalAtEndMT, cache);
-            }
-            if (maximumMedianSpacingBetweenLinkedEnds < INT64_MAX) {
-                MedianBreakArgs args = { maximumMedianSpacingBetweenLinkedEnds, cache };
-                startNode = stCactusGraph_breakChainsByEndsNotInChains(g, startNode, stCaf_mergeNodeObjects, stCaf_breakAtTooGreatEnoughMedianSeparation, &args);
-            }
-            stPinchSortedSegmentsCache_destruct(cache);
-        }
         cg->graphs[tc] = g;
         cg->startNodes[tc] = startNode;
+    }
+    double tCollapse = stCaf_now() - t0;
+    t0 = stCaf_now();
+
+    if (breakChainsAtReverseTandems) {
+        stPinchThreadSet_clearEndData(threadSet);
+        for (int64_t tc = 0; tc < nComps; tc++) {
+            stCaf_parallelPrememoTandems(cg->graphs[tc]);
+        }
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int64_t tc = 0; tc < nComps; tc++) {
+            stPinchSortedSegmentsCache *cache = stPinchSortedSegmentsCache_construct();
+            cg->startNodes[tc] = stCactusGraph_breakChainsByEndsNotInChains(
+                cg->graphs[tc], cg->startNodes[tc], stCaf_mergeNodeObjects, stCaf_reversalAtEndMT, cache);
+            stPinchSortedSegmentsCache_destruct(cache);
+        }
+    }
+    double tTandems = stCaf_now() - t0;
+    t0 = stCaf_now();
+
+    if (maximumMedianSpacingBetweenLinkedEnds < INT64_MAX) {
+        stPinchThreadSet_clearEndData(threadSet);
+        for (int64_t tc = 0; tc < nComps; tc++) {
+            stCaf_parallelPrememoMedian(cg->graphs[tc], maximumMedianSpacingBetweenLinkedEnds);
+        }
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int64_t tc = 0; tc < nComps; tc++) {
+            MedianBreakArgs args = { maximumMedianSpacingBetweenLinkedEnds, stPinchSortedSegmentsCache_construct() };
+            cg->startNodes[tc] = stCactusGraph_breakChainsByEndsNotInChains(
+                cg->graphs[tc], cg->startNodes[tc], stCaf_mergeNodeObjects, stCaf_breakAtTooGreatEnoughMedianSeparation, &args);
+            stPinchSortedSegmentsCache_destruct(args.cache);
+        }
+    }
+    double tMedian = stCaf_now() - t0;
+    if (getenv("RC_CONS_TIMING") != NULL) {
+        st_logInfo("caf-timing: comp-graphs nComps=%" PRIi64 " attachEnds %.3fs adj %.3fs setup %.3fs build+collapse+bridges %.3fs tandems %.3fs median %.3fs\n",
+                   nComps, tAttachEnds, tAdj, tSetup, tCollapse, tTandems, tMedian);
     }
 
     free(adjOffsets);

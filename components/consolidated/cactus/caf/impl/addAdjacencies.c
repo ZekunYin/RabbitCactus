@@ -31,33 +31,29 @@ static int addAdjacenciesPP(const void *a, const void *b) {
     return i;
 }
 
-void stCaf_addAdjacencies(Flower *flower) {
-    //Build an array of caps with their keys.
-    int64_t capNumber = 0, capCapacity = 64;
-    CapWithKey *caps = st_malloc(capCapacity * sizeof(CapWithKey));
-    Flower_EndIterator *endIterator = flower_getEndIterator(flower);
-    End *end;
-    while ((end = flower_getNextEnd(endIterator)) != NULL) {
-        End_InstanceIterator *instanceIterator = end_getInstanceIterator(end);
-        Cap *cap;
-        while ((cap = end_getNext(instanceIterator)) != NULL) {
-            if (!cap_getStrand(cap)) {
-                cap = cap_getReverse(cap);
-            }
-            if (capNumber == capCapacity) {
-                capCapacity *= 2;
-                caps = st_realloc(caps, capCapacity * sizeof(CapWithKey));
-            }
-            caps[capNumber].sequenceName = sequence_getName(cap_getSequence(cap));
-            caps[capNumber].coordinate = cap_getCoordinate(cap);
-            caps[capNumber].side = cap_getSide(cap);
-            caps[capNumber].cap = cap;
-            capNumber++;
-        }
-        end_destructInstanceIterator(instanceIterator);
-    }
-    flower_destructEndIterator(endIterator);
+void stCaf_addAdjacenciesWithScratch(Flower *flower, void **scratchBuf, int64_t *scratchCap) {
+    const int64_t capNumber = flower_getCapNumber(flower);
     assert(capNumber % 2 == 0);
+    if (capNumber == 0) {
+        return;
+    }
+    if (capNumber > *scratchCap) {
+        int64_t newCap = *scratchCap < 64 ? 64 : *scratchCap;
+        while (newCap < capNumber) newCap *= 2;
+        *scratchBuf = st_realloc(*scratchBuf, (size_t)newCap * sizeof(CapWithKey));
+        *scratchCap = newCap;
+    }
+    CapWithKey *caps = (CapWithKey *)(*scratchBuf);
+    for (int64_t ci = 0; ci < capNumber; ci++) {
+        Cap *cap = flower_getCapAt(flower, ci);
+        if (!cap_getStrand(cap)) {
+            cap = cap_getReverse(cap);
+        }
+        caps[ci].sequenceName = sequence_getName(cap_getSequence(cap));
+        caps[ci].coordinate = cap_getCoordinate(cap);
+        caps[ci].side = cap_getSide(cap);
+        caps[ci].cap = cap;
+    }
     //Sort the caps (the key is a total order over the caps of a flower, so the sort algorithm does not matter).
     //Most flowers are small nested ones with a few caps, where qsort's overhead dominated the sort.
     if (capNumber <= 32) {
@@ -71,12 +67,17 @@ void stCaf_addAdjacencies(Flower *flower) {
             caps[j] = cap;
         }
     } else {
-        qsort(caps, capNumber, sizeof(CapWithKey), addAdjacenciesPP);
+        qsort(caps, (size_t)capNumber, sizeof(CapWithKey), addAdjacenciesPP);
     }
     //Now make the adjacencies.
     for (int64_t i = 1; i < capNumber; i += 2) {
         cap_makeAdjacent(caps[i - 1].cap, caps[i].cap);
     }
-    //Clean up.
-    free(caps);
+}
+
+void stCaf_addAdjacencies(Flower *flower) {
+    void *scratch = NULL;
+    int64_t cap = 0;
+    stCaf_addAdjacenciesWithScratch(flower, &scratch, &cap);
+    free(scratch);
 }

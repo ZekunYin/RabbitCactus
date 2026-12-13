@@ -5,6 +5,9 @@
  *      Author: benedictpaten
  */
 
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 #include "sonLib.h"
 #include "stCactusGraphs.h"
 #include "stThreeEdgeConnected.h"
@@ -30,14 +33,13 @@ struct _stCactusNode {
 };
 
 struct _stCactusEdgeEnd {
-    stCactusEdgeEnd *otherEdgeEnd;
     stCactusNode *node;
     stCactusEdgeEnd *nEdgeEnd;
     void *endObject;
-    stCactusEdgeEnd *link;
-    bool linkOrientation;
-    bool isChainEnd;
+    uintptr_t linkAndFlags; // 32-byte-aligned link pointer | (isChainEnd << 1) | linkOrientation
 };
+
+typedef char stCactusEdgeEnd_is32Bytes[(sizeof(struct _stCactusEdgeEnd) == 32) ? 1 : -1];
 
 #define ST_CACTUS_CHUNK_SIZE 4096
 
@@ -45,9 +47,12 @@ struct _stCactusGraph {
     stCactusNode *firstNode, *lastNode;
     int64_t nodeNumber;
     uint64_t markEpoch;
-    stList *nodeChunks; //arrays of ST_CACTUS_CHUNK_SIZE nodes
+    stList *nodeChunks; //arrays of stCactusNode
+    int64_t nodeChunkCapacity;
     int64_t nodeChunkUsed;
-    stList *edgeEndChunks; //arrays of ST_CACTUS_CHUNK_SIZE edge ends
+    stList *edgeEndRawChunks; //raw allocations owned by the graph
+    stList *edgeEndChunks; //64-byte-aligned views into edgeEndRawChunks (even capacity >= 2)
+    int64_t edgeEndChunkCapacity;
     int64_t edgeEndChunkUsed;
     void (*destructNodeObjectFn)(void *);
     void (*destructEdgeEndObjectFn)(void *);
@@ -85,8 +90,11 @@ static void stCactusGraph_unlinkNode(stCactusGraph *graph, stCactusNode *node) {
 }
 
 stCactusNode *stCactusNode_construct(stCactusGraph *graph, void *nodeObject) {
-    if (graph->nodeChunkUsed == ST_CACTUS_CHUNK_SIZE || stList_length(graph->nodeChunks) == 0) {
-        stList_append(graph->nodeChunks, st_calloc(ST_CACTUS_CHUNK_SIZE, sizeof(stCactusNode)));
+    if (graph->nodeChunkUsed == graph->nodeChunkCapacity || stList_length(graph->nodeChunks) == 0) {
+        int64_t cap = stList_length(graph->nodeChunks) == 0 && graph->nodeChunkCapacity > ST_CACTUS_CHUNK_SIZE
+                ? graph->nodeChunkCapacity : ST_CACTUS_CHUNK_SIZE;
+        stList_append(graph->nodeChunks, st_calloc((size_t)cap, sizeof(stCactusNode)));
+        graph->nodeChunkCapacity = cap;
         graph->nodeChunkUsed = 0;
     }
     stCactusNode *node = &((stCactusNode *) stList_peek(graph->nodeChunks))[graph->nodeChunkUsed++];
@@ -97,6 +105,14 @@ stCactusNode *stCactusNode_construct(stCactusGraph *graph, void *nodeObject) {
 
 void *stCactusNode_getObject(stCactusNode *node) {
     return node->nodeObject;
+}
+
+int64_t stCactusNode_getIndex(stCactusNode *node) {
+    return node->index;
+}
+
+void stCactusNode_setIndex(stCactusNode *node, int64_t index) {
+    node->index = index;
 }
 
 stCactusNodeEdgeEndIt stCactusNode_getEdgeEndIt(stCactusNode *node) {
@@ -166,9 +182,8 @@ static void stCactusNode_mergeNodes(stCactusGraph *graph, stCactusNode *node1, s
 
 //Edge functions
 
-static void connectUpEdgeEnd(stCactusEdgeEnd *edgeEnd, stCactusNode *node, stCactusEdgeEnd *otherEdgeEnd, void *endObject) {
+static void connectUpEdgeEnd(stCactusEdgeEnd *edgeEnd, stCactusNode *node, void *endObject) {
     edgeEnd->node = node;
-    edgeEnd->otherEdgeEnd = otherEdgeEnd;
     edgeEnd->endObject = endObject;
     if (node->head == NULL) {
         node->head = edgeEnd;
@@ -178,21 +193,32 @@ static void connectUpEdgeEnd(stCactusEdgeEnd *edgeEnd, stCactusNode *node, stCac
     node->tail = edgeEnd;
 }
 
-static stCactusEdgeEnd *stCactusGraph_allocateEdgeEnd(stCactusGraph *graph) {
-    if (graph->edgeEndChunkUsed == ST_CACTUS_CHUNK_SIZE || stList_length(graph->edgeEndChunks) == 0) {
-        stList_append(graph->edgeEndChunks, st_calloc(ST_CACTUS_CHUNK_SIZE, sizeof(stCactusEdgeEnd)));
+static stCactusEdgeEnd *stCactusGraph_allocateEdgeEndPair(stCactusGraph *graph) {
+    if (graph->edgeEndChunkUsed + 2 > graph->edgeEndChunkCapacity || stList_length(graph->edgeEndChunks) == 0) {
+        int64_t cap = stList_length(graph->edgeEndChunks) == 0 && graph->edgeEndChunkCapacity > ST_CACTUS_CHUNK_SIZE
+                ? graph->edgeEndChunkCapacity : ST_CACTUS_CHUNK_SIZE;
+        if (cap & 1) cap++;
+        void *raw = st_calloc(1, (size_t)cap * sizeof(stCactusEdgeEnd) + 64);
+        stCactusEdgeEnd *aligned = (stCactusEdgeEnd *)(((uintptr_t)raw + (uintptr_t)63) & ~(uintptr_t)63);
+        stList_append(graph->edgeEndRawChunks, raw);
+        stList_append(graph->edgeEndChunks, aligned);
+        graph->edgeEndChunkCapacity = cap;
         graph->edgeEndChunkUsed = 0;
     }
-    return &((stCactusEdgeEnd *) stList_peek(graph->edgeEndChunks))[graph->edgeEndChunkUsed++];
+    stCactusEdgeEnd *pair = &((stCactusEdgeEnd *) stList_peek(graph->edgeEndChunks))[graph->edgeEndChunkUsed];
+    graph->edgeEndChunkUsed += 2;
+    assert(((uintptr_t)pair & (uintptr_t)63) == 0);
+    return pair;
 }
 
 stCactusEdgeEnd *stCactusEdgeEnd_construct(stCactusGraph *graph, stCactusNode *node1, stCactusNode *node2, void *edgeEndObject1,
         void *edgeEndObject2) {
-    stCactusEdgeEnd *edgeEnd1 = stCactusGraph_allocateEdgeEnd(graph);
-    stCactusEdgeEnd *edgeEnd2 = stCactusGraph_allocateEdgeEnd(graph);
+    stCactusEdgeEnd *pair = stCactusGraph_allocateEdgeEndPair(graph);
+    stCactusEdgeEnd *edgeEnd1 = &pair[0];
+    stCactusEdgeEnd *edgeEnd2 = &pair[1];
 
-    connectUpEdgeEnd(edgeEnd1, node1, edgeEnd2, edgeEndObject1);
-    connectUpEdgeEnd(edgeEnd2, node2, edgeEnd1, edgeEndObject2);
+    connectUpEdgeEnd(edgeEnd1, node1, edgeEndObject1);
+    connectUpEdgeEnd(edgeEnd2, node2, edgeEndObject2);
     return edgeEnd1;
 }
 
@@ -204,24 +230,28 @@ stCactusNode *stCactusEdgeEnd_getNode(stCactusEdgeEnd *edgeEnd) {
     return edgeEnd->node;
 }
 
+static inline stCactusEdgeEnd *stCactusEdgeEnd_otherInline(stCactusEdgeEnd *edgeEnd) {
+    return (stCactusEdgeEnd *)((uintptr_t)edgeEnd ^ (uintptr_t)sizeof(stCactusEdgeEnd));
+}
+
 stCactusNode *stCactusEdgeEnd_getOtherNode(stCactusEdgeEnd *edgeEnd) {
-    return edgeEnd->otherEdgeEnd->node;
+    return stCactusEdgeEnd_otherInline(edgeEnd)->node;
 }
 
 stCactusEdgeEnd *stCactusEdgeEnd_getOtherEdgeEnd(stCactusEdgeEnd *edgeEnd) {
-    return edgeEnd->otherEdgeEnd;
+    return stCactusEdgeEnd_otherInline(edgeEnd);
 }
 
 stCactusEdgeEnd *stCactusEdgeEnd_getLink(stCactusEdgeEnd *edgeEnd) {
-    return edgeEnd->link;
+    return (stCactusEdgeEnd *)(edgeEnd->linkAndFlags & ~(uintptr_t)3);
 }
 
 bool stCactusEdgeEnd_getLinkOrientation(stCactusEdgeEnd *edgeEnd) {
-    return edgeEnd->linkOrientation;
+    return (bool)(edgeEnd->linkAndFlags & (uintptr_t)1);
 }
 
 bool stCactusEdgeEnd_isChainEnd(stCactusEdgeEnd *edgeEnd) {
-    return edgeEnd->isChainEnd;
+    return (bool)((edgeEnd->linkAndFlags >> 1) & (uintptr_t)1);
 }
 
 stCactusEdgeEnd *stCactusEdgeEnd_getNextEdgeEnd(stCactusEdgeEnd *edgeEnd) {
@@ -237,42 +267,100 @@ static void stCactusEdgeEnd_destruct(stCactusEdgeEnd *edgeEnd, void(*destructEdg
     //the edge end's memory belongs to the graph's arena
 }
 
-static void stCactusEdgeEnd_setLink(stCactusEdgeEnd *edgeEnd, stCactusEdgeEnd *otherEdgeEnd) {
-    edgeEnd->link = otherEdgeEnd;
+static inline void stCactusEdgeEnd_setLink(stCactusEdgeEnd *edgeEnd, stCactusEdgeEnd *otherEdgeEnd) {
+    assert(((uintptr_t)otherEdgeEnd & (uintptr_t)31) == 0);
+    edgeEnd->linkAndFlags = (uintptr_t)otherEdgeEnd | (edgeEnd->linkAndFlags & (uintptr_t)3);
 }
 
-static void stCactusEdgeEnd_setLinkOrientation(stCactusEdgeEnd *edgeEnd, bool orientation) {
-    edgeEnd->linkOrientation = orientation;
+static inline void stCactusEdgeEnd_setLinkOrientation(stCactusEdgeEnd *edgeEnd, bool orientation) {
+    if (orientation) {
+        edgeEnd->linkAndFlags |= (uintptr_t)1;
+    } else {
+        edgeEnd->linkAndFlags &= ~(uintptr_t)1;
+    }
 }
 
-static void stCactusEdgeEnd_setIsChainEnd(stCactusEdgeEnd *edgeEnd, bool isChainEnd) {
-    edgeEnd->isChainEnd = isChainEnd;
+static inline void stCactusEdgeEnd_setIsChainEnd(stCactusEdgeEnd *edgeEnd, bool isChainEnd) {
+    if (isChainEnd) {
+        edgeEnd->linkAndFlags |= (uintptr_t)2;
+    } else {
+        edgeEnd->linkAndFlags &= ~(uintptr_t)2;
+    }
 }
 
 //Graph functions
 
-stCactusGraph *stCactusGraph_construct2(void(*destructNodeObjectFn)(void *), void(*destructEdgeEndObjectFn)(void *)) {
+stCactusGraph *stCactusGraph_constructWithCapacity(void(*destructNodeObjectFn)(void *),
+        void(*destructEdgeEndObjectFn)(void *), int64_t nodeCapacity, int64_t edgeEndCapacity) {
     stCactusGraph *cactusGraph = st_calloc(1, sizeof(stCactusGraph));
     cactusGraph->nodeChunks = stList_construct3(0, free);
-    cactusGraph->edgeEndChunks = stList_construct3(0, free);
+    cactusGraph->edgeEndRawChunks = stList_construct3(0, free);
+    cactusGraph->edgeEndChunks = stList_construct3(0, NULL);
+    cactusGraph->nodeChunkCapacity = nodeCapacity > ST_CACTUS_CHUNK_SIZE ? nodeCapacity : ST_CACTUS_CHUNK_SIZE;
+    int64_t eeCap = edgeEndCapacity > ST_CACTUS_CHUNK_SIZE ? edgeEndCapacity : ST_CACTUS_CHUNK_SIZE;
+    if (eeCap & 1) eeCap++;
+    cactusGraph->edgeEndChunkCapacity = eeCap;
     cactusGraph->destructNodeObjectFn = destructNodeObjectFn;
     cactusGraph->destructEdgeEndObjectFn = destructEdgeEndObjectFn;
     return cactusGraph;
+}
+
+stCactusGraph *stCactusGraph_construct2(void(*destructNodeObjectFn)(void *), void(*destructEdgeEndObjectFn)(void *)) {
+    return stCactusGraph_constructWithCapacity(destructNodeObjectFn, destructEdgeEndObjectFn,
+                                               ST_CACTUS_CHUNK_SIZE, ST_CACTUS_CHUNK_SIZE);
 }
 
 stCactusGraph *stCactusGraph_construct() {
     return stCactusGraph_construct2(NULL, NULL);
 }
 
-void stCactusGraph_destruct(stCactusGraph *graph) {
-    stCactusGraphNodeIt *nodeIt = stCactusGraphNodeIterator_construct(graph);
-    stCactusNode *node;
-    while ((node = stCactusGraphNodeIterator_getNext(nodeIt)) != NULL) {
-        stCactusNode_destruct(node, graph->destructNodeObjectFn, graph->destructEdgeEndObjectFn);
+void stCactusGraph_parallelForEachInternalChainEnd(stCactusGraph *graph,
+        void (*evalFn)(stCactusEdgeEnd *, void *),
+        void *(*createThreadCtx)(void *),
+        void (*destroyThreadCtx)(void *),
+        void *sharedArg) {
+#if defined(_OPENMP)
+    const int64_t nChunks = stList_length(graph->edgeEndChunks);
+    if (nChunks == 0) return;
+    int64_t totalEE = (nChunks - 1) * ST_CACTUS_CHUNK_SIZE + graph->edgeEndChunkUsed;
+    if (nChunks == 1) {
+        totalEE = graph->edgeEndChunkUsed;
     }
-    stCactusGraphNodeIterator_destruct(nodeIt);
+    if (totalEE < 4096 || omp_get_max_threads() <= 1 || omp_in_parallel()) {
+        return;
+    }
+    if (nChunks == 1) {
+        stCactusEdgeEnd *flatEE = (stCactusEdgeEnd *)stList_get(graph->edgeEndChunks, 0);
+        #pragma omp parallel
+        {
+            void *tctx = createThreadCtx(sharedArg);
+            #pragma omp for schedule(dynamic, 4096)
+            for (int64_t ei = 0; ei < totalEE; ei++) {
+                stCactusEdgeEnd *ee = &flatEE[ei];
+                if (stCactusEdgeEnd_getLink(ee) != NULL && !stCactusEdgeEnd_isChainEnd(ee)) {
+                    evalFn(ee, tctx);
+                }
+            }
+            destroyThreadCtx(tctx);
+        }
+    }
+#else
+    (void)graph; (void)evalFn; (void)createThreadCtx; (void)destroyThreadCtx; (void)sharedArg;
+#endif
+}
+
+void stCactusGraph_destruct(stCactusGraph *graph) {
+    if (graph->destructNodeObjectFn != NULL || graph->destructEdgeEndObjectFn != NULL) {
+        stCactusGraphNodeIt *nodeIt = stCactusGraphNodeIterator_construct(graph);
+        stCactusNode *node;
+        while ((node = stCactusGraphNodeIterator_getNext(nodeIt)) != NULL) {
+            stCactusNode_destruct(node, graph->destructNodeObjectFn, graph->destructEdgeEndObjectFn);
+        }
+        stCactusGraphNodeIterator_destruct(nodeIt);
+    }
     stList_destruct(graph->nodeChunks);
     stList_destruct(graph->edgeEndChunks);
+    stList_destruct(graph->edgeEndRawChunks);
     free(graph);
 }
 
@@ -579,6 +667,10 @@ static void stCactusGraph_collapseBridgesP(stCactusNode *parentNode, stCactusEdg
 }
 
 void mergeNodes(stCactusGraph *graph, stCactusNode *startNode, stList *nodesToMerge, void *(*mergeNodeObjects)(void *, void *)) {
+    if (stList_length(nodesToMerge) == 0) {
+        stList_destruct(nodesToMerge);
+        return;
+    }
     for (int64_t i = 0; i < stList_length(nodesToMerge); i += 2) {
         stCactusNode *parentNode = stList_get(nodesToMerge, i);
         stCactusNode *nodeToMerge = stList_get(nodesToMerge, i + 1);
@@ -697,33 +789,36 @@ static void stCactusEdgeEnd_mergeIncidentNodesInMarkedCactusGraph(stCactusGraph 
      */
     if(stCactusEdgeEnd_getNode(leftEdgeEnd) != stCactusEdgeEnd_getNode(rightEdgeEnd)) {
         stCactusNode_mergeNodes(graph, stCactusEdgeEnd_getNode(leftEdgeEnd), stCactusEdgeEnd_getNode(rightEdgeEnd), mergeNodeObjects);
-        assert(leftEdgeEnd->link != rightEdgeEnd);
-        assert(rightEdgeEnd->link != leftEdgeEnd);
-        assert(rightEdgeEnd->link != leftEdgeEnd->link);
+        stCactusEdgeEnd *leftLink = stCactusEdgeEnd_getLink(leftEdgeEnd);
+        stCactusEdgeEnd *rightLink = stCactusEdgeEnd_getLink(rightEdgeEnd);
+        assert(leftLink != rightEdgeEnd);
+        assert(rightLink != leftEdgeEnd);
+        assert(rightLink != leftLink);
         assert(stCactusEdgeEnd_getNode(leftEdgeEnd) == stCactusEdgeEnd_getNode(rightEdgeEnd));
-        assert(stCactusEdgeEnd_getNode(leftEdgeEnd->link) == stCactusEdgeEnd_getNode(rightEdgeEnd->link));
-        assert(stCactusEdgeEnd_getNode(leftEdgeEnd) == stCactusEdgeEnd_getNode(rightEdgeEnd->link));
+        assert(stCactusEdgeEnd_getNode(leftLink) == stCactusEdgeEnd_getNode(rightLink));
+        assert(stCactusEdgeEnd_getNode(leftEdgeEnd) == stCactusEdgeEnd_getNode(rightLink));
 
         //Deal with the edge ends connected to their links
-        leftEdgeEnd->link->link = rightEdgeEnd->link;
-        rightEdgeEnd->link->link = leftEdgeEnd->link;
-        leftEdgeEnd->link->isChainEnd = leftEdgeEnd->link->isChainEnd || rightEdgeEnd->link->isChainEnd;
-        rightEdgeEnd->link->isChainEnd = leftEdgeEnd->link->isChainEnd;
+        stCactusEdgeEnd_setLink(leftLink, rightLink);
+        stCactusEdgeEnd_setLink(rightLink, leftLink);
+        bool mergedIsChainEnd = stCactusEdgeEnd_isChainEnd(leftLink) || stCactusEdgeEnd_isChainEnd(rightLink);
+        stCactusEdgeEnd_setIsChainEnd(leftLink, mergedIsChainEnd);
+        stCactusEdgeEnd_setIsChainEnd(rightLink, mergedIsChainEnd);
 
-        assert(leftEdgeEnd->link->link == rightEdgeEnd->link);
-        assert(rightEdgeEnd->link->link == leftEdgeEnd->link);
-        assert(leftEdgeEnd->link->linkOrientation != rightEdgeEnd->link->linkOrientation);
-        assert(stCactusEdgeEnd_getNode(leftEdgeEnd->link) == stCactusEdgeEnd_getNode(rightEdgeEnd->link));
+        assert(stCactusEdgeEnd_getLink(leftLink) == rightLink);
+        assert(stCactusEdgeEnd_getLink(rightLink) == leftLink);
+        assert(stCactusEdgeEnd_getLinkOrientation(leftLink) != stCactusEdgeEnd_getLinkOrientation(rightLink));
+        assert(stCactusEdgeEnd_getNode(leftLink) == stCactusEdgeEnd_getNode(rightLink));
 
         //Deal with making the chain circular
-        leftEdgeEnd->link = rightEdgeEnd;
-        rightEdgeEnd->link = leftEdgeEnd;
-        leftEdgeEnd->isChainEnd = 1;
-        rightEdgeEnd->isChainEnd = 1;
+        stCactusEdgeEnd_setLink(leftEdgeEnd, rightEdgeEnd);
+        stCactusEdgeEnd_setLink(rightEdgeEnd, leftEdgeEnd);
+        stCactusEdgeEnd_setIsChainEnd(leftEdgeEnd, 1);
+        stCactusEdgeEnd_setIsChainEnd(rightEdgeEnd, 1);
 
-        assert(leftEdgeEnd->link == rightEdgeEnd);
-        assert(rightEdgeEnd->link == leftEdgeEnd);
-        assert(leftEdgeEnd->linkOrientation != rightEdgeEnd->linkOrientation);
+        assert(stCactusEdgeEnd_getLink(leftEdgeEnd) == rightEdgeEnd);
+        assert(stCactusEdgeEnd_getLink(rightEdgeEnd) == leftEdgeEnd);
+        assert(stCactusEdgeEnd_getLinkOrientation(leftEdgeEnd) != stCactusEdgeEnd_getLinkOrientation(rightEdgeEnd));
     }
 }
 

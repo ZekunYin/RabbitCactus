@@ -375,4 +375,10 @@ bool flower_deleteIfEmpty(Flower *flower);
  */
 void flower_delete(Flower *flower);
 
+void flower_finalizeDeferredCapsAndSequences(Flower *flower,
+        Cap **extraCaps, int64_t extraCapCount,
+        Sequence **extraSeqs, int64_t extraSeqCount);
+
+Cap *flower_getCapAt(Flower *flower, int64_t index);
+
 #endif

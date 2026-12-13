@@ -64,19 +64,21 @@ all: librc_engine.a rabbit-cactus
 
 mpi: all rabbit-cactus-mpi rabbit-cactus-hal2maf-mpi
 
-%.o: %.cpp $(wildcard *.h)
+ENGINE_HEADERS := $(wildcard *.h ../../include/*.h ../chal/*.h)
+
+%.o: %.cpp $(ENGINE_HEADERS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 
-rc_mpi_transport.o: rc_mpi_transport.cpp rc_mpi_transport.h
+rc_mpi_transport.o: rc_mpi_transport.cpp $(ENGINE_HEADERS)
 	$(MPICXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 
-rc_mpi_runner.o: rc_mpi_runner.cpp rc_mpi_runner.h rc_mpi_transport.h
+rc_mpi_runner.o: rc_mpi_runner.cpp $(ENGINE_HEADERS)
 	$(MPICXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 
-rc_cactus_mpi_main.o: rc_cactus_mpi_main.cpp rc_mpi_runner.h
+rc_cactus_mpi_main.o: rc_cactus_mpi_main.cpp $(ENGINE_HEADERS)
 	$(MPICXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 
-cactus_hal2maf_mpi_main.o: ../chal/cactus_hal2maf_mpi_main.cpp rc_mpi_transport.h
+cactus_hal2maf_mpi_main.o: ../chal/cactus_hal2maf_mpi_main.cpp $(ENGINE_HEADERS)
 	$(MPICXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 
 librc_engine.a: $(OBJS)

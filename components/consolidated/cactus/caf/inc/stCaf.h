@@ -173,6 +173,8 @@ void stCaf_makeDegreeOneBlocks(stPinchThreadSet *threadSet);
  */
 void stCaf_addAdjacencies(Flower *flower);
 
+void stCaf_addAdjacenciesWithScratch(Flower *flower, void **scratchBuf, int64_t *scratchCap);
+
 /*
  * Takes a pinch graph for a flower and adds the alignments it contains back to the flower as a cactus.
  */
