@@ -137,10 +137,12 @@ static inline uint32_t p2_cuda_cfg_min_qlen(void) {
 }
 
 static inline int p2_cuda_cfg_hybrid_cpu(void) {
-    static int cached = -1;
-    if (__builtin_expect(cached < 0, 0)) {
+    static int cached = -2;
+    if (__builtin_expect(cached == -2, 0)) {
         const char *e = getenv("RABBITLASTZ_HYBRID_CPU");
-        cached = (e && e[0] == '0') ? 0 : 1;
+        if (!e || !e[0] || e[0] == 'a' || e[0] == 'A') cached = -1; /* auto */
+        else if (e[0] == '0') cached = 0;
+        else cached = 1;
     }
     return cached;
 }
@@ -190,7 +192,7 @@ typedef struct {
     int                  n_cpu_p1;
 
     P2HybridStripSlot   *strips;
-    _Atomic uint32_t     next_strip     __attribute__((aligned(64)));
+    _Atomic uint64_t     deq_state      __attribute__((aligned(64))); /* (tail << 32) | head */
     _Atomic uint64_t     gpu_strip_ns   __attribute__((aligned(64)));
     _Atomic uint64_t     cpu_strip_ns   __attribute__((aligned(64)));
     _Atomic uint32_t     gpu_strips_cnt [8];
@@ -674,6 +676,18 @@ static void p2_cpu_team_eval_strip(
             sl->recs = NULL;
             sl->cap  = 0u;
         }
+        if (__builtin_expect(p2_cuda_cfg_verify_strip(), 0)) {
+            P2ReplayRec *ref_recs = NULL;
+            uint32_t ref_len = 0u, ref_cap = 0u;
+            p2_cpu_eval_strip_st_fallback(job, qs_beg, qs_end, &ref_recs, &ref_len, &ref_cap);
+            if (ref_len != sl->len ||
+                (ref_len > 0u && memcmp(ref_recs, sl->recs, (size_t)ref_len * sizeof(P2ReplayRec)) != 0)) {
+                fprintf(stderr, "[FATAL::RC_CUDA_VERIFY_STRIP] CPU-team strip %u mismatch: cpu_team=%u st=%u\n",
+                        strip_m, sl->len, ref_len);
+                abort();
+            }
+            free(ref_recs);
+        }
         atomic_fetch_add_explicit(&job->cpu_strips_cnt, 1u, memory_order_relaxed);
         atomic_store_explicit(&sl->state, 1, memory_order_release);
     }
@@ -839,11 +853,28 @@ static void p2_cuda_hybrid_worker(int tid, int nth, void *varg) {
     const int n_cpu_p1       = job->n_cpu_p1;
     const int verify_strip   = p2_cuda_cfg_verify_strip();
 
-    /* Role A: GPU Driver Threads (tid = 0 .. use_gpus - 1) */
+    /* Role A: GPU Driver Threads (tid = 0 .. use_gpus - 1) — pop strips from HEAD (0, 1, 2, ...)
+     * so Pass-2 Replay (Role B) streams forward immediately with ZERO head-of-line blocking! */
     if (tid < use_gpus) {
         const int gpu_slot = tid;
         for (;;) {
-            uint32_t m = atomic_fetch_add_explicit(&job->next_strip, 1u, memory_order_relaxed);
+            uint32_t m = UINT32_MAX;
+            uint64_t cur = atomic_load_explicit(&job->deq_state, memory_order_relaxed);
+            for (;;) {
+                uint32_t h = (uint32_t)cur;
+                uint32_t t = (uint32_t)(cur >> 32);
+                if (h >= t) {
+                    m = UINT32_MAX;
+                    break;
+                }
+                uint64_t nxt = ((uint64_t)t << 32) | (uint64_t)(h + 1u);
+                if (atomic_compare_exchange_weak_explicit(
+                        &job->deq_state, &cur, nxt,
+                        memory_order_relaxed, memory_order_relaxed)) {
+                    m = h;
+                    break;
+                }
+            }
             if (m >= n_strips) break;
 
             uint32_t qs_beg = (seed_len - 1u) + m * job->strip_bp;
@@ -910,26 +941,39 @@ static void p2_cuda_hybrid_worker(int tid, int nth, void *varg) {
         return;
     }
 
-    /* Role C: Collaborative CPU AVX-512 Pass-1 Co-Compute Team */
+    /* Role C: Collaborative CPU AVX-512 Pass-1 Co-Compute Team — steal strips from TAIL (N-1, N-2, ...)
+     * so CPU co-compute never blocks sequential Pass-2 Replay at the front and stops with adaptive headroom! */
     if (tid < use_gpus + n_rep_th + n_cpu_p1) {
         const int c_tid = tid - (use_gpus + n_rep_th);
         for (;;) {
             if (c_tid == 0) {
                 uint64_t g_ns = atomic_load_explicit(&job->gpu_strip_ns, memory_order_relaxed);
                 uint64_t c_ns = atomic_load_explicit(&job->cpu_strip_ns, memory_order_relaxed);
-                uint32_t headroom = (uint32_t)(8 * use_gpus);
+                uint32_t init_mult = (job->strip_bp <= 16384u) ? 2u : 12u;
+                uint32_t headroom  = init_mult * (uint32_t)use_gpus;
                 if (g_ns > 0ULL && c_ns > 0ULL) {
                     uint64_t ratio = (c_ns + g_ns - 1ULL) / g_ns;
                     if (ratio > 128ULL) ratio = 128ULL;
-                    headroom = (uint32_t)(ratio * (uint64_t)use_gpus + (uint64_t)use_gpus);
+                    headroom = (uint32_t)((ratio + 1ULL) * (uint64_t)use_gpus);
                 }
-                uint32_t cur_q = atomic_load_explicit(&job->next_strip, memory_order_relaxed);
-                if (cur_q + headroom < n_strips) {
-                    uint32_t m = atomic_fetch_add_explicit(&job->next_strip, 1u, memory_order_relaxed);
-                    job->cur_cpu_strip = (m < n_strips) ? (int32_t)m : -1;
-                } else {
-                    job->cur_cpu_strip = -1;
+                int32_t claimed = -1;
+                uint64_t cur = atomic_load_explicit(&job->deq_state, memory_order_relaxed);
+                for (;;) {
+                    uint32_t h = (uint32_t)cur;
+                    uint32_t t = (uint32_t)(cur >> 32);
+                    if (t <= h || (t - h) <= headroom) {
+                        claimed = -1;
+                        break;
+                    }
+                    uint64_t nxt = ((uint64_t)(t - 1u) << 32) | (uint64_t)h;
+                    if (atomic_compare_exchange_weak_explicit(
+                            &job->deq_state, &cur, nxt,
+                            memory_order_relaxed, memory_order_relaxed)) {
+                        claimed = (int32_t)(t - 1u);
+                        break;
+                    }
                 }
+                job->cur_cpu_strip = claimed;
             }
             cli_spin_barrier_wait(&job->cpu_bar);
             int32_t m = job->cur_cpu_strip;
@@ -1112,12 +1156,17 @@ static int p2_try_cuda_hybrid_search(
     if (use_gpus < 1)             use_gpus = 1;
 
     int rem_th = nth - use_gpus;
-    int want_cpu_co = (p2_cuda_cfg_hybrid_cpu() != 0) && (rem_th >= 8) && (n_strips >= (uint32_t)(use_gpus * 10));
+    uint32_t min_co_strips = (strip_bp <= 16384u) ? (uint32_t)(use_gpus * 4) : (uint32_t)(use_gpus * 16);
+    int cfg_hyb = p2_cuda_cfg_hybrid_cpu();
+    /* Auto (-1): enable Pass-1 CPU tail-stealing when spare threads exist beyond 32-thread Pass-2 Replay
+     * (e.g. 72T Socket-0 or 144T Dual-Socket); Explicit (1): enable whenever rem_th >= 8 */
+    int want_cpu_co = ((cfg_hyb > 0 && rem_th >= 8) || (cfg_hyb < 0 && rem_th >= 44)) &&
+                      (n_strips >= min_co_strips);
     int n_rep_th = 1;
     int n_cpu_p1 = 0;
 
     if (want_cpu_co) {
-        int rep_target = (rem_th >= 48) ? 16 : ((rem_th >= 20) ? 8 : 4);
+        int rep_target = (rem_th >= 44) ? 32 : ((rem_th >= 24) ? 16 : 4);
         while ((n_rep_th << 1) <= rep_target && (n_rep_th << 1) <= 32) n_rep_th <<= 1;
         n_cpu_p1 = rem_th - n_rep_th;
         if (n_cpu_p1 < 4) {
@@ -1165,8 +1214,9 @@ static int p2_try_cuda_hybrid_search(
     job.use_gpus     = use_gpus;
     job.n_rep_th     = n_rep_th;
     job.n_cpu_p1     = n_cpu_p1;
-    job.strips       = strips;
+    job.strips        = strips;
     job.cur_cpu_strip = -1;
+    atomic_init(&job.deq_state, ((uint64_t)n_strips << 32) | 0ULL);
 
     cli_spin_barrier_init(&job.rep_bar, (uint32_t)n_rep_th);
     if (n_cpu_p1 > 0) {
