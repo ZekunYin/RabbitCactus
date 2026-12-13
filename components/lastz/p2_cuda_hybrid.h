@@ -140,8 +140,7 @@ static inline int p2_cuda_cfg_hybrid_cpu(void) {
     static int cached = -2;
     if (__builtin_expect(cached == -2, 0)) {
         const char *e = getenv("RABBITLASTZ_HYBRID_CPU");
-        if (!e || !e[0] || e[0] == 'a' || e[0] == 'A') cached = -1; /* auto */
-        else if (e[0] == '0') cached = 0;
+        if (!e || !e[0] || e[0] == '0') cached = 0;
         else cached = 1;
     }
     return cached;
