@@ -279,6 +279,34 @@ void block_appendCapsAndSequencesToBuffers(Block *block,
     *seqsCount = sCnt;
 }
 
+void block_writeCapsAscendingFilteredSeqs(Block *block, Cap **dstCaps, int64_t expectedDeg,
+        Sequence **seqFilter8k, Sequence ***seqsBuf, int64_t *seqsCount, int64_t *seqsCap) {
+    block = block_getPositiveOrientation(block);
+    int64_t pos = 2 * expectedDeg;
+    for (Segment *s = block_getContents(block)->firstSegment; s != NULL; s = segment_getContents(s)->nSegment) {
+        pos -= 2;
+        assert(pos >= 0);
+        Cap *c5 = cap_getPositiveOrientation(segment_get5Cap(s));
+        Cap *c3 = cap_getPositiveOrientation(segment_get3Cap(s));
+        dstCaps[pos] = c5;
+        dstCaps[pos + 1] = c3;
+        Sequence *seq = cap_getSequence(c5);
+        if (seq != NULL) {
+            uint32_t slot = (uint32_t)((((uintptr_t)seq >> 5) * (uintptr_t)2654435761u) & (uintptr_t)8191u);
+            if (seqFilter8k[slot] != seq) {
+                seqFilter8k[slot] = seq;
+                if (*seqsCount == *seqsCap) {
+                    int64_t newCap = *seqsCap < 256 ? 256 : (*seqsCap * 2);
+                    *seqsBuf = st_realloc(*seqsBuf, (size_t)newCap * sizeof(Sequence *));
+                    *seqsCap = newCap;
+                }
+                (*seqsBuf)[(*seqsCount)++] = seq;
+            }
+        }
+    }
+    assert(pos == 0);
+}
+
 void block_addInstance(Block *block, Segment *segment) {
     assert(end_isBlock(block));
     segment = segment_getPositiveOrientation(segment);

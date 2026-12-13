@@ -378,6 +378,21 @@ void cap_makeAdjacent(Cap *cap, Cap *cap2) {
     *cap_getAdjacencyP(cap2) = cap_forward(cap2) ? cap : cap_getReverse(cap);
 }
 
+void cap_clearAdjacencySlot(Cap *cap) {
+    *cap_getAdjacencyP(cap) = NULL;
+}
+
+void cap_linkAdjacentAssumedClear(Cap *cap, Cap *cap2) {
+    cap = cap_getStrand(cap) ? cap : cap_getReverse(cap);
+    cap2 = cap_getStrand(cap2) ? cap2 : cap_getReverse(cap2);
+    assert(cap != cap2);
+    assert(cap_getEvent(cap) == cap_getEvent(cap2));
+    assert(*cap_getAdjacencyP(cap) == NULL);
+    assert(*cap_getAdjacencyP(cap2) == NULL);
+    *cap_getAdjacencyP(cap) = cap_forward(cap) ? cap2 : cap_getReverse(cap2);
+    *cap_getAdjacencyP(cap2) = cap_forward(cap2) ? cap : cap_getReverse(cap);
+}
+
 
 Cap *cap_getAdjacency(Cap *cap) {
     Cap *connectedCap = *cap_getAdjacencyP(cap);

@@ -441,15 +441,31 @@ void stCactusGraph_collapseToCactus(stCactusGraph *graph, void *(*mergeNodeObjec
         st_errAbort("Cactus graph has %" PRIi64 " edge ends, exceeding the limit of the 3-edge-connected component algorithm", edgeEndNumber);
     }
     int *adj = st_malloc((edgeEndNumber > 0 ? edgeEndNumber : 1) * sizeof(int));
-    int64_t k = 0;
-    for (stCactusNode *node = graph->firstNode; node != NULL; node = node->nextNode) {
-        stCactusNodeEdgeEndIt edgeEndIt = stCactusNode_getEdgeEndIt(node);
-        stCactusEdgeEnd *edgeEnd;
-        while ((edgeEnd = stCactusNodeEdgeEndIt_getNext(&edgeEndIt)) != NULL) {
-            adj[k++] = stCactusEdgeEnd_getOtherNode(edgeEnd)->index;
+#if defined(_OPENMP)
+    if (nodeNumber >= 16384 && !omp_in_parallel() && omp_get_max_threads() > 1) {
+        #pragma omp parallel for schedule(static)
+        for (int64_t ni = 0; ni < nodeNumber; ni++) {
+            int64_t out = offsets[ni];
+            stCactusNodeEdgeEndIt edgeEndIt = stCactusNode_getEdgeEndIt(nodes[ni]);
+            stCactusEdgeEnd *edgeEnd;
+            while ((edgeEnd = stCactusNodeEdgeEndIt_getNext(&edgeEndIt)) != NULL) {
+                adj[out++] = stCactusEdgeEnd_getOtherNode(edgeEnd)->index;
+            }
+            assert(out == offsets[ni + 1]);
         }
+    } else
+#endif
+    {
+        int64_t k = 0;
+        for (stCactusNode *node = graph->firstNode; node != NULL; node = node->nextNode) {
+            stCactusNodeEdgeEndIt edgeEndIt = stCactusNode_getEdgeEndIt(node);
+            stCactusEdgeEnd *edgeEnd;
+            while ((edgeEnd = stCactusNodeEdgeEndIt_getNext(&edgeEndIt)) != NULL) {
+                adj[k++] = stCactusEdgeEnd_getOtherNode(edgeEnd)->index;
+            }
+        }
+        assert(k == edgeEndNumber);
     }
-    assert(k == edgeEndNumber);
     int *members, *starts, componentNumber;
     stThreeEdgeConnected_getComponents(nodeNumber, offsets, adj, &members, &starts, &componentNumber);
     //Now do the merging
@@ -915,6 +931,15 @@ stList *stCactusNode_getChains(stCactusNode *startNode) {
     return chainStack;
 }
 
+static inline bool stCactusNode_isPureDegree2ChainLink(const stCactusNode *node) {
+    const stCactusEdgeEnd *e1 = node->head;
+    if (e1 == NULL) return true;
+    const stCactusEdgeEnd *e2 = e1->nEdgeEnd;
+    if (e2 == NULL || e2->nEdgeEnd != NULL) return false;
+    return !stCactusEdgeEnd_isChainEnd((stCactusEdgeEnd *)e1) &&
+           !stCactusEdgeEnd_isChainEnd((stCactusEdgeEnd *)e2);
+}
+
 stCactusNode *stCactusGraph_breakChainsByEndsNotInChains(stCactusGraph *graph,
         stCactusNode *startNode, void *(*mergeNodeObjects)(void *, void *),
         bool (*endIsNotInChain)(stCactusEdgeEnd *, void *extraArg), void *extraArg) {
@@ -922,7 +947,7 @@ stCactusNode *stCactusGraph_breakChainsByEndsNotInChains(stCactusGraph *graph,
      * Removes all ends that return non-zero from endIsNotInChain from within internal links within chains, breaking them down deterministically and correctly, in that
      * all resulting chains are maximal given this constraint. Returns the startNode, which may change due to merges.
      */
-    //First call function recursively
+    //First call function recursively on child nodes that actually have incident sub-chains
     stCactusNodeEdgeEndIt edgeIterator = stCactusNode_getEdgeEndIt(startNode);
     stCactusEdgeEnd *edgeEnd;
     while ((edgeEnd = stCactusNodeEdgeEndIt_getNext(&edgeIterator))) {
@@ -930,8 +955,12 @@ stCactusNode *stCactusGraph_breakChainsByEndsNotInChains(stCactusGraph *graph,
         if (stCactusEdgeEnd_isChainEnd(edgeEnd) && stCactusEdgeEnd_getLinkOrientation(edgeEnd)) {
             stCactusEdgeEnd *edgeEnd2 = stCactusEdgeEnd_getOtherEdgeEnd(edgeEnd);
             while(stCactusEdgeEnd_getNode(edgeEnd2) != startNode) {
-                stCactusGraph_breakChainsByEndsNotInChains(graph, stCactusEdgeEnd_getNode(edgeEnd2), mergeNodeObjects, endIsNotInChain, extraArg);
-                edgeEnd2 = stCactusEdgeEnd_getOtherEdgeEnd(stCactusEdgeEnd_getLink(edgeEnd2));
+                stCactusNode *childNode = stCactusEdgeEnd_getNode(edgeEnd2);
+                stCactusEdgeEnd *nextEdgeEnd2 = stCactusEdgeEnd_getOtherEdgeEnd(stCactusEdgeEnd_getLink(edgeEnd2));
+                if (!stCactusNode_isPureDegree2ChainLink(childNode)) {
+                    stCactusGraph_breakChainsByEndsNotInChains(graph, childNode, mergeNodeObjects, endIsNotInChain, extraArg);
+                }
+                edgeEnd2 = nextEdgeEnd2;
             }
             assert(stCactusEdgeEnd_getLink(edgeEnd2) == edgeEnd);
             assert(stCactusEdgeEnd_isChainEnd(edgeEnd2));
@@ -940,12 +969,32 @@ stCactusNode *stCactusGraph_breakChainsByEndsNotInChains(stCactusGraph *graph,
             assert(stCactusEdgeEnd_getLinkOrientation(edgeEnd));
         }
     }
-    //Now process the chains we have for this node
-    stList *chainStack = stCactusNode_getChains(startNode);
-    while(stList_length(chainStack) > 0) {
-        startNode = stCactusGraph_breakChainByEndsNotInChain(graph, stList_pop(chainStack), mergeNodeObjects, endIsNotInChain, extraArg);
+    //Now process the chains we have for this node without heap allocation in the common case
+    stCactusEdgeEnd *stackChains[32];
+    stCactusEdgeEnd **chains = stackChains;
+    int64_t nChains = 0, capChains = 32;
+    edgeIterator = stCactusNode_getEdgeEndIt(startNode);
+    while ((edgeEnd = stCactusNodeEdgeEndIt_getNext(&edgeIterator))) {
+        if (stCactusEdgeEnd_isChainEnd(edgeEnd) && stCactusEdgeEnd_getLinkOrientation(edgeEnd)) {
+            if (nChains == capChains) {
+                int64_t newCap = capChains * 2;
+                if (chains == stackChains) {
+                    chains = st_malloc((size_t)newCap * sizeof(stCactusEdgeEnd *));
+                    for (int64_t i = 0; i < nChains; i++) chains[i] = stackChains[i];
+                } else {
+                    chains = st_realloc(chains, (size_t)newCap * sizeof(stCactusEdgeEnd *));
+                }
+                capChains = newCap;
+            }
+            chains[nChains++] = edgeEnd;
+        }
     }
-    stList_destruct(chainStack);
+    while (nChains > 0) {
+        startNode = stCactusGraph_breakChainByEndsNotInChain(graph, chains[--nChains], mergeNodeObjects, endIsNotInChain, extraArg);
+    }
+    if (chains != stackChains) {
+        free(chains);
+    }
     return startNode;
 }
 

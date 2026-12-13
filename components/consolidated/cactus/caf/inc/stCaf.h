@@ -175,6 +175,10 @@ void stCaf_addAdjacencies(Flower *flower);
 
 void stCaf_addAdjacenciesWithScratch(Flower *flower, void **scratchBuf, int64_t *scratchCap);
 
+void stCaf_addAdjacenciesParallel(Flower *flower);
+
+void stCaf_refreshLiveLease(void);
+
 /*
  * Takes a pinch graph for a flower and adds the alignments it contains back to the flower as a cactus.
  */

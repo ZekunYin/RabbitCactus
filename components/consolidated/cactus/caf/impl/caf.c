@@ -23,6 +23,10 @@ static inline void stCaf_refreshLease(void) {
     }
 }
 
+void stCaf_refreshLiveLease(void) {
+    stCaf_refreshLease();
+}
+
 double stCaf_now(void) {
 #if defined(_OPENMP)
     return omp_get_wtime();
@@ -576,7 +580,9 @@ static void caf_impl(Flower *flower, CactusParams *params,
                 stCaf_meltChains(flower, threadSet, minimumChainLengthForMeltingRound, 0, INT64_MAX);
                 cactus_retentionGuard();
             } st_logDebug("Last melting round of cycle with a minimum chain length of %" PRIi64 " \n", minimumChainLength);
+            stCaf_refreshLease();
             stCaf_meltChains(flower, threadSet, minimumChainLength, breakChainsAtReverseTandems, maximumMedianSequenceLengthBetweenLinkedEnds);
+            stCaf_refreshLease();
             //This does the filtering of blocks that do not have the required species/tree-coverage/degree.
             stCaf_melt(flower, threadSet, blockFilterFn, fa, blockTrim, 0, 0, INT64_MAX);
             cactus_retentionGuard();

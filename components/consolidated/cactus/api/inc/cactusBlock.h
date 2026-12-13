@@ -28,6 +28,9 @@ void block_appendCapsAndSequencesToBuffers(Block *block,
         Cap ***capsBuf, int64_t *capsCount, int64_t *capsCap,
         Sequence ***seqsBuf, int64_t *seqsCount, int64_t *seqsCap);
 
+void block_writeCapsAscendingFilteredSeqs(Block *block, Cap **dstCaps, int64_t expectedDeg,
+        Sequence **seqFilter8k, Sequence ***seqsBuf, int64_t *seqsCount, int64_t *seqsCap);
+
 /*
  * Returns string name of the block.
  */

@@ -4,6 +4,7 @@
  * Released under the MIT license, see LICENSE.txt
  */
 
+#include <string.h>
 #include "cactusGlobalsPrivate.h"
 
 ////////////////////////////////////////////////
@@ -791,6 +792,26 @@ void flower_finalizeDeferredCapsAndSequences(Flower *flower,
             if (uniq < total) {
                 stList_removeInterval(flower->sequences, uniq, total - uniq);
             }
+        }
+    }
+}
+
+void flower_replaceCapsAndSequencesSorted(Flower *flower,
+        Cap **sortedCaps, int64_t capCount,
+        Sequence **sortedUniqueSeqs, int64_t seqCount) {
+    assert(flower->caps2 == NULL);
+    if (sortedCaps != NULL) {
+        stList_destruct(flower->caps);
+        flower->caps = stList_construct2(capCount);
+        if (capCount > 0) {
+            memcpy(stList_getBackingArray(flower->caps), sortedCaps, (size_t)capCount * sizeof(Cap *));
+        }
+    }
+    if (sortedUniqueSeqs != NULL) {
+        stList_destruct(flower->sequences);
+        flower->sequences = stList_construct2(seqCount);
+        if (seqCount > 0) {
+            memcpy(stList_getBackingArray(flower->sequences), sortedUniqueSeqs, (size_t)seqCount * sizeof(Sequence *));
         }
     }
 }

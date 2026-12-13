@@ -116,6 +116,10 @@ Sequence *cap_getSequence(Cap *cap);
  */
 void cap_makeAdjacent(Cap *cap, Cap *cap2);
 
+void cap_clearAdjacencySlot(Cap *cap);
+
+void cap_linkAdjacentAssumedClear(Cap *cap, Cap *cap2);
+
 /*
  * Sets any adjacent ends for the first adjacency of the instance to NULL;
  */

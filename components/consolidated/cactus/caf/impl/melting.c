@@ -253,7 +253,7 @@ int64_t stCaf_melt(Flower *flower, stPinchThreadSet *threadSet, bool blockFilter
     //Now heal up the trivial boundaries
     stCaf_joinTrivialBoundaries(threadSet);
     double joinTime = stCaf_now() - t;
-    if (getenv("RC_CONS_TIMING") != NULL) {
+    if (getenv("RC_CONS_TIMING") != NULL && flower_getName(flower) == 0) {
         st_logInfo("caf-timing: melt minChain=%" PRIi64 " trim %.3fs filter %.3fs graph %.3fs scan %.3fs delete %.3fs join %.3fs destroyed %" PRIi64 "\n",
                    minimumChainLength, trimTime, filterTime, graphTime, scanTime, deleteTime, joinTime, blocksDestroyed);
     } else {
@@ -883,6 +883,7 @@ static int64_t totalAlignedBases(stList *blocks) {
 int64_t stCaf_meltRecoverableChains(Flower *flower, stPinchThreadSet *threadSet, bool breakChainsAtReverseTandems, int64_t maximumMedianSpacingBetweenLinkedEnds, bool (*recoverabilityFilter)(stCactusEdgeEnd *, Flower *), int64_t maxNumIterations, int64_t maxRecoverableChainLength) {
     int64_t iteration = 0, totalBlocksDestroyed = 0;
     while (maxNumIterations-- > 0) {
+        stCaf_refreshLiveLease();
         double t = stCaf_now();
         stCafComponentGraphs *cg = stCaf_buildComponentCactusGraphs(flower, threadSet, 0, 0,
                                                                       0.0, breakChainsAtReverseTandems, maximumMedianSpacingBetweenLinkedEnds);

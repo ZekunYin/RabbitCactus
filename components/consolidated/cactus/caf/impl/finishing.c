@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <string.h>
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -29,6 +30,7 @@ typedef struct _cafPendingEndCopy {
 typedef struct _cafFinishState {
     Flower *parentFlower;
     Flower **nodeFlowers;
+    Group **nodeGroups;
     uint8_t *flowerAlive;
     int64_t numNodes;
     CafPendingBlock *blocks;
@@ -104,11 +106,44 @@ static void setPinchEndsToEnds(stPinchThreadSet *threadSet, Flower *parentFlower
 
 // Functions used to build the empty flower hierarchy
 
+static inline bool isPureDegree2BlockLinkNode(stCactusNode *cactusNode,
+                                              stCactusEdgeEnd *ee1,
+                                              stCactusEdgeEnd *ee2,
+                                              stPinchComponent *deadEndComponent) {
+    if (stCactusEdgeEnd_isChainEnd(ee1) || stCactusEdgeEnd_isChainEnd(ee2)) {
+        return false;
+    }
+    stCactusNodeEdgeEndIt it = stCactusNode_getEdgeEndIt(cactusNode);
+    stCactusEdgeEnd *a = stCactusNodeEdgeEndIt_getNext(&it);
+    stCactusEdgeEnd *b = stCactusNodeEdgeEndIt_getNext(&it);
+    if (a == NULL || b == NULL || stCactusNodeEdgeEndIt_getNext(&it) != NULL) {
+        return false;
+    }
+    if (!((a == ee1 && b == ee2) || (a == ee2 && b == ee1))) {
+        return false;
+    }
+    stPinchComponent *comp = stCactusNode_getObject(cactusNode);
+    if (comp == NULL || comp->next != NULL || comp == deadEndComponent || comp->length != 2) {
+        return false;
+    }
+    stPinchEnd *pe0 = comp->ends[0];
+    stPinchEnd *pe1 = comp->ends[1];
+    if (pe0 == pe1) {
+        return false;
+    }
+    if (stPinchEnd_getData(pe0) != NULL || stPinchEnd_getData(pe1) != NULL) {
+        return false;
+    }
+    stPinchEnd *eObj1 = stCactusEdgeEnd_getObject(ee1);
+    stPinchEnd *eObj2 = stCactusEdgeEnd_getObject(ee2);
+    return (eObj1 == pe0 && eObj2 == pe1) || (eObj1 == pe1 && eObj2 == pe0);
+}
+
 static stList *makeEmptyFlowers(stCactusNode *cactusNode, Flower *flower, stPinchThreadSet *threadSet,
-                                CafFinishState *state, bool isRoot);
+                                stPinchComponent *deadEndComponent, CafFinishState *state, bool isRoot);
 
 static void makeEmptyFlowers2(stCactusEdgeEnd *cactusEdgeEnd, Flower *flower, stPinchThreadSet *threadSet,
-                              CafFinishState *state, stList *containedStubEnds) {
+                              stPinchComponent *deadEndComponent, CafFinishState *state, stList *containedStubEnds) {
     // Iterate around a chain in the flower creating the nested flowers
     cactusEdgeEnd = stCactusEdgeEnd_getOtherEdgeEnd(cactusEdgeEnd);
     if (!stCactusEdgeEnd_isChainEnd(cactusEdgeEnd)) { //We have a non-trivial chain
@@ -121,22 +156,28 @@ static void makeEmptyFlowers2(stCactusEdgeEnd *cactusEdgeEnd, Flower *flower, st
 
             // Make a new group
             Group *group = group_construct2(flower);
-
-            //Make a nested flower
-            Flower *nestedFlower = group_makeEmptyNestedFlower(group);
-
             int64_t childIdx = stCactusNode_getIndex(cactusNode);
-            assert(state->nodeFlowers[childIdx] == NULL);
-            state->nodeFlowers[childIdx] = nestedFlower;
+            assert(state->nodeFlowers[childIdx] == NULL && state->nodeGroups[childIdx] == NULL);
 
-            //Fill out stack
-            stList *nestedStubEnds =
-                    makeEmptyFlowers(cactusNode, nestedFlower, threadSet, state, 0);
-            assert(nestedStubEnds != NULL);
+            if (isPureDegree2BlockLinkNode(cactusNode, cactusEdgeEnd, linkedCactusEdgeEnd, deadEndComponent)) {
+                // Pure degree-2 block-link leaf node: nestedFlower has 0 sub-chains, 0 blocks, and 0 parent stub ends,
+                // so fillOutFlowers would create 1 inner Group + 1 inner Chain (2 unique IDs) and immediately destruct
+                // nestedFlower back into a leaf group. Record group directly and reserve those 2 IDs at fillOutChain time.
+                state->nodeGroups[childIdx] = group;
+            } else {
+                //Make a nested flower
+                Flower *nestedFlower = group_makeEmptyNestedFlower(group);
+                state->nodeFlowers[childIdx] = nestedFlower;
 
-            // Add all the stub ends in the nested flower
-            stList_appendAll(containedStubEnds, nestedStubEnds);
-            stList_destruct(nestedStubEnds);
+                //Fill out stack
+                stList *nestedStubEnds =
+                        makeEmptyFlowers(cactusNode, nestedFlower, threadSet, deadEndComponent, state, 0);
+                assert(nestedStubEnds != NULL);
+
+                // Add all the stub ends in the nested flower
+                stList_appendAll(containedStubEnds, nestedStubEnds);
+                stList_destruct(nestedStubEnds);
+            }
 
             // Move to the next link in the chain
             cactusEdgeEnd = stCactusEdgeEnd_getOtherEdgeEnd(linkedCactusEdgeEnd);
@@ -152,7 +193,7 @@ static int sort_pinch_ends(const void *a, const void *b) {
 }
 
 static stList *makeEmptyFlowers(stCactusNode *cactusNode, Flower *flower, stPinchThreadSet *threadSet,
-                                CafFinishState *state, bool isRoot) {
+                                stPinchComponent *deadEndComponent, CafFinishState *state, bool isRoot) {
     stList *containedStubEnds = stList_construct(); // The stub ends that are contained in this flower or nested
     // versions of it
 
@@ -162,7 +203,7 @@ static stList *makeEmptyFlowers(stCactusNode *cactusNode, Flower *flower, stPinc
     while ((cactusEdgeEnd = stCactusNodeEdgeEndIt_getNext(&cactusEdgeEndIt))) { // For each end
         // If is a chain end and in the right orientation
         if (stCactusEdgeEnd_isChainEnd(cactusEdgeEnd) && stCactusEdgeEnd_getLinkOrientation(cactusEdgeEnd)) {
-            makeEmptyFlowers2(cactusEdgeEnd, flower, threadSet,
+            makeEmptyFlowers2(cactusEdgeEnd, flower, threadSet, deadEndComponent,
                               state, containedStubEnds); // Make the empty flowers
         }
     }
@@ -293,12 +334,10 @@ static void fillOutChain(stCactusEdgeEnd *cactusEdgeEnd, Flower *flower, int64_t
 
             if(fillOutNestedFlowers) {
                 stCactusNode *cactusNode = stCactusEdgeEnd_getNode(cactusEdgeEnd);
+                assert(cactusNode == stCactusEdgeEnd_getNode(linkedCactusEdgeEnd));
                 int64_t childIdx = stCactusNode_getIndex(cactusNode);
                 Flower *nestedFlower = state->nodeFlowers[childIdx];
-                assert(nestedFlower != NULL);
-
-                assert(cactusNode == stCactusEdgeEnd_getNode(linkedCactusEdgeEnd));
-                Group *group = flower_getParentGroup(nestedFlower);
+                Group *group = nestedFlower != NULL ? flower_getParentGroup(nestedFlower) : state->nodeGroups[childIdx];
                 assert(group != NULL);
                 End *end1 = convertCactusEdgeEndToEnd(cactusEdgeEnd, flower);
                 End *end2 = convertCactusEdgeEndToEnd(linkedCactusEdgeEnd, flower);
@@ -320,36 +359,41 @@ static void fillOutChain(stCactusEdgeEnd *cactusEdgeEnd, Flower *flower, int64_t
                 assert(end_getGroup(end2) == group);
                 link_construct(end1, end2, group, chain);
 
-                stPinchEnd *pe1 = stCactusEdgeEnd_getObject(cactusEdgeEnd);
-                stPinchEnd *pe2 = stCactusEdgeEnd_getObject(linkedCactusEdgeEnd);
+                if (nestedFlower == NULL) {
+                    // Exact 2 unique IDs that makeTangles (1 inner Group + 1 inner Chain) consumed before flower_destruct.
+                    (void)cactusDisk_getUniqueIDInterval(flower_getCactusDisk(flower), 2);
+                } else {
+                    stPinchEnd *pe1 = stCactusEdgeEnd_getObject(cactusEdgeEnd);
+                    stPinchEnd *pe2 = stCactusEdgeEnd_getObject(linkedCactusEdgeEnd);
 
-                //Add ends to nested flower in ascending Name order
-                if (end_getName(end1) > end_getName(end2)) {
-                    End *e = end1;
-                    end1 = end2;
-                    end2 = e;
-                    stPinchEnd *pe = pe1;
-                    pe1 = pe2;
-                    pe2 = pe;
-                }
-                if (flower_getEnd(nestedFlower, end_getName(end1)) == NULL) {
-                    End *d1 = stPinchEnd_getData(pe1);
-                    End *orig1 = end_partOfBlock(d1) ? end_getPositiveOrientation(d1) : flower_getEnd(parentFlower, end_getName(end1));
-                    assert(orig1 != NULL);
-                    End *ec1 = end_copyConstructShell(end1, nestedFlower);
-                    cafFinishState_addEndCopy(state, ec1, orig1, childIdx);
-                }
-                if (flower_getEnd(nestedFlower, end_getName(end2)) == NULL) {
-                    End *d2 = stPinchEnd_getData(pe2);
-                    End *orig2 = end_partOfBlock(d2) ? end_getPositiveOrientation(d2) : flower_getEnd(parentFlower, end_getName(end2));
-                    assert(orig2 != NULL);
-                    End *ec2 = end_copyConstructShell(end2, nestedFlower);
-                    cafFinishState_addEndCopy(state, ec2, orig2, childIdx);
-                }
+                    //Add ends to nested flower in ascending Name order
+                    if (end_getName(end1) > end_getName(end2)) {
+                        End *e = end1;
+                        end1 = end2;
+                        end2 = e;
+                        stPinchEnd *pe = pe1;
+                        pe1 = pe2;
+                        pe2 = pe;
+                    }
+                    if (flower_getEnd(nestedFlower, end_getName(end1)) == NULL) {
+                        End *d1 = stPinchEnd_getData(pe1);
+                        End *orig1 = end_partOfBlock(d1) ? end_getPositiveOrientation(d1) : flower_getEnd(parentFlower, end_getName(end1));
+                        assert(orig1 != NULL);
+                        End *ec1 = end_copyConstructShell(end1, nestedFlower);
+                        cafFinishState_addEndCopy(state, ec1, orig1, childIdx);
+                    }
+                    if (flower_getEnd(nestedFlower, end_getName(end2)) == NULL) {
+                        End *d2 = stPinchEnd_getData(pe2);
+                        End *orig2 = end_partOfBlock(d2) ? end_getPositiveOrientation(d2) : flower_getEnd(parentFlower, end_getName(end2));
+                        assert(orig2 != NULL);
+                        End *ec2 = end_copyConstructShell(end2, nestedFlower);
+                        cafFinishState_addEndCopy(state, ec2, orig2, childIdx);
+                    }
 
-                //Fill out stack
-                fillOutFlowers(cactusNode, nestedFlower, orientation, threadSet,
-                               parentFlower, deadEndComponent, state);
+                    //Fill out stack
+                    fillOutFlowers(cactusNode, nestedFlower, orientation, threadSet,
+                                   parentFlower, deadEndComponent, state);
+                }
             }
 
             cactusEdgeEnd = stCactusEdgeEnd_getOtherEdgeEnd(linkedCactusEdgeEnd);
@@ -461,6 +505,269 @@ static void fillOutFlowers(stCactusNode *cactusNode, Flower *flower, bool orient
 
 //Main function
 
+static int cmpCapPtrByName(const void *a, const void *b) {
+    return cactusMisc_nameCompare(cap_getName(*(Cap * const *)a), cap_getName(*(Cap * const *)b));
+}
+
+static int cmpSeqPtrByName(const void *a, const void *b) {
+    return cactusMisc_nameCompare(sequence_getName(*(Sequence * const *)a), sequence_getName(*(Sequence * const *)b));
+}
+
+#if defined(_OPENMP)
+static inline int64_t capPtrMergePathSplit(Cap * const *A, int64_t nA,
+                                           Cap * const *B, int64_t nB,
+                                           int64_t k) {
+    int64_t lo = (k > nB) ? (k - nB) : 0;
+    int64_t hi = (k < nA) ? k : nA;
+    while (lo < hi) {
+        int64_t mid = lo + ((hi - lo) >> 1);
+        if (cap_getName(A[mid]) <= cap_getName(B[k - mid - 1])) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+static void parallelSortCapPtrs(Cap **arr, int64_t n, int maxThreads) {
+    if (n <= 1) return;
+    int64_t minPar = 16384;
+    const char *htEnv = getenv("RC_CAF_HEAVY_THRESH");
+    if (htEnv != NULL) {
+        int64_t ht = atoll(htEnv);
+        if (ht > 0 && ht < minPar) minPar = ht;
+    }
+    if (n < minPar || maxThreads <= 1) {
+        qsort(arr, (size_t)n, sizeof(Cap *), cmpCapPtrByName);
+        return;
+    }
+    int64_t minChunk = minPar < 4096 ? (minPar > 4 ? minPar / 4 : 1) : 4096;
+    int64_t numChunks = 1;
+    while (numChunks < (int64_t)maxThreads && (n / (numChunks * 2)) >= minChunk) {
+        numChunks *= 2;
+    }
+    int64_t *bounds = st_malloc((size_t)(numChunks + 1) * sizeof(int64_t));
+    for (int64_t c = 0; c <= numChunks; c++) {
+        bounds[c] = (int64_t)((__int128)c * (__int128)n / (__int128)numChunks);
+    }
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int64_t c = 0; c < numChunks; c++) {
+        int64_t s = bounds[c], e = bounds[c + 1];
+        if (e - s > 1) {
+            qsort(&arr[s], (size_t)(e - s), sizeof(Cap *), cmpCapPtrByName);
+        }
+    }
+    Cap **tmpBuf = st_malloc((size_t)n * sizeof(Cap *));
+    Cap **src = arr;
+    Cap **dst = tmpBuf;
+    for (int64_t step = 1; step < numChunks; step *= 2) {
+        const int64_t numPairs = numChunks / (2 * step);
+        const int64_t slicesPerPair = ((int64_t)maxThreads * 2 + numPairs - 1) / numPairs;
+        const int64_t totalTasks = numPairs * slicesPerPair;
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int64_t task = 0; task < totalTasks; task++) {
+            const int64_t p = task / slicesPerPair;
+            const int64_t sl = task % slicesPerPair;
+            const int64_t c0 = p * 2 * step;
+            const int64_t sA = bounds[c0];
+            const int64_t eA = bounds[c0 + step];
+            const int64_t eB = bounds[c0 + 2 * step];
+            const int64_t nA = eA - sA, nB = eB - eA, tot = nA + nB;
+            const int64_t k0 = (int64_t)((__int128)sl * (__int128)tot / (__int128)slicesPerPair);
+            const int64_t k1 = (int64_t)((__int128)(sl + 1) * (__int128)tot / (__int128)slicesPerPair);
+            if (k1 <= k0) continue;
+            int64_t i = capPtrMergePathSplit(&src[sA], nA, &src[eA], nB, k0);
+            const int64_t i1 = capPtrMergePathSplit(&src[sA], nA, &src[eA], nB, k1);
+            int64_t j = k0 - i;
+            const int64_t j1 = k1 - i1;
+            int64_t out = sA + k0;
+            while (i < i1 && j < j1) {
+                if (cap_getName(src[sA + i]) <= cap_getName(src[eA + j])) {
+                    dst[out++] = src[sA + i++];
+                } else {
+                    dst[out++] = src[eA + j++];
+                }
+            }
+            if (i < i1) memcpy(&dst[out], &src[sA + i], (size_t)(i1 - i) * sizeof(Cap *));
+            else if (j < j1) memcpy(&dst[out], &src[eA + j], (size_t)(j1 - j) * sizeof(Cap *));
+        }
+        Cap **sw = src; src = dst; dst = sw;
+    }
+    if (src != arr) {
+        memcpy(arr, src, (size_t)n * sizeof(Cap *));
+    }
+    free(tmpBuf);
+    free(bounds);
+}
+
+static void finalizeHeavyFlowerParallel(Flower *F,
+                                        const CafPendingEndCopy *pEnds, const int64_t *ecOrder,
+                                        int64_t ecStart, int64_t ecEnd,
+                                        const CafPendingBlock *pBlocks, const int64_t *blkOrder,
+                                        int64_t blkStart, int64_t blkEnd) {
+    const int maxThreads = omp_get_max_threads();
+    Cap **ecCaps = NULL;
+    int64_t ecCapCnt = 0, ecCapCap = 0;
+    Sequence **ecSeqs = NULL;
+    int64_t ecSeqCnt = 0, ecSeqCap = 0;
+    for (int64_t k = ecStart; k < ecEnd; k++) {
+        const CafPendingEndCopy *ec = &pEnds[ecOrder[k]];
+        end_populateCopiedCapsDeferred(ec->dstEnd, ec->originEnd,
+                                       &ecCaps, &ecCapCnt, &ecCapCap,
+                                       &ecSeqs, &ecSeqCnt, &ecSeqCap);
+    }
+
+    const int64_t existCapCnt = flower_getCapNumber(F);
+    const int64_t prefixCapCnt = existCapCnt + ecCapCnt;
+    Cap **prefixCaps = NULL;
+    if (prefixCapCnt > 0) {
+        prefixCaps = st_malloc((size_t)prefixCapCnt * sizeof(Cap *));
+        for (int64_t i = 0; i < existCapCnt; i++) {
+            prefixCaps[i] = flower_getCapAt(F, i);
+        }
+        if (ecCapCnt > 0) {
+            memcpy(&prefixCaps[existCapCnt], ecCaps, (size_t)ecCapCnt * sizeof(Cap *));
+        }
+        if (prefixCapCnt > 1) {
+            parallelSortCapPtrs(prefixCaps, prefixCapCnt, maxThreads);
+        }
+    }
+    free(ecCaps);
+
+    const int64_t nBlk = blkEnd - blkStart;
+    int64_t *segOff = st_malloc((size_t)(nBlk + 1) * sizeof(int64_t));
+    #pragma omp parallel for schedule(static)
+    for (int64_t b = 0; b < nBlk; b++) {
+        segOff[b] = (int64_t)stPinchBlock_getDegree(pBlocks[blkOrder[blkStart + b]].pinchBlock);
+    }
+    int64_t totalSegs = 0;
+    for (int64_t b = 0; b < nBlk; b++) {
+        int64_t d = segOff[b];
+        segOff[b] = totalSegs;
+        totalSegs += d;
+    }
+    segOff[nBlk] = totalSegs;
+    const int64_t totalBlkCaps = 2 * totalSegs;
+
+    Cap **blkCaps = totalBlkCaps > 0 ? st_malloc((size_t)totalBlkCaps * sizeof(Cap *)) : NULL;
+    Sequence ***thrSeqBuf = st_calloc((size_t)maxThreads, sizeof(Sequence **));
+    int64_t *thrSeqCnt = st_calloc((size_t)maxThreads, sizeof(int64_t));
+    int64_t *thrSeqCap = st_calloc((size_t)maxThreads, sizeof(int64_t));
+
+    if (nBlk > 0) {
+        #pragma omp parallel num_threads(maxThreads)
+        {
+            const int tid = omp_get_thread_num();
+            Sequence **seqFilter = st_calloc(8192, sizeof(Sequence *));
+            #pragma omp for schedule(static)
+            for (int64_t b = 0; b < nBlk; b++) {
+                const CafPendingBlock *pb = &pBlocks[blkOrder[blkStart + b]];
+                const int64_t deg = segOff[b + 1] - segOff[b];
+                if (deg > 0) {
+                    block_writeCapsAscendingFilteredSeqs(pb->block, &blkCaps[2 * segOff[b]], deg,
+                                                         seqFilter, &thrSeqBuf[tid], &thrSeqCnt[tid], &thrSeqCap[tid]);
+                }
+            }
+            free(seqFilter);
+        }
+    }
+    free(segOff);
+
+    if (totalBlkCaps > 1) {
+        int unordered = 0;
+        #pragma omp parallel for schedule(static) reduction(|:unordered)
+        for (int64_t i = 1; i < totalBlkCaps; i++) {
+            if (cap_getName(blkCaps[i - 1]) > cap_getName(blkCaps[i])) {
+                unordered = 1;
+            }
+        }
+        if (unordered) {
+            parallelSortCapPtrs(blkCaps, totalBlkCaps, maxThreads);
+        }
+    }
+
+    const int64_t finalCapCnt = prefixCapCnt + totalBlkCaps;
+    Cap **finalCaps = NULL;
+    if (prefixCapCnt == 0) {
+        finalCaps = blkCaps;
+        blkCaps = NULL;
+    } else if (totalBlkCaps == 0) {
+        finalCaps = prefixCaps;
+        prefixCaps = NULL;
+    } else if (cap_getName(prefixCaps[prefixCapCnt - 1]) <= cap_getName(blkCaps[0])) {
+        finalCaps = st_malloc((size_t)finalCapCnt * sizeof(Cap *));
+        memcpy(finalCaps, prefixCaps, (size_t)prefixCapCnt * sizeof(Cap *));
+        #pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < totalBlkCaps; i++) {
+            finalCaps[prefixCapCnt + i] = blkCaps[i];
+        }
+    } else {
+        finalCaps = st_malloc((size_t)finalCapCnt * sizeof(Cap *));
+        int64_t i = 0, j = 0, out = 0;
+        while (i < prefixCapCnt && j < totalBlkCaps) {
+            if (cap_getName(prefixCaps[i]) <= cap_getName(blkCaps[j])) {
+                finalCaps[out++] = prefixCaps[i++];
+            } else {
+                finalCaps[out++] = blkCaps[j++];
+            }
+        }
+        if (i < prefixCapCnt) memcpy(&finalCaps[out], &prefixCaps[i], (size_t)(prefixCapCnt - i) * sizeof(Cap *));
+        if (j < totalBlkCaps) memcpy(&finalCaps[out], &blkCaps[j], (size_t)(totalBlkCaps - j) * sizeof(Cap *));
+    }
+    free(prefixCaps);
+    free(blkCaps);
+
+    const int64_t existSeqCnt = flower_getSequenceNumber(F);
+    int64_t rawSeqTotal = existSeqCnt + ecSeqCnt;
+    for (int t = 0; t < maxThreads; t++) rawSeqTotal += thrSeqCnt[t];
+    Sequence **allSeqs = rawSeqTotal > 0 ? st_malloc((size_t)rawSeqTotal * sizeof(Sequence *)) : NULL;
+    int64_t sPos = 0;
+    if (existSeqCnt > 0) {
+        Flower_SequenceIterator *sIt = flower_getSequenceIterator(F);
+        Sequence *sq;
+        while ((sq = flower_getNextSequence(sIt)) != NULL) {
+            allSeqs[sPos++] = sq;
+        }
+        flower_destructSequenceIterator(sIt);
+    }
+    if (ecSeqCnt > 0) {
+        memcpy(&allSeqs[sPos], ecSeqs, (size_t)ecSeqCnt * sizeof(Sequence *));
+        sPos += ecSeqCnt;
+    }
+    free(ecSeqs);
+    for (int t = 0; t < maxThreads; t++) {
+        if (thrSeqCnt[t] > 0) {
+            memcpy(&allSeqs[sPos], thrSeqBuf[t], (size_t)thrSeqCnt[t] * sizeof(Sequence *));
+            sPos += thrSeqCnt[t];
+        }
+        free(thrSeqBuf[t]);
+    }
+    free(thrSeqBuf);
+    free(thrSeqCnt);
+    free(thrSeqCap);
+
+    int64_t uniqSeqCnt = 0;
+    if (sPos > 0) {
+        qsort(allSeqs, (size_t)sPos, sizeof(Sequence *), cmpSeqPtrByName);
+        uniqSeqCnt = 1;
+        for (int64_t i = 1; i < sPos; i++) {
+            if (sequence_getName(allSeqs[i]) != sequence_getName(allSeqs[uniqSeqCnt - 1])) {
+                allSeqs[uniqSeqCnt++] = allSeqs[i];
+            }
+        }
+    }
+
+    flower_replaceCapsAndSequencesSorted(F,
+                                         finalCapCnt > 0 ? finalCaps : NULL, finalCapCnt,
+                                         uniqSeqCnt > 0 ? allSeqs : NULL, uniqSeqCnt);
+    free(finalCaps);
+    free(allSeqs);
+
+    stCaf_addAdjacenciesParallel(F);
+}
+#endif
+
 static void stCaf_convertCactusGraphToFlowers(stCactusGraph *cactusGraph, stPinchThreadSet *threadSet,
                                               stCactusNode *startCactusNode, Flower *parentFlower,
                                               stPinchComponent *deadEndComponent) {
@@ -477,10 +784,25 @@ static void stCaf_convertCactusGraphToFlowers(stCactusGraph *cactusGraph, stPinc
     stCactusGraphNodeIterator_destruct(nodeIt);
     assert(idx == numNodes);
 
+    Flower *stackNodeFlowers[64];
+    Group *stackNodeGroups[64];
+    uint8_t stackFlowerAlive[64];
+    const bool useStackNodes = (numNodes <= 64);
+
     CafFinishState state;
     state.parentFlower = parentFlower;
-    state.nodeFlowers = st_calloc((size_t)(numNodes > 0 ? numNodes : 1), sizeof(Flower *));
-    state.flowerAlive = st_calloc((size_t)(numNodes > 0 ? numNodes : 1), sizeof(uint8_t));
+    if (useStackNodes) {
+        memset(stackNodeFlowers, 0, sizeof(stackNodeFlowers));
+        memset(stackNodeGroups, 0, sizeof(stackNodeGroups));
+        memset(stackFlowerAlive, 0, sizeof(stackFlowerAlive));
+        state.nodeFlowers = stackNodeFlowers;
+        state.nodeGroups = stackNodeGroups;
+        state.flowerAlive = stackFlowerAlive;
+    } else {
+        state.nodeFlowers = st_calloc((size_t)numNodes, sizeof(Flower *));
+        state.nodeGroups = st_calloc((size_t)numNodes, sizeof(Group *));
+        state.flowerAlive = st_calloc((size_t)numNodes, sizeof(uint8_t));
+    }
     state.numNodes = numNodes;
     state.blocks = NULL;
     state.numBlocks = 0;
@@ -492,7 +814,7 @@ static void stCaf_convertCactusGraphToFlowers(stCactusGraph *cactusGraph, stPinc
 
     double endsHashTime = stCaf_now() - t;
     t = stCaf_now();
-    makeEmptyFlowers(startCactusNode, parentFlower, threadSet, &state, 1);
+    makeEmptyFlowers(startCactusNode, parentFlower, threadSet, deadEndComponent, &state, 1);
     double emptyFlowersTime = stCaf_now() - t;
     t = stCaf_now();
     fillOutFlowers(startCactusNode, parentFlower, 1, threadSet, parentFlower, deadEndComponent, &state);
@@ -525,24 +847,29 @@ static void stCaf_convertCactusGraphToFlowers(stCactusGraph *cactusGraph, stPinc
     t = stCaf_now();
 
     // Build per-flower CSR over PendingBlocks and live PendingEndCopies
-    int64_t *blkCounts = st_calloc((size_t)(numNodes + 1), sizeof(int64_t));
+    int64_t stackBlkCounts[65], stackBlkCursor[65], stackEcCounts[65], stackEcCursor[65];
+    int64_t *blkCounts = useStackNodes ? stackBlkCounts : st_calloc((size_t)(numNodes + 1), sizeof(int64_t));
+    if (useStackNodes) memset(stackBlkCounts, 0, (size_t)(numNodes + 1) * sizeof(int64_t));
     for (int64_t bi = 0; bi < numBlocks; bi++) {
         blkCounts[pBlocks[bi].flowerIdx + 1]++;
     }
     for (int64_t fi = 0; fi < numNodes; fi++) {
         blkCounts[fi + 1] += blkCounts[fi];
     }
-    int64_t *blkCursor = st_malloc((size_t)(numNodes + 1) * sizeof(int64_t));
+    int64_t *blkCursor = useStackNodes ? stackBlkCursor : st_malloc((size_t)(numNodes + 1) * sizeof(int64_t));
     for (int64_t fi = 0; fi <= numNodes; fi++) blkCursor[fi] = blkCounts[fi];
-    int64_t *blkOrder = st_malloc((size_t)(numBlocks > 0 ? numBlocks : 1) * sizeof(int64_t));
+    int64_t stackBlkOrder[64];
+    const bool useStackBlkOrder = (numBlocks <= 64);
+    int64_t *blkOrder = useStackBlkOrder ? stackBlkOrder : st_malloc((size_t)numBlocks * sizeof(int64_t));
     for (int64_t bi = 0; bi < numBlocks; bi++) {
         blkOrder[blkCursor[pBlocks[bi].flowerIdx]++] = bi;
     }
-    free(blkCursor);
+    if (!useStackNodes) free(blkCursor);
 
     const int64_t numEndCopies = state.numEndCopies;
     CafPendingEndCopy *pEnds = state.endCopies;
-    int64_t *ecCounts = st_calloc((size_t)(numNodes + 1), sizeof(int64_t));
+    int64_t *ecCounts = useStackNodes ? stackEcCounts : st_calloc((size_t)(numNodes + 1), sizeof(int64_t));
+    if (useStackNodes) memset(stackEcCounts, 0, (size_t)(numNodes + 1) * sizeof(int64_t));
     for (int64_t ei = 0; ei < numEndCopies; ei++) {
         int64_t fi = pEnds[ei].flowerIdx;
         if (state.flowerAlive[fi]) {
@@ -552,21 +879,53 @@ static void stCaf_convertCactusGraphToFlowers(stCactusGraph *cactusGraph, stPinc
     for (int64_t fi = 0; fi < numNodes; fi++) {
         ecCounts[fi + 1] += ecCounts[fi];
     }
-    int64_t *ecCursor = st_malloc((size_t)(numNodes + 1) * sizeof(int64_t));
+    int64_t *ecCursor = useStackNodes ? stackEcCursor : st_malloc((size_t)(numNodes + 1) * sizeof(int64_t));
     for (int64_t fi = 0; fi <= numNodes; fi++) ecCursor[fi] = ecCounts[fi];
     int64_t totalLiveEC = ecCounts[numNodes];
-    int64_t *ecOrder = st_malloc((size_t)(totalLiveEC > 0 ? totalLiveEC : 1) * sizeof(int64_t));
+    int64_t stackEcOrder[64];
+    const bool useStackEcOrder = (totalLiveEC <= 64);
+    int64_t *ecOrder = useStackEcOrder ? stackEcOrder : st_malloc((size_t)totalLiveEC * sizeof(int64_t));
     for (int64_t ei = 0; ei < numEndCopies; ei++) {
         int64_t fi = pEnds[ei].flowerIdx;
         if (state.flowerAlive[fi]) {
             ecOrder[ecCursor[fi]++] = ei;
         }
     }
-    free(ecCursor);
+    if (!useStackNodes) free(ecCursor);
 
-    // Parallel Pass B: Populate copied stub End Caps, sort Flower caps/sequences, and build Adjacencies per Flower
+    // Parallel Pass B:
+    // 1. Light flowers run concurrently across OpenMP threads.
+    // 2. Heavy flowers (>= 4096 blocks + endCopies, e.g. parentFlower) run intra-flower parallel across all threads.
+    const int maxThreads =
 #if defined(_OPENMP)
-    #pragma omp parallel if(numNodes >= 256 && omp_get_max_threads() > 1)
+        omp_in_parallel() ? 1 : omp_get_max_threads();
+#else
+        1;
+#endif
+    int64_t heavyThreshold = 4096;
+    const char *htEnv = getenv("RC_CAF_HEAVY_THRESH");
+    if (htEnv != NULL) {
+        int64_t ht = atoll(htEnv);
+        if (ht > 0) heavyThreshold = ht;
+    }
+    int64_t *heavyIdx = NULL;
+    int64_t numHeavy = 0, capHeavy = 0;
+    if (maxThreads > 1) {
+        for (int64_t fi = 0; fi < numNodes; fi++) {
+            if (!state.flowerAlive[fi]) continue;
+            int64_t items = (ecCounts[fi + 1] - ecCounts[fi]) + (blkCounts[fi + 1] - blkCounts[fi]);
+            if (items >= heavyThreshold) {
+                if (numHeavy == capHeavy) {
+                    capHeavy = capHeavy == 0 ? 16 : capHeavy * 2;
+                    heavyIdx = st_realloc(heavyIdx, (size_t)capHeavy * sizeof(int64_t));
+                }
+                heavyIdx[numHeavy++] = fi;
+            }
+        }
+    }
+
+#if defined(_OPENMP)
+    #pragma omp parallel if(numNodes >= 256 && maxThreads > 1)
 #endif
     {
         Cap **capBuf = NULL;
@@ -580,6 +939,10 @@ static void stCaf_convertCactusGraphToFlowers(stCactusGraph *cactusGraph, stPinc
 #endif
         for (int64_t fi = 0; fi < numNodes; fi++) {
             if (!state.flowerAlive[fi]) continue;
+            if (maxThreads > 1) {
+                int64_t items = (ecCounts[fi + 1] - ecCounts[fi]) + (blkCounts[fi + 1] - blkCounts[fi]);
+                if (items >= heavyThreshold) continue;
+            }
             Flower *F = state.nodeFlowers[fi];
             assert(F != NULL);
             int64_t nCaps = 0, nSeqs = 0;
@@ -602,19 +965,33 @@ static void stCaf_convertCactusGraphToFlowers(stCactusGraph *cactusGraph, stPinc
         free(seqBuf);
         free(adjScratch);
     }
+
+#if defined(_OPENMP)
+    for (int64_t hi = 0; hi < numHeavy; hi++) {
+        const int64_t fi = heavyIdx[hi];
+        finalizeHeavyFlowerParallel(state.nodeFlowers[fi],
+                                    pEnds, ecOrder, ecCounts[fi], ecCounts[fi + 1],
+                                    pBlocks, blkOrder, blkCounts[fi], blkCounts[fi + 1]);
+    }
+#endif
+    free(heavyIdx);
+
     double passBTime = stCaf_now() - t;
     t = stCaf_now();
 
-    free(blkCounts);
-    free(blkOrder);
-    free(ecCounts);
-    free(ecOrder);
+    if (!useStackNodes) {
+        free(blkCounts);
+        free(ecCounts);
+        free(state.nodeFlowers);
+        free(state.nodeGroups);
+        free(state.flowerAlive);
+    }
+    if (!useStackBlkOrder) free(blkOrder);
+    if (!useStackEcOrder) free(ecOrder);
     free(state.blocks);
     free(state.endCopies);
-    free(state.nodeFlowers);
-    free(state.flowerAlive);
     double cleanupTime = stCaf_now() - t;
-    if (getenv("RC_CONS_TIMING") != NULL) {
+    if (getenv("RC_CONS_TIMING") != NULL && flower_getName(parentFlower) == 0) {
         st_logInfo("caf-timing: convert endsHash %.3fs emptyFlowers %.3fs skeleton %.3fs passA %.3fs passB %.3fs cleanup %.3fs\n",
                    endsHashTime, emptyFlowersTime, skeletonTime, passATime, passBTime, cleanupTime);
     } else {
@@ -664,7 +1041,7 @@ void stCaf_finish(Flower *flower, stPinchThreadSet *threadSet, int64_t minLength
 
     //Cleanup
     stCaf_destructCactusGraph(cactusGraph, threadSet);
-    if (getenv("RC_CONS_TIMING") != NULL) {
+    if (getenv("RC_CONS_TIMING") != NULL && flower_getName(flower) == 0) {
         st_logInfo("caf-timing: finish graph %.3fs convert %.3fs destruct %.3fs\n", graphTime, convertTime, stCaf_now() - t);
     } else {
         st_logDebug("caf-timing: finish graph %.3fs convert %.3fs destruct %.3fs\n", graphTime, convertTime, stCaf_now() - t);

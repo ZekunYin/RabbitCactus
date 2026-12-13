@@ -379,6 +379,10 @@ void flower_finalizeDeferredCapsAndSequences(Flower *flower,
         Cap **extraCaps, int64_t extraCapCount,
         Sequence **extraSeqs, int64_t extraSeqCount);
 
+void flower_replaceCapsAndSequencesSorted(Flower *flower,
+        Cap **sortedCaps, int64_t capCount,
+        Sequence **sortedUniqueSeqs, int64_t seqCount);
+
 Cap *flower_getCapAt(Flower *flower, int64_t index);
 
 #endif
