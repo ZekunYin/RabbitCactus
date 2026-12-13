@@ -23,7 +23,9 @@ ISA ?= native
 BASE_INC := -I../../include -Ilz_glue -Ithird_party/libdeflate
 
 NVCC ?= $(shell if [ -x /usr/local/cuda/bin/nvcc ]; then echo /usr/local/cuda/bin/nvcc; elif command -v nvcc >/dev/null 2>&1; then command -v nvcc; fi)
-ifneq ($(NVCC),)
+ifeq ($(ISA),scalar)
+  ENABLE_CUDA ?= 0
+else ifneq ($(NVCC),)
   ENABLE_CUDA ?= 1
 else
   ENABLE_CUDA ?= 0
