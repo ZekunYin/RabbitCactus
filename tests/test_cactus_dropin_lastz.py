@@ -32,17 +32,19 @@ def ensure_scalar_ref():
         return SCALAR_LASTZ
     tmp_dir = Path(tempfile.mkdtemp(prefix="rlz_scalar_build_"))
     try:
-        shutil.copytree(ROOT / "components" / "lastz", tmp_dir / "src")
+        src_dir = tmp_dir / "components" / "lastz"
+        shutil.copytree(ROOT / "include", tmp_dir / "include")
+        shutil.copytree(ROOT / "components" / "lastz", src_dir)
         subprocess.run(
-            ["make", "-C", str(tmp_dir / "src"), "clean"],
+            ["make", "-C", str(src_dir), "clean"],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         cc = os.environ.get("CC", "gcc")
         subprocess.run(
-            ["make", "-C", str(tmp_dir / "src"), f"CC={cc}", "ISA=scalar", "-j8", "rabbitlastz"],
+            ["make", "-C", str(src_dir), f"CC={cc}", "ISA=scalar", "ENABLE_CUDA=0", "-j8", "rabbitlastz"],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
-        shutil.copy2(tmp_dir / "src" / "rabbitlastz", SCALAR_LASTZ)
+        shutil.copy2(src_dir / "rabbitlastz", SCALAR_LASTZ)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return SCALAR_LASTZ
