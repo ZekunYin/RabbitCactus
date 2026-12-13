@@ -43,7 +43,7 @@ void stCaf_ensureEndsAreDistinct(stPinchThreadSet *threadSet) {
      */
     const int64_t nThreads = stPinchThreadSet_getSize(threadSet);
 #if defined(_OPENMP)
-    if (nThreads >= 64 && omp_get_max_threads() > 1) {
+    if (nThreads >= 64 && !omp_in_parallel() && omp_get_max_threads() > 1) {
         stPinchThread **allThreads = st_malloc((size_t)nThreads * sizeof(stPinchThread *));
         uint8_t *hasBlock = st_calloc((size_t)nThreads, sizeof(uint8_t));
         stPinchThreadSetIt threadIt = stPinchThreadSet_getIt(threadSet);
@@ -180,7 +180,7 @@ void stCaf_anneal(stPinchThreadSet *threadSet, stPinchIterator *pinchIterator,
     int64_t trim = 0;
     const int64_t nThreads = stPinchThreadSet_getSize(threadSet);
     if (rcPinchIterator_getDataset(pinchIterator, &ds, &order, &trim) &&
-        ds->numRecs >= 64 && nThreads >= 2 && omp_get_max_threads() > 1 &&
+        ds->numRecs >= 64 && nThreads >= 2 && !omp_in_parallel() && omp_get_max_threads() > 1 &&
         filterIsComponentLocal(filterFn)) {
         const int64_t numRecs = ds->numRecs;
         stPinchThread **t1Arr = st_malloc((size_t)numRecs * sizeof(stPinchThread *));
@@ -388,7 +388,7 @@ void stCaf_annealBetweenAdjacencyComponents(stPinchThreadSet *threadSet, stPinch
     int64_t trim = 0;
     const int64_t nThreads = stPinchThreadSet_getSize(threadSet);
     if (rcPinchIterator_getDataset(pinchIterator, &ds, &order, &trim) &&
-        ds->numRecs >= 64 && nThreads >= 2 && omp_get_max_threads() > 1 &&
+        ds->numRecs >= 64 && nThreads >= 2 && !omp_in_parallel() && omp_get_max_threads() > 1 &&
         filterIsComponentLocal(filterFn)) {
         stPinchFlatIntervals *intervals = getFlatAdjacencyComponentIntervals(threadSet);
         const int64_t numRecs = ds->numRecs;

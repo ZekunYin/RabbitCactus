@@ -16,6 +16,15 @@
 #include "sonLib.h"
 #include "stPinchGraphs.h"
 
+#if defined(_OPENMP)
+static inline bool stPinch_canParallel(void) {
+    return !omp_in_parallel() && omp_get_max_threads() > 1;
+}
+static inline int stPinch_availThreads(void) {
+    return omp_in_parallel() ? 1 : omp_get_max_threads();
+}
+#endif
+
 /*
  * The per-end records (see stPinchBlockEnds below) are handed out from chunks of this many
  * records, so attaching costs one allocation per chunk rather than one per block, and
@@ -1099,7 +1108,7 @@ void stPinchThreadSet_attachEnds(stPinchThreadSet *threadSet) {
             const int64_t nRecs = threadSet->endRecordsCount;
             stPinchBlockEnds *recs = threadSet->endRecords;
 #if defined(_OPENMP)
-            #pragma omp parallel for schedule(static) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+            #pragma omp parallel for schedule(static) if(nRecs >= 4096 && stPinch_canParallel())
 #endif
             for (int64_t i = 0; i < nRecs; i++) {
                 recs[i].component[0] = NULL;
@@ -1115,7 +1124,7 @@ void stPinchThreadSet_attachEnds(stPinchThreadSet *threadSet) {
     const int64_t nThreads = stList_length(threadSet->threads);
     int64_t *counts = st_calloc((size_t)(nThreads > 0 ? nThreads : 1), sizeof(int64_t));
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+    #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && stPinch_canParallel())
 #endif
     for (int64_t ti = 0; ti < nThreads; ti++) {
         stPinchThread *th = stList_get(threadSet->threads, ti);
@@ -1139,7 +1148,7 @@ void stPinchThreadSet_attachEnds(stPinchThreadSet *threadSet) {
     threadSet->endRecordsCount = totalBlocks;
     if (totalBlocks > 0) {
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+        #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && stPinch_canParallel())
 #endif
         for (int64_t ti = 0; ti < nThreads; ti++) {
             if (counts[ti] == 0) continue;
@@ -1174,7 +1183,7 @@ void stPinchThreadSet_detachEnds(stPinchThreadSet *threadSet) {
     const int64_t nRecs = threadSet->endRecordsCount;
     stPinchBlockEnds *recs = threadSet->endRecords;
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+    #pragma omp parallel for schedule(static) if(nRecs >= 4096 && stPinch_canParallel())
 #endif
     for (int64_t i = 0; i < nRecs; i++) {
         stPinchBlock *blk = recs[i].ends[0].block;
@@ -1193,7 +1202,7 @@ void stPinchThreadSet_clearEndData(stPinchThreadSet *threadSet) {
     const int64_t nRecs = threadSet->endRecordsCount;
     stPinchBlockEnds *recs = threadSet->endRecords;
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+    #pragma omp parallel for schedule(static) if(nRecs >= 4096 && stPinch_canParallel())
 #endif
     for (int64_t i = 0; i < nRecs; i++) {
         recs[i].data[0] = NULL;
@@ -1259,7 +1268,7 @@ int64_t stPinchThreadSet_sortBlockSegments(stPinchThreadSet *threadSet) {
         const int64_t nRecs = threadSet->endRecordsCount;
         stPinchBlockEnds *recs = threadSet->endRecords;
 #if defined(_OPENMP)
-        #pragma omp parallel reduction(+:changed)
+        #pragma omp parallel reduction(+:changed) if(nRecs >= 1024 && stPinch_canParallel())
 #endif
         {
             stPinchSegment **segments = NULL;
@@ -1276,7 +1285,7 @@ int64_t stPinchThreadSet_sortBlockSegments(stPinchThreadSet *threadSet) {
         const int64_t nThreads = stList_length(threadSet->threads);
         int64_t *counts = st_calloc((size_t)(nThreads > 0 ? nThreads : 1), sizeof(int64_t));
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+        #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && stPinch_canParallel())
 #endif
         for (int64_t ti = 0; ti < nThreads; ti++) {
             stPinchThread *th = stList_get(threadSet->threads, ti);
@@ -1298,7 +1307,7 @@ int64_t stPinchThreadSet_sortBlockSegments(stPinchThreadSet *threadSet) {
         stPinchBlock **blocks = st_malloc((size_t)(numBlocks > 0 ? numBlocks : 1) * sizeof(stPinchBlock *));
         if (numBlocks > 0) {
 #if defined(_OPENMP)
-            #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+            #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && stPinch_canParallel())
 #endif
             for (int64_t ti = 0; ti < nThreads; ti++) {
                 if (counts[ti] == 0) continue;
@@ -1312,7 +1321,7 @@ int64_t stPinchThreadSet_sortBlockSegments(stPinchThreadSet *threadSet) {
                 }
             }
 #if defined(_OPENMP)
-            #pragma omp parallel reduction(+:changed)
+            #pragma omp parallel reduction(+:changed) if(numBlocks >= 1024 && stPinch_canParallel())
 #endif
             {
                 stPinchSegment **segments = NULL;
@@ -1430,7 +1439,7 @@ int64_t stPinchThreadSet_joinTrivialBoundaries(stPinchThreadSet *threadSet) {
     int64_t changes = 0;
     const int64_t nThreads = stList_length(threadSet->threads);
 #if defined(_OPENMP)
-    if (nThreads >= 2 && omp_get_max_threads() > 1) {
+    if (nThreads >= 2 && stPinch_canParallel()) {
         // Pass 1: thread-local blockless segment absorption (strictly per-thread, no shared blocks touched)
         #pragma omp parallel for schedule(dynamic, 1) reduction(+:changes)
         for (int64_t ti = 0; ti < nThreads; ti++) {
@@ -1563,7 +1572,7 @@ int64_t stPinchThreadSet_getTotalBlockNumber(stPinchThreadSet *threadSet) {
         const int64_t nRecs = threadSet->endRecordsCount;
         const stPinchBlockEnds *recs = threadSet->endRecords;
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(static) reduction(+:blockCount) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+        #pragma omp parallel for schedule(static) reduction(+:blockCount) if(nRecs >= 4096 && stPinch_canParallel())
 #endif
         for (int64_t i = 0; i < nRecs; i++) {
             if (recs[i].ends[0].block != NULL) {
@@ -1681,7 +1690,7 @@ static int64_t stPinchThreadSet_ensureAdjacencyCSR(stPinchThreadSet *threadSet) 
         threadSet->csrAttachedEpoch == threadSet->attachedEpoch) {
         int64_t liveBlocks = 0;
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(static) reduction(+:liveBlocks) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+        #pragma omp parallel for schedule(static) reduction(+:liveBlocks) if(nRecs >= 4096 && stPinch_canParallel())
 #endif
         for (int64_t i = 0; i < nRecs; i++) {
             if (recs[i].ends[0].block != NULL) liveBlocks++;
@@ -1694,7 +1703,7 @@ static int64_t stPinchThreadSet_ensureAdjacencyCSR(stPinchThreadSet *threadSet) 
     int64_t liveBlocks = 0;
 
 #if defined(_OPENMP)
-    int nWorkers = (nRecs >= 4096 && omp_get_max_threads() > 1) ? omp_get_max_threads() : 1;
+    int nWorkers = (nRecs >= 4096 && stPinch_canParallel()) ? stPinch_availThreads() : 1;
 #else
     int nWorkers = 1;
 #endif
@@ -1768,7 +1777,7 @@ static int64_t stPinchThreadSet_ensureAdjacencyCSR(stPinchThreadSet *threadSet) 
     int64_t *threadParent = stPinchThreadSet_resetThreadComponentParent(threadSet);
 
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(dynamic, 4096) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+    #pragma omp parallel for schedule(dynamic, 4096) if(nRecs >= 4096 && stPinch_canParallel())
 #endif
     for (int64_t bid = 0; bid < nRecs; bid++) {
         stPinchBlock *blk = recs[bid].ends[0].block;
@@ -1953,7 +1962,7 @@ const int64_t *stPinchThreadSet_getThreadComponentParent(stPinchThreadSet *threa
             const int64_t nRecs = threadSet->endRecordsCount;
             stPinchBlockEnds *recs = threadSet->endRecords;
 #if defined(_OPENMP)
-            #pragma omp parallel for schedule(dynamic, 4096) if(nRecs >= 4096 && omp_get_max_threads() > 1)
+            #pragma omp parallel for schedule(dynamic, 4096) if(nRecs >= 4096 && stPinch_canParallel())
 #endif
             for (int64_t i = 0; i < nRecs; i++) {
                 stPinchBlock *block = recs[i].ends[0].block;
@@ -1968,7 +1977,7 @@ const int64_t *stPinchThreadSet_getThreadComponentParent(stPinchThreadSet *threa
         } else {
             const int64_t nThreads = stList_length(threadSet->threads);
 #if defined(_OPENMP)
-            #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+            #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && stPinch_canParallel())
 #endif
             for (int64_t ti = 0; ti < nThreads; ti++) {
                 stPinchThread *th = stList_get(threadSet->threads, ti);
@@ -2011,7 +2020,7 @@ void stPinchThreadSet_destroyBlocksJoiningRunsParallel(stPinchThreadSet *threadS
     const int64_t nThreads = stList_length(threadSet->threads);
     uint8_t *dirtyThreads = st_calloc((size_t)(nThreads > 0 ? nThreads : 1), sizeof(uint8_t));
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(dynamic, 1024) if(nBlocks >= 256 && omp_get_max_threads() > 1)
+    #pragma omp parallel for schedule(dynamic, 1024) if(nBlocks >= 256 && stPinch_canParallel())
 #endif
     for (int64_t i = 0; i < nBlocks; i++) {
         stPinchBlock *blk = blocks[i];
@@ -2031,7 +2040,7 @@ void stPinchThreadSet_destroyBlocksJoiningRunsParallel(stPinchThreadSet *threadS
         free(blk);
     }
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+    #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && stPinch_canParallel())
 #endif
     for (int64_t ti = 0; ti < nThreads; ti++) {
         if (dirtyThreads[ti]) {
@@ -2065,7 +2074,7 @@ void stPinchThreadSet_trimNonEndBlocksInPlace(stPinchThreadSet *threadSet, int64
     } else {
         int64_t *counts = st_calloc((size_t)nThreads, sizeof(int64_t));
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+        #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && stPinch_canParallel())
 #endif
         for (int64_t ti = 0; ti < nThreads; ti++) {
             stPinchThread *th = stList_get(threadSet->threads, ti);
@@ -2084,7 +2093,7 @@ void stPinchThreadSet_trimNonEndBlocksInPlace(stPinchThreadSet *threadSet, int64
         blocks = st_malloc((size_t)(numBlocks > 0 ? numBlocks : 1) * sizeof(stPinchBlock *));
         if (numBlocks > 0) {
 #if defined(_OPENMP)
-            #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+            #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && stPinch_canParallel())
 #endif
             for (int64_t ti = 0; ti < nThreads; ti++) {
                 if (counts[ti] == 0) continue;
@@ -2106,7 +2115,7 @@ void stPinchThreadSet_trimNonEndBlocksInPlace(stPinchThreadSet *threadSet, int64
     }
 
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(static, 4096) if(numBlocks >= 4096 && omp_get_max_threads() > 1)
+    #pragma omp parallel for schedule(static, 4096) if(numBlocks >= 4096 && stPinch_canParallel())
 #endif
     for (int64_t bi = 0; bi < numBlocks; bi++) {
         stPinchBlock *blk = blocks[bi];
@@ -2125,7 +2134,7 @@ void stPinchThreadSet_trimNonEndBlocksInPlace(stPinchThreadSet *threadSet, int64
     }
 
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+    #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && stPinch_canParallel())
 #endif
     for (int64_t ti = 0; ti < nThreads; ti++) {
         stPinchThread *th = stList_get(threadSet->threads, ti);
@@ -2182,7 +2191,7 @@ void stPinchThreadSet_trimNonEndBlocksInPlace(stPinchThreadSet *threadSet, int64
     }
 
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(static, 4096) if(numBlocks >= 4096 && omp_get_max_threads() > 1)
+    #pragma omp parallel for schedule(static, 4096) if(numBlocks >= 4096 && stPinch_canParallel())
 #endif
     for (int64_t bi = 0; bi < numBlocks; bi++) {
         stPinchBlock *blk = blocks[bi];
@@ -3004,7 +3013,7 @@ stPinchFlatIntervals *stPinchThreadSet_constructFlatLabelIntervals(stPinchThread
     res->numThreads = nThreads;
     res->threads = nThreads > 0 ? st_calloc((size_t)nThreads, sizeof(stPinchFlatThreadIntervals)) : NULL;
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && omp_get_max_threads() > 1)
+    #pragma omp parallel for schedule(dynamic, 1) if(nThreads >= 2 && stPinch_canParallel())
 #endif
     for (int64_t ti = 0; ti < nThreads; ti++) {
         buildFlatIntervalsForThread(stList_get(threadSet->threads, ti), &res->threads[ti]);

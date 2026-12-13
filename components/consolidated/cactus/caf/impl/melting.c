@@ -184,7 +184,7 @@ static void filterAlignments(stPinchThreadSet *threadSet, bool(*blockFilterFn)(s
     if (nBlocks > 0) {
         uint8_t *killMask = st_calloc((size_t)nBlocks, sizeof(uint8_t));
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(dynamic, 64) if(nBlocks >= 256 && omp_get_max_threads() > 1)
+        #pragma omp parallel for schedule(dynamic, 64) if(nBlocks >= 256 && !omp_in_parallel() && omp_get_max_threads() > 1)
 #endif
         for (int64_t bi = 0; bi < nBlocks; bi++) {
             if (blockFilterFn(blocks[bi], extraArg)) {

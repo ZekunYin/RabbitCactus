@@ -555,14 +555,14 @@ stPinchIterator *rcPinchIterator_constructFromDataset(const RcPafDataset *ds, bo
     if (sortByScoreDesc && ds->numRecs > 0) {
         RcScoreIdx *tmp = st_malloc((size_t)ds->numRecs * sizeof(RcScoreIdx));
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(static) if(ds->numRecs >= 16384)
+        #pragma omp parallel for schedule(static) if(ds->numRecs >= 16384 && !omp_in_parallel())
 #endif
         for (int64_t i = 0; i < ds->numRecs; i++) {
             tmp[i].score = ds->recs[i].score;
             tmp[i].origIdx = i;
         }
 #if defined(_OPENMP)
-        if (ds->numRecs >= 32768 && omp_get_max_threads() > 1) {
+        if (ds->numRecs >= 32768 && !omp_in_parallel() && omp_get_max_threads() > 1) {
             RcScoreIdx *scratch = st_malloc((size_t)ds->numRecs * sizeof(RcScoreIdx));
             int maxT = omp_get_max_threads();
             int depth = 0;
@@ -581,7 +581,7 @@ stPinchIterator *rcPinchIterator_constructFromDataset(const RcPafDataset *ds, bo
 #endif
         arg->order = st_malloc((size_t)ds->numRecs * sizeof(int64_t));
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(static) if(ds->numRecs >= 16384)
+        #pragma omp parallel for schedule(static) if(ds->numRecs >= 16384 && !omp_in_parallel())
 #endif
         for (int64_t i = 0; i < ds->numRecs; i++) {
             arg->order[i] = tmp[i].origIdx;

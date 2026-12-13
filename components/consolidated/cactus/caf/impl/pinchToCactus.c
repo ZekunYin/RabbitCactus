@@ -682,7 +682,7 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
 #if !defined(_OPENMP)
     return NULL;
 #else
-    if (omp_get_max_threads() <= 1) {
+    if (omp_in_parallel() || omp_get_max_threads() <= 1) {
         return NULL;
     }
     double t0 = stCaf_now();
@@ -906,7 +906,7 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
 void stCaf_destructComponentCactusGraphs(stCafComponentGraphs *cg) {
     if (cg == NULL) return;
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(dynamic, 1) if(cg->nComps >= 2 && omp_get_max_threads() > 1)
+    #pragma omp parallel for schedule(dynamic, 1) if(cg->nComps >= 2 && !omp_in_parallel() && omp_get_max_threads() > 1)
 #endif
     for (int64_t tc = 0; tc < cg->nComps; tc++) {
         if (cg->graphs[tc] != NULL) {

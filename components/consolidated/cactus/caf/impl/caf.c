@@ -155,7 +155,7 @@ static void printThreadSetStatistics(stPinchThreadSet *threadSet, Flower *flower
     if (numBlocks > 0) {
         uint8_t *threadIsOutgroup = buildThreadIsOutgroupMap(threadSet, flower);
 #if defined(_OPENMP)
-        #pragma omp parallel for schedule(dynamic, 64) reduction(+:totalAlignedBases)
+        #pragma omp parallel for schedule(dynamic, 64) reduction(+:totalAlignedBases) if(numBlocks >= 256 && !omp_in_parallel() && omp_get_max_threads() > 1)
 #endif
         for (int64_t bi = 0; bi < (int64_t)numBlocks; bi++) {
             stPinchBlock *blk = blocks[bi];

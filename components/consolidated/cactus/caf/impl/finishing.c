@@ -606,7 +606,7 @@ static void finalizeHeavyFlowerParallel(Flower *F,
                                         int64_t ecStart, int64_t ecEnd,
                                         const CafPendingBlock *pBlocks, const int64_t *blkOrder,
                                         int64_t blkStart, int64_t blkEnd) {
-    const int maxThreads = omp_get_max_threads();
+    const int maxThreads = omp_in_parallel() ? 1 : omp_get_max_threads();
     Cap **ecCaps = NULL;
     int64_t ecCapCnt = 0, ecCapCap = 0;
     Sequence **ecSeqs = NULL;
@@ -825,7 +825,7 @@ static void stCaf_convertCactusGraphToFlowers(stCactusGraph *cactusGraph, stPinc
     const int64_t numBlocks = state.numBlocks;
     CafPendingBlock *pBlocks = state.blocks;
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(dynamic, 4096) if(numBlocks >= 1024 && omp_get_max_threads() > 1)
+    #pragma omp parallel for schedule(dynamic, 4096) if(numBlocks >= 1024 && !omp_in_parallel() && omp_get_max_threads() > 1)
 #endif
     for (int64_t bi = 0; bi < numBlocks; bi++) {
         const CafPendingBlock *pb = &pBlocks[bi];
