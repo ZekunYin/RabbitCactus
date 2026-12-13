@@ -29,6 +29,7 @@ typedef struct {
     uint32_t pos1;
     uint32_t right_scanned;
     uint8_t  is_cand;
+    uint8_t  pad[3];
 } P2ReplayRec;
 
 typedef struct {
@@ -4300,6 +4301,8 @@ static void p2_search_csr_mt(
     cli_pool_parallel_run(p2_csr_mt_worker, &job, nth);
 }
 
+#include "p2_cuda_hybrid.h"
+
 static void p2_search_strand_mt(
     FastCliEngine *ctx,
     const u8 *t_v, const u8 *t_cls, uint32_t t_len,
@@ -4310,6 +4313,12 @@ static void p2_search_strand_mt(
     P2HspVec *out_hsps_opt
 ) {
     if (t_len < ctx->seed_len || q_len < ctx->seed_len) return;
+#ifdef RC_ENABLE_CUDA
+    if (p2_try_cuda_hybrid_search(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, hp,
+                                  nth, self_mode, opp_sum, q_sp, out_hsps_opt)) {
+        return;
+    }
+#endif
     if (nth <= 1) {
         p2_search_strand_st(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, hp,
                             self_mode, opp_sum, q_sp, out_hsps_opt);

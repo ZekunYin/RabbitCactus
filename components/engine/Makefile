@@ -12,7 +12,26 @@ endif
 
 EXTRA_CXXFLAGS ?=
 EXTRA_LDFLAGS  ?=
-CXXFLAGS ?= -O3 -std=c++20 $(ARCH_FLAGS) -fopenmp -fPIC -DNDEBUG -Wall -Wextra $(EXTRA_CXXFLAGS)
+
+NVCC ?= $(shell if [ -x /usr/local/cuda/bin/nvcc ]; then echo /usr/local/cuda/bin/nvcc; elif command -v nvcc >/dev/null 2>&1; then command -v nvcc; fi)
+ifneq ($(NVCC),)
+  ENABLE_CUDA ?= 1
+else
+  ENABLE_CUDA ?= 0
+endif
+CUDA_LIBDIR ?= $(patsubst %/bin/nvcc,%/lib64,$(NVCC))
+ifeq ($(wildcard $(CUDA_LIBDIR)/libcudart_static.a),)
+  CUDA_LIBDIR := /usr/local/cuda/lib64
+endif
+ifeq ($(ENABLE_CUDA),1)
+  CUDA_CXXFLAGS := -DRC_ENABLE_CUDA
+  CUDA_LIBS     := -L$(CUDA_LIBDIR) -lcudart_static -ldl -lrt
+else
+  CUDA_CXXFLAGS :=
+  CUDA_LIBS     :=
+endif
+
+CXXFLAGS ?= -O3 -std=c++20 $(ARCH_FLAGS) -fopenmp -fPIC -DNDEBUG -Wall -Wextra $(CUDA_CXXFLAGS) $(EXTRA_CXXFLAGS)
 
 CONDA_ZLIB := $(wildcard $(HOME)/anaconda3/lib/libz.a)
 ifneq ($(CONDA_ZLIB),)
@@ -86,10 +105,10 @@ librc_engine.a: $(OBJS)
 	ar rcs $@ $(OBJS)
 
 rabbit-cactus: rc_cactus_main.o $(STATIC_LIBS)
-	$(CXX) $(CXXFLAGS) rc_cactus_main.o -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp $(EXTRA_LDFLAGS)
+	$(CXX) $(CXXFLAGS) rc_cactus_main.o -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) $(CUDA_LIBS) -lpthread -lm -o $@ -fopenmp $(EXTRA_LDFLAGS)
 
 rabbit-cactus-mpi: rc_cactus_mpi_main.o $(MPI_OBJS) $(STATIC_LIBS)
-	$(MPICXX) $(CXXFLAGS) rc_cactus_mpi_main.o $(MPI_OBJS) -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp
+	$(MPICXX) $(CXXFLAGS) rc_cactus_mpi_main.o $(MPI_OBJS) -Wl,--start-group $(STATIC_LIBS) -Wl,--end-group $(ZLIB_LIBS) $(CUDA_LIBS) -lpthread -lm -o $@ -fopenmp
 
 rabbit-cactus-hal2maf-mpi: cactus_hal2maf_mpi_main.o rc_mpi_transport.o
 	$(MPICXX) $(CXXFLAGS) cactus_hal2maf_mpi_main.o rc_mpi_transport.o -Wl,--start-group ../chal/librc_chal.a $(CONS_LIBDIR)/libabpoa.a $(CONS_LIBDIR)/sonLib.a ../../deps/zstd/libzstd.a ../../deps/libdeflate/libdeflate.a -Wl,--end-group $(ZLIB_LIBS) -lpthread -lm -o $@ -fopenmp

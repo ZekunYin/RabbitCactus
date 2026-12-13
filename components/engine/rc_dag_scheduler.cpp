@@ -1456,6 +1456,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                                       ? phys.halfSmtCpus[subIdx]
                                                       : (!phys.smtCpus.empty() ? phys.smtCpus : phys.cpus);
                 rc_lastz_set_workers_per_socket(nSub);
+                rc_lastz_bind_numa_companion(phys.nodeId, subIdx, nSub, static_cast<int>(nPhysSocks));
                 if (!initPin.empty()) {
                     cpu_set_t cs;
                     CPU_ZERO(&cs);

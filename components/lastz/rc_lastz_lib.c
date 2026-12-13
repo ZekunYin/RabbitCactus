@@ -352,6 +352,9 @@ extern void  fast_lastz_cli_bind_ext_shm(void *arena_ptr, size_t arena_cap, int 
 extern void  fast_lastz_cli_bind_priv_thp(void *arena_ptr, size_t arena_cap);
 extern void  fast_lastz_cli_set_pool_affinity(const int *cpus, int num_cpus);
 extern void  fast_lastz_cli_set_workers_per_socket(int n);
+#ifdef RC_ENABLE_CUDA
+#include "rc_cuda_lastz.h"
+#endif
 
 struct RcLastzTargetIndex {
     void *impl;
@@ -371,6 +374,25 @@ void rc_lastz_set_pool_affinity(const int *cpus, int num_cpus) {
 
 void rc_lastz_set_workers_per_socket(int n) {
     fast_lastz_cli_set_workers_per_socket(n);
+}
+
+void rc_lastz_set_gpu_mask(uint32_t mask) {
+#ifdef RC_ENABLE_CUDA
+    rc_cuda_set_device_mask(mask);
+#else
+    (void)mask;
+#endif
+}
+
+void rc_lastz_bind_numa_companion(int numa_node, int sub_idx, int subs_per_node, int total_sockets) {
+#ifdef RC_ENABLE_CUDA
+    rc_cuda_bind_numa_companion(numa_node, sub_idx, subs_per_node, total_sockets);
+#else
+    (void)numa_node;
+    (void)sub_idx;
+    (void)subs_per_node;
+    (void)total_sockets;
+#endif
 }
 
 RcLastzTargetIndex *rc_lastz_target_index_build(const char *target_fasta,

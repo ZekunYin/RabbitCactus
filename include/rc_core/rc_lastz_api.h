@@ -95,6 +95,8 @@ void rc_lastz_bind_shared_target_arena(void *arena_ptr, size_t arena_cap, int mo
 void rc_lastz_bind_private_thp_arena(void *arena_ptr, size_t arena_cap);
 void rc_lastz_set_pool_affinity(const int *cpus, int num_cpus);
 void rc_lastz_set_workers_per_socket(int n);
+void rc_lastz_set_gpu_mask(uint32_t mask);
+void rc_lastz_bind_numa_companion(int numa_node, int sub_idx, int subs_per_node, int total_sockets);
 
 #ifdef __cplusplus
 }

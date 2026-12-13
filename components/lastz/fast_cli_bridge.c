@@ -2524,6 +2524,15 @@ static void cli_mt_build_step4_csr(int tid, int nth, void *arg) {
     }
 }
 
+#ifdef RC_ENABLE_CUDA
+#include "rc_cuda_lastz.h"
+static void *cli_cuda_warmup_thread_fn(void *arg) {
+    (void)arg;
+    (void)rc_cuda_get_num_gpus();
+    return NULL;
+}
+#endif
+
 void fast_lastz_cli_build_target(seq *target, control *p) {
     double _tb0 = cli_prof_enabled() ? cli_now_sec() : 0.0;
     FastCliEngine *ctx = &g_cli;
@@ -2532,6 +2541,22 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
     p2_free_target_tiles(ctx);
     p2_free_mt_state(ctx);
 
+#ifdef RC_ENABLE_CUDA
+    pthread_t cuda_warm_th;
+    int cuda_warm_launched = 0;
+    if (target != NULL && target->len >= 65536u) {
+        const char *ge = getenv("RABBITLASTZ_GPU");
+        if (!ge || ge[0] != '0') {
+            if (pthread_create(&cuda_warm_th, NULL, cli_cuda_warmup_thread_fn, NULL) == 0) {
+                cuda_warm_launched = 1;
+            }
+        }
+    }
+#define CLI_JOIN_CUDA_WARM() do { if (cuda_warm_launched) { pthread_join(cuda_warm_th, NULL); cuda_warm_launched = 0; } } while (0)
+#else
+#define CLI_JOIN_CUDA_WARM() do {} while (0)
+#endif
+
     if (!parse_seed_masks_and_ranks(p->hitSeed,
                                     &ctx->mask_ry, &ctx->mask_ag,
                                     &ctx->ry_bits, &ctx->ag_bits,
@@ -2539,6 +2564,7 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
                                     ctx->ctl_ry, ctx->ctl_ag,
                                     &ctx->ry_mask4, &ctx->ag_mask4)) {
         ctx->active = 0;
+        CLI_JOIN_CUDA_WARM();
         return;
     }
 
@@ -2557,6 +2583,7 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
     if (t_len < ctx->seed_len) {
         ctx->n_t_seeds = 0;
         ctx->t_cls_ok  = 0;
+        CLI_JOIN_CUDA_WARM();
         return;
     }
 
@@ -2571,6 +2598,7 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
         if (g_ext_shm_mode == 2) {
             if (cli_ext_shm_try_load(ctx, g_ext_shm_ptr, g_ext_shm_cap,
                                      shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len)) {
+                CLI_JOIN_CUDA_WARM();
                 if (g_cli_prof_on) g_prof_build_s += cli_now_sec() - _tb0;
                 return;
             }
@@ -2581,6 +2609,7 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
         cli_compute_shm_key(ctx, target->v, t_len, has_parts, p->xDrop,
                             &shm_klo, &shm_khi, &shm_s0, &shm_s1, &shm_s2);
         if (cli_shm_try_load(ctx, shm_dir, shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len)) {
+            CLI_JOIN_CUDA_WARM();
             if (g_cli_prof_on) g_prof_build_s += cli_now_sec() - _tb0;
             return;
         }
@@ -2704,6 +2733,7 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
             } else if (use_shm && ctx->n_t_seeds > 0u) {
                 cli_shm_try_save_and_map(ctx, shm_dir, shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len);
             }
+            CLI_JOIN_CUDA_WARM();
             if (g_cli_prof_on) g_prof_build_s += cli_now_sec() - _tb0;
             return;
         }
@@ -2718,6 +2748,7 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
     if (n_seeds == 0u) {
         ctx->t_cls_ok = 0;
         if (ctx->seed_cap > 262144u) { free(ctx->tmp_pack); ctx->tmp_pack = NULL; ctx->seed_cap = 0; }
+        CLI_JOIN_CUDA_WARM();
         return;
     }
 
@@ -2843,6 +2874,8 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
     } else if (use_shm && ctx->n_t_seeds > 0u) {
         cli_shm_try_save_and_map(ctx, shm_dir, shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len);
     }
+    CLI_JOIN_CUDA_WARM();
+#undef CLI_JOIN_CUDA_WARM
     if (g_cli_prof_on) g_prof_build_s += cli_now_sec() - _tb0;
 }
 
@@ -8213,13 +8246,23 @@ static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *
     }
 
     int p2_set = p2_mode_setting();
-    int p2_want_nth = fast_lastz_cli_get_threads();
-    if (p2_want_nth > CLI_MAX_THREADS) p2_want_nth = CLI_MAX_THREADS;
+    int full_nth = fast_lastz_cli_get_threads();
+    if (full_nth > CLI_MAX_THREADS) full_nth = CLI_MAX_THREADS;
+    int p2_want_nth = full_nth;
     if (q_len > ctx->seed_len && (uint32_t)p2_want_nth > (q_len - ctx->seed_len + 1u) / 4096u) {
         p2_want_nth = (int)((q_len - ctx->seed_len + 1u) / 4096u);
     }
     const int use_p2_shadow = p2_shadow_enabled() && !g_cli_stats_on &&
                               (ctx->ry_bits <= 15u && ctx->ag_bits <= 15u);
+#ifdef RC_ENABLE_CUDA
+    if (!use_p2_shadow && !g_cli_stats_on && p2_set > 0 &&
+        ctx->use_csr && t_cls != NULL && (ctx->ry_bits <= 15u && ctx->ag_bits <= 15u)) {
+        if (p2_try_cuda_hybrid_search(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp,
+                                      full_nth, self_mode, opp_sum, &query->partition, NULL)) {
+            return;
+        }
+    }
+#endif
     const int p2_auto_ok = (ctx->use_csr && p2_want_nth > 1 && q_len >= 65536u &&
                             t_len >= 65536u && t_cls != NULL && ctx->n_t_seeds >= 4096u);
     const int use_p2_direct = !use_p2_shadow && !g_cli_stats_on &&
@@ -8593,6 +8636,14 @@ void fast_lastz_cli_presearch_short_batch(
     const int use_p2_direct = !use_p2_shadow && !g_cli_stats_on &&
                               (ctx->ry_bits <= 15u && ctx->ag_bits <= 15u) &&
                               ((p2_set == 1) || (p2_set == 2 && p2_auto_ok));
+#ifdef RC_ENABLE_CUDA
+    if (!use_p2_shadow && !g_cli_stats_on && p2_set > 0 &&
+        ctx->use_csr && t_cls != NULL && (ctx->ry_bits <= 15u && ctx->ag_bits <= 15u) &&
+        p2_try_cuda_hybrid_search(ctx, target->v, t_cls, target->len, q_cat, q_cat_cls, cat_len,
+                                  &hp_wrap, nth, 0, 0, NULL, NULL)) {
+        /* Handled by CUDA + CPU hybrid engine */
+    } else
+#endif
     if (use_p2_direct) {
         if (want_nth > 1 && (p2_set == 1 || cat_len >= 16384u) && t_cls != NULL) {
             p2_search_strand_mt(ctx, target->v, t_cls, target->len, q_cat, q_cat_cls, cat_len,

@@ -20,6 +20,31 @@ ifeq ($(origin CC),default)
 endif
 
 ISA ?= native
+BASE_INC := -I../../include -Ilz_glue -Ithird_party/libdeflate
+
+NVCC ?= $(shell if [ -x /usr/local/cuda/bin/nvcc ]; then echo /usr/local/cuda/bin/nvcc; elif command -v nvcc >/dev/null 2>&1; then command -v nvcc; fi)
+ifneq ($(NVCC),)
+  ENABLE_CUDA ?= 1
+else
+  ENABLE_CUDA ?= 0
+endif
+CUDA_ARCH   ?= sm_86
+CUDA_LIBDIR ?= $(patsubst %/bin/nvcc,%/lib64,$(NVCC))
+ifeq ($(wildcard $(CUDA_LIBDIR)/libcudart_static.a),)
+  CUDA_LIBDIR := /usr/local/cuda/lib64
+endif
+
+ifeq ($(ENABLE_CUDA),1)
+  CUDA_DEFS    := -DRC_ENABLE_CUDA
+  CUDA_OBJS    := rc_cuda_lastz.o
+  CUDA_LDFLAGS := -L$(CUDA_LIBDIR) -lcudart_static -ldl -lrt -lstdc++
+  NVCC_CXX     ?= $(shell if [ -x /opt/rh/gcc-toolset-13/root/usr/bin/g++ ]; then echo /opt/rh/gcc-toolset-13/root/usr/bin/g++; elif [ -x /opt/rh/gcc-toolset-14/root/usr/bin/g++ ]; then echo /opt/rh/gcc-toolset-14/root/usr/bin/g++; else command -v g++; fi)
+  NVCCFLAGS    ?= -O3 -std=c++17 -arch=$(CUDA_ARCH) -ccbin "$(NVCC_CXX)" -allow-unsupported-compiler -Xcompiler -fPIC,-Wall,-Wextra $(BASE_INC)
+else
+  CUDA_DEFS    :=
+  CUDA_OBJS    :=
+  CUDA_LDFLAGS :=
+endif
 
 VERSION_DEFS := \
 	-DVERSION_MAJOR="\"1\"" \
@@ -28,7 +53,7 @@ VERSION_DEFS := \
 	-DREVISION_DATE="\"20260928\"" \
 	-DSUBVERSION_REV="\"\""
 
-BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I $(VERSION_DEFS) -I../../include -Ilz_glue -Ithird_party/libdeflate
+BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I $(VERSION_DEFS) $(CUDA_DEFS) $(BASE_INC)
 WARN_BASE := -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-unused-but-set-variable
 
 ifeq ($(ISA),avx2)
@@ -70,7 +95,7 @@ endif
 EXTRA_CFLAGS  ?=
 EXTRA_LDFLAGS ?=
 CFLAGS  ?= $(OPT_CFLAGS) $(BASE_DEFS) $(EXTRA_CFLAGS)
-LDFLAGS ?= $(OPT_LDFLAGS) $(EXTRA_LDFLAGS) -lm -lpthread
+LDFLAGS ?= $(OPT_LDFLAGS) $(EXTRA_LDFLAGS) $(CUDA_LDFLAGS) -lm -lpthread
 
 GLUE_CORE_SRCS = \
 	lz_glue/gapped_extend.c \
@@ -130,23 +155,26 @@ all: librc_lastz.a rabbitlastz rabbitlastz-fill dropin bench_1core
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
-fast_cli_bridge.o: fast_cli_bridge.c p2_tiled_search.h
+fast_cli_bridge.o: fast_cli_bridge.c p2_tiled_search.h p2_cuda_hybrid.h rc_cuda_lastz.h
 	$(CC) $(CFLAGS) -c $< -o $@
+
+rc_cuda_lastz.o: rc_cuda_lastz.cu rc_cuda_lastz.h
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 lz_glue/lastz_lib.o: lz_glue/lastz.c
 	$(CC) $(CFLAGS) -DRABBITLASTZ_LIB_MODE -c $< -o $@
 
-librc_lastz.a: rc_lastz_lib.o fast_cli_bridge.o $(GLUE_CLI_LIB_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
+librc_lastz.a: rc_lastz_lib.o fast_cli_bridge.o $(CUDA_OBJS) $(GLUE_CLI_LIB_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
 	rm -f $@
 	$(AR) rcs $@ $^
 
 bench_1core: bench_1core.o $(CORE_OBJS)
-	$(CC) $^ -o $@ $(LDFLAGS)
+	$(CC) $^ -o $@ $(OPT_LDFLAGS) $(EXTRA_LDFLAGS) -lm -lpthread
 
 rabbitlastz-fill: alnfill_fast.o $(CORE_OBJS) $(LDEF_OBJS)
-	$(CC) $^ -o $@ $(LDFLAGS)
+	$(CC) $^ -o $@ $(OPT_LDFLAGS) $(EXTRA_LDFLAGS) -lm -lpthread
 
-rabbitlastz: fast_cli_bridge.o $(GLUE_CLI_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
+rabbitlastz: fast_cli_bridge.o $(CUDA_OBJS) $(GLUE_CLI_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
 dropin: rabbitlastz rabbitlastz-fill
