@@ -111,8 +111,8 @@ static inline uint32_t p2_cuda_cfg_strip_bp(void) {
         const char *e = getenv("RC_CUDA_STRIP_BP");
         if (e && e[0]) {
             long lv = atol(e);
-            if (lv >= 16384L && lv <= 1048576L) {
-                uint32_t p = 16384u;
+            if (lv >= 1024L && lv <= 1048576L) {
+                uint32_t p = 1024u;
                 while ((p << 1) <= (uint32_t)lv) p <<= 1;
                 v = p;
             }
@@ -1131,12 +1131,12 @@ static int p2_try_cuda_hybrid_search(
 
     p2_hyb_ensure_cpu_scratch(ctx, n_cpu_p1);
 
-    uint32_t l3_tile_bp = cli_get_l3_tile_bases(t_len);
-    uint32_t tg_shift   = 19u;
-    uint32_t n_tg       = 1u;
-    if (l3_tile_bp > 0u && t_len > l3_tile_bp) {
-        while (tg_shift < 30u && (t_len >> tg_shift) >= 64u) tg_shift++;
-        n_tg = ((t_len - 1u) >> tg_shift) + 1u;
+    uint32_t tg_shift = 19u;
+    while (tg_shift < 30u && (t_len >> tg_shift) >= 64u) tg_shift++;
+    uint32_t n_tg = ((t_len - 1u) >> tg_shift) + 1u;
+    if (n_tg > 64u) {
+        tg_shift = 31u;
+        n_tg = 1u;
     }
 
     P2HybridStripSlot *strips = (P2HybridStripSlot *)calloc(n_strips, sizeof(P2HybridStripSlot));

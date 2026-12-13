@@ -92,11 +92,12 @@ struct GpuDeviceState {
 
     uint32_t         *d_grid_buf   = nullptr; size_t grid_u32_cap   = 0;
 
-    RcCudaReplayRec  *d_rep_raw    = nullptr; size_t rep_cap        = 0;
-    RcCudaReplayRec  *d_rep_sorted = nullptr;
+    RcCudaReplayRec  *d_rep_raw    = nullptr; size_t rep_raw_cap    = 0;
     uint64_t         *d_ord_a      = nullptr;
-    uint64_t         *d_ord_b      = nullptr;
     uint32_t         *d_idx_a      = nullptr;
+
+    RcCudaReplayRec  *d_rep_sorted = nullptr; size_t rep_sort_cap   = 0;
+    uint64_t         *d_ord_b      = nullptr;
     uint32_t         *d_idx_b      = nullptr;
     uint32_t         *d_rep_cnt    = nullptr;
 
@@ -516,7 +517,8 @@ __device__ __noinline__ void d_eval_unclipped_scalar_sentinel(
     *out_is_cand = 0;
 }
 
-/* Quarter-warp (8 lanes per hit, 32 hits per 256-thread block) L2-tiled unclipped X-drop evaluator */
+/* 1-thread-per-hit word-unpacked (__funnelshift_r 8-base burst, 0 warp shuffles!) L2-tiled X-drop evaluator */
+template <bool HasSent>
 __global__ __launch_bounds__(256, 4) void k_eval_xdrop_pass1b(
     GpuConstParams par,
     const uint8_t * __restrict__ d_t_v,
@@ -533,6 +535,7 @@ __global__ __launch_bounds__(256, 4) void k_eval_xdrop_pass1b(
     const uint32_t * __restrict__ d_grid_s1,
     const uint32_t * __restrict__ d_grid_s2,
     const uint32_t * __restrict__ d_max_bin,
+    uint32_t rep_raw_cap,
     RcCudaReplayRec * __restrict__ d_rep_out,
     uint64_t * __restrict__ d_ord_out,
     uint32_t * __restrict__ d_idx_out,
@@ -544,18 +547,14 @@ __global__ __launch_bounds__(256, 4) void k_eval_xdrop_pass1b(
     }
     __syncthreads();
 
-    const uint32_t hit_idx  = (blockIdx.x * blockDim.x + threadIdx.x) >> 3;
+    const uint32_t hit_idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (hit_idx >= n_hits) return;
 
-    const uint32_t g        = threadIdx.x & 7u;
-    const uint32_t sub_sh   = threadIdx.x & 24u;
-    const uint32_t sub_mask = 0xFFu << sub_sh;
-
-    uint64_t pk   = d_hits[hit_idx];
-    uint32_t pos1 = static_cast<uint32_t>(pk >> 32);
-    uint32_t key  = static_cast<uint32_t>(pk);
-    uint32_t rel2 = key >> 4;
-    uint32_t pos2 = p2_base + rel2;
+    const uint64_t pk   = d_hits[hit_idx];
+    const uint32_t pos1 = static_cast<uint32_t>(pk >> 32);
+    const uint32_t key  = static_cast<uint32_t>(pk);
+    const uint32_t rel2 = key >> 4;
+    const uint32_t pos2 = p2_base + rel2;
 
     const int32_t  diag          = static_cast<int32_t>(pos1) - static_cast<int32_t>(pos2);
     const int64_t  rlim          = static_cast<int64_t>(par.q_len) + static_cast<int64_t>(diag);
@@ -565,103 +564,64 @@ __global__ __launch_bounds__(256, 4) void k_eval_xdrop_pass1b(
     const uint32_t unclip_max_l  = pos1 - unclip_stop_l;
     const int32_t  xDrop         = par.xDrop;
     const int32_t  hsp_s         = par.hsp_thresh;
-    const bool     has_sent      = (par.has_sentinel != 0);
+
+    const uint32_t * __restrict__ d_t_cls32 = reinterpret_cast<const uint32_t *>(d_t_cls);
+    const uint32_t * __restrict__ d_q_cls32 = reinterpret_cast<const uint32_t *>(d_q_cls);
 
     uint32_t right_scanned = 0u;
     int32_t  right_score   = 0;
     int      is_cand       = 0;
-    bool     used_sent     = false;
 
-    /* 1. Exact Rightward X-Drop (32 bases per 8-lane step) */
-    uint32_t sc      = 0u;
-    int32_t  run_in  = 0;
-    int32_t  best_in = 0;
-    bool     r_done  = false;
+    /* 1. Exact Rightward X-Drop (8 bases unpacked per aligned funnel-shift burst) */
+    {
+        int32_t  rrun = 0;
+        uint32_t sc   = 0u;
+        while (sc + 8u <= max_r) {
+            uint32_t p1   = pos1 + sc;
+            uint32_t tw   = p1 >> 3;
+            uint32_t nib8 = __funnelshift_r(__ldg(&d_t_cls32[tw]), __ldg(&d_t_cls32[tw + 1u]), (p1 & 7u) << 2);
 
-    while (sc + 32u <= max_r) {
-        uint32_t k0 = sc + (g << 2);
-        int32_t e0 = s_msub64[d_tcls4(d_t_cls, pos1 + k0 + 0u) | __ldg(&d_q_cls[pos2 + k0 + 0u])];
-        int32_t e1 = s_msub64[d_tcls4(d_t_cls, pos1 + k0 + 1u) | __ldg(&d_q_cls[pos2 + k0 + 1u])];
-        int32_t e2 = s_msub64[d_tcls4(d_t_cls, pos1 + k0 + 2u) | __ldg(&d_q_cls[pos2 + k0 + 2u])];
-        int32_t e3 = s_msub64[d_tcls4(d_t_cls, pos1 + k0 + 3u) | __ldg(&d_q_cls[pos2 + k0 + 3u])];
+            uint32_t p2   = pos2 + sc;
+            uint32_t qw   = p2 >> 2;
+            uint32_t qsh  = (p2 & 3u) << 3;
+            uint32_t qw0  = __ldg(&d_q_cls32[qw]);
+            uint32_t qw1  = __ldg(&d_q_cls32[qw + 1u]);
+            uint32_t qw2  = __ldg(&d_q_cls32[qw + 2u]);
+            uint32_t qb0  = __funnelshift_r(qw0, qw1, qsh);
+            uint32_t qb1  = __funnelshift_r(qw1, qw2, qsh);
 
-        if (has_sent && __any_sync(sub_mask, e0 > 16384 || e1 > 16384 || e2 > 16384 || e3 > 16384)) {
-            used_sent = true;
-            break;
-        }
-
-        int32_t p1 = e0;
-        int32_t p2 = p1 + e1;
-        int32_t p3 = p2 + e2;
-        int32_t p4 = p3 + e3;
-
-        int32_t s = p4;
-        int32_t t = __shfl_up_sync(sub_mask, s, 1, 8); if (g >= 1u) s += t;
-                t = __shfl_up_sync(sub_mask, s, 2, 8); if (g >= 2u) s += t;
-                t = __shfl_up_sync(sub_mask, s, 4, 8); if (g >= 4u) s += t;
-        int32_t s_prev = run_in + (s - p4);
-
-        int32_t S0 = s_prev + p1;
-        int32_t S1 = s_prev + p2;
-        int32_t S2 = s_prev + p3;
-        int32_t S3 = s_prev + p4;
-
-        int32_t mp = max(best_in, max(max(S0, S1), max(S2, S3)));
-        t = __shfl_up_sync(sub_mask, mp, 1, 8); if (g >= 1u) mp = max(mp, t);
-        t = __shfl_up_sync(sub_mask, mp, 2, 8); if (g >= 2u) mp = max(mp, t);
-        t = __shfl_up_sync(sub_mask, mp, 4, 8); if (g >= 4u) mp = max(mp, t);
-
-        int32_t m_prev = __shfl_up_sync(sub_mask, mp, 1, 8);
-        if (g == 0u) m_prev = best_in;
-
-        int32_t B0 = max(m_prev, S0);
-        int32_t B1 = max(B0,     S1);
-        int32_t B2 = max(B1,     S2);
-        int32_t B3 = mp;
-
-        bool d0 = (S0 < B0 - xDrop);
-        bool d1 = (S1 < B1 - xDrop);
-        bool d2 = (S2 < B2 - xDrop);
-        bool d3 = (S3 < B3 - xDrop);
-        uint32_t dm8 = (__ballot_sync(sub_mask, d0 || d1 || d2 || d3) >> sub_sh) & 0xFFu;
-        if (dm8 != 0u) {
-            int g_hit = __ffs(dm8) - 1;
-            uint32_t lr = d0 ? 0u : (d1 ? 1u : (d2 ? 2u : 3u));
-            int32_t  lb = d0 ? B0 : (d1 ? B1 : (d2 ? B2 : B3));
-            uint32_t stop_r_off = __shfl_sync(sub_mask, (static_cast<uint32_t>(g_hit) << 2) + lr + 1u, g_hit, 8);
-            right_score         = __shfl_sync(sub_mask, lb, g_hit, 8);
-            right_scanned       = sc + stop_r_off;
-            r_done              = true;
-            break;
-        }
-
-        run_in  = __shfl_sync(sub_mask, S3, 7, 8);
-        best_in = __shfl_sync(sub_mask, B3, 7, 8);
-        sc += 32u;
-    }
-
-    if (!used_sent && !r_done) {
-        if (g == 0u) {
-            while (sc < max_r && run_in >= best_in - xDrop) {
-                int16_t sv16 = s_msub64[d_tcls4(d_t_cls, pos1 + sc) | __ldg(&d_q_cls[pos2 + sc])];
-                if (has_sent && sv16 > 16384) {
-                    used_sent = true;
-                    break;
-                }
-                run_in += static_cast<int32_t>(sv16);
+            #pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                int16_t sv = s_msub64[(((nib8 >> (r << 2)) & 0x7u) << 3) | ((qb0 >> (r << 3)) & 0x7u)];
+                if (HasSent && sv > 16384) goto sentinel_fallback;
+                rrun += static_cast<int32_t>(sv);
                 ++sc;
-                if (run_in > best_in) best_in = run_in;
+                if (rrun > right_score) right_score = rrun;
+                if (rrun < right_score - xDrop) goto right_done;
             }
-            right_scanned = sc;
-            right_score   = best_in;
+            #pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                int16_t sv = s_msub64[(((nib8 >> ((r + 4u) << 2)) & 0x7u) << 3) | ((qb1 >> (r << 3)) & 0x7u)];
+                if (HasSent && sv > 16384) goto sentinel_fallback;
+                rrun += static_cast<int32_t>(sv);
+                ++sc;
+                if (rrun > right_score) right_score = rrun;
+                if (rrun < right_score - xDrop) goto right_done;
+            }
         }
-        used_sent     = __any_sync(sub_mask, used_sent);
-        right_scanned = __shfl_sync(sub_mask, right_scanned, 0, 8);
-        right_score   = __shfl_sync(sub_mask, right_score,   0, 8);
+        while (sc < max_r && rrun >= right_score - xDrop) {
+            int16_t sv = s_msub64[d_tcls4(d_t_cls, pos1 + sc) | __ldg(&d_q_cls[pos2 + sc])];
+            if (HasSent && sv > 16384) goto sentinel_fallback;
+            rrun += static_cast<int32_t>(sv);
+            ++sc;
+            if (rrun > right_score) right_score = rrun;
+        }
+    right_done:
+        right_scanned = sc;
     }
 
-    /* 2. Exact Unbounded Leftward X-Drop Filter (32 bases per 8-lane step) */
-    if (!used_sent) {
+    /* 2. Exact Unbounded Leftward X-Drop Filter (8 bases unpacked per aligned funnel-shift burst) */
+    {
         int32_t need_left = hsp_s - right_score;
         if (need_left <= 0) {
             is_cand = 1;
@@ -669,120 +629,84 @@ __global__ __launch_bounds__(256, 4) void k_eval_xdrop_pass1b(
                    static_cast<int64_t>(need_left)) {
             is_cand = 0;
         } else {
-            uint32_t lsc    = 0u;
-            int32_t  l_run  = 0;
-            int32_t  l_best = 0;
-            bool     l_done = false;
+            int32_t  lrun  = 0;
+            int32_t  lbest = 0;
+            uint32_t lsc   = 0u;
+            while (lsc + 8u <= unclip_max_l) {
+                /* Window covers [pos1 - lsc - 8 .. pos1 - lsc - 1] in reverse order */
+                uint32_t p1_lo = pos1 - lsc - 8u;
+                uint32_t tw    = p1_lo >> 3;
+                uint32_t nib8  = __funnelshift_r(__ldg(&d_t_cls32[tw]), __ldg(&d_t_cls32[tw + 1u]), (p1_lo & 7u) << 2);
 
-            while (lsc + 32u <= unclip_max_l) {
-                uint32_t u0 = lsc + (g << 2);
-                int32_t e0 = s_msub64[d_tcls4(d_t_cls, pos1 - 1u - (u0 + 0u)) | __ldg(&d_q_cls[pos2 - 1u - (u0 + 0u)])];
-                int32_t e1 = s_msub64[d_tcls4(d_t_cls, pos1 - 1u - (u0 + 1u)) | __ldg(&d_q_cls[pos2 - 1u - (u0 + 1u)])];
-                int32_t e2 = s_msub64[d_tcls4(d_t_cls, pos1 - 1u - (u0 + 2u)) | __ldg(&d_q_cls[pos2 - 1u - (u0 + 2u)])];
-                int32_t e3 = s_msub64[d_tcls4(d_t_cls, pos1 - 1u - (u0 + 3u)) | __ldg(&d_q_cls[pos2 - 1u - (u0 + 3u)])];
+                uint32_t p2_lo = pos2 - lsc - 8u;
+                uint32_t qw    = p2_lo >> 2;
+                uint32_t qsh   = (p2_lo & 3u) << 3;
+                uint32_t qw0   = __ldg(&d_q_cls32[qw]);
+                uint32_t qw1   = __ldg(&d_q_cls32[qw + 1u]);
+                uint32_t qw2   = __ldg(&d_q_cls32[qw + 2u]);
+                uint32_t qb0   = __funnelshift_r(qw0, qw1, qsh); /* bases +0..+3 */
+                uint32_t qb1   = __funnelshift_r(qw1, qw2, qsh); /* bases +4..+7 */
 
-                if (has_sent && __any_sync(sub_mask, e0 > 16384 || e1 > 16384 || e2 > 16384 || e3 > 16384)) {
-                    used_sent = true;
-                    break;
-                }
-
-                int32_t p1 = e0;
-                int32_t p2 = p1 + e1;
-                int32_t p3 = p2 + e2;
-                int32_t p4 = p3 + e3;
-
-                int32_t s = p4;
-                int32_t t = __shfl_up_sync(sub_mask, s, 1, 8); if (g >= 1u) s += t;
-                        t = __shfl_up_sync(sub_mask, s, 2, 8); if (g >= 2u) s += t;
-                        t = __shfl_up_sync(sub_mask, s, 4, 8); if (g >= 4u) s += t;
-                int32_t s_prev = l_run + (s - p4);
-
-                int32_t S0 = s_prev + p1;
-                int32_t S1 = s_prev + p2;
-                int32_t S2 = s_prev + p3;
-                int32_t S3 = s_prev + p4;
-
-                int32_t mp = max(l_best, max(max(S0, S1), max(S2, S3)));
-                t = __shfl_up_sync(sub_mask, mp, 1, 8); if (g >= 1u) mp = max(mp, t);
-                t = __shfl_up_sync(sub_mask, mp, 2, 8); if (g >= 2u) mp = max(mp, t);
-                t = __shfl_up_sync(sub_mask, mp, 4, 8); if (g >= 4u) mp = max(mp, t);
-
-                int32_t m_prev = __shfl_up_sync(sub_mask, mp, 1, 8);
-                if (g == 0u) m_prev = l_best;
-
-                int32_t B0 = max(m_prev, S0);
-                int32_t B1 = max(B0,     S1);
-                int32_t B2 = max(B1,     S2);
-                int32_t B3 = mp;
-
-                bool d0 = (S0 < B0 - xDrop);
-                bool d1 = (S1 < B1 - xDrop);
-                bool d2 = (S2 < B2 - xDrop);
-                bool d3 = (S3 < B3 - xDrop);
-                uint32_t dm8 = (__ballot_sync(sub_mask, d0 || d1 || d2 || d3) >> sub_sh) & 0xFFu;
-                if (dm8 != 0u) {
-                    int g_hit  = __ffs(dm8) - 1;
-                    int32_t lb = d0 ? B0 : (d1 ? B1 : (d2 ? B2 : B3));
-                    int32_t peak_before_drop = __shfl_sync(sub_mask, lb, g_hit, 8);
-                    is_cand = (peak_before_drop >= need_left) ? 1 : 0;
-                    l_done  = true;
-                    break;
-                }
-
-                int32_t chunk_peak = __shfl_sync(sub_mask, B3, 7, 8);
-                if (chunk_peak >= need_left) {
-                    is_cand = 1;
-                    l_done  = true;
-                    break;
-                }
-                l_run  = __shfl_sync(sub_mask, S3, 7, 8);
-                l_best = chunk_peak;
-                lsc += 32u;
-            }
-
-            if (!used_sent && !l_done) {
-                if (g == 0u) {
-                    for (; lsc < unclip_max_l && l_run >= l_best - xDrop; ++lsc) {
-                        int16_t sv16 = s_msub64[d_tcls4(d_t_cls, pos1 - 1u - lsc) | __ldg(&d_q_cls[pos2 - 1u - lsc])];
-                        if (has_sent && sv16 > 16384) {
-                            used_sent = true;
-                            break;
-                        }
-                        l_run += static_cast<int32_t>(sv16);
-                        if (l_run > l_best) {
-                            l_best = l_run;
-                            if (l_best >= need_left) {
-                                is_cand = 1;
-                                break;
-                            }
-                        }
+                /* Step backwards: +7, +6, +5, +4 (from qb1), then +3, +2, +1, +0 (from qb0) */
+                #pragma unroll
+                for (int r = 3; r >= 0; --r) {
+                    int16_t sv = s_msub64[(((nib8 >> ((r + 4) << 2)) & 0x7u) << 3) | ((qb1 >> (r << 3)) & 0x7u)];
+                    if (HasSent && sv > 16384) goto sentinel_fallback;
+                    lrun += static_cast<int32_t>(sv);
+                    ++lsc;
+                    if (lrun > lbest) {
+                        lbest = lrun;
+                        if (lbest >= need_left) { is_cand = 1; goto left_done; }
                     }
+                    if (lrun < lbest - xDrop) goto left_done;
                 }
-                used_sent = __any_sync(sub_mask, used_sent);
-                is_cand   = __shfl_sync(sub_mask, is_cand, 0, 8);
+                #pragma unroll
+                for (int r = 3; r >= 0; --r) {
+                    int16_t sv = s_msub64[(((nib8 >> (r << 2)) & 0x7u) << 3) | ((qb0 >> (r << 3)) & 0x7u)];
+                    if (HasSent && sv > 16384) goto sentinel_fallback;
+                    lrun += static_cast<int32_t>(sv);
+                    ++lsc;
+                    if (lrun > lbest) {
+                        lbest = lrun;
+                        if (lbest >= need_left) { is_cand = 1; goto left_done; }
+                    }
+                    if (lrun < lbest - xDrop) goto left_done;
+                }
             }
+            for (; lsc < unclip_max_l && lrun >= lbest - xDrop; ++lsc) {
+                int16_t sv = s_msub64[d_tcls4(d_t_cls, pos1 - 1u - lsc) | __ldg(&d_q_cls[pos2 - 1u - lsc])];
+                if (HasSent && sv > 16384) goto sentinel_fallback;
+                lrun += static_cast<int32_t>(sv);
+                if (lrun > lbest) {
+                    lbest = lrun;
+                    if (lbest >= need_left) { is_cand = 1; break; }
+                }
+            }
+        left_done:;
         }
     }
+    goto check_keep;
 
-    if (used_sent && g == 0u) {
+sentinel_fallback:
+    if (HasSent) {
         d_eval_unclipped_scalar_sentinel(
             d_t_v, d_q_v, d_raw_sub, pos1, pos2, max_r, unclip_max_l,
             xDrop, hsp_s, par.max_sub, &right_scanned, &is_cand);
     }
 
-    /* 3. Exact P2 Sparse Keeping Criterion + Max-Bin Strip-End Guard (lane 0 of quarter-warp) */
-    if (g == 0u) {
-        uint32_t hd    = static_cast<uint32_t>(diag) & kDiagHashMask;
-        uint32_t b     = rel2 >> w_shift;
-        uint32_t w_sz  = 1u << w_shift;
-        bool     keep  = (is_cand != 0) ||
-                         (right_scanned + par.seed_len > w_sz) ||
-                         (b == 0u) ||
-                         (b + 1u >= n_bins) ||
-                         (b == __ldg(&d_max_bin[hd])) ||
-                         d_grid_has_neighbor(d_grid_s1, d_grid_s2, grid_words32, hd, b, n_bins);
-        if (keep) {
-            uint32_t slot = atomicAdd(d_rep_cnt, 1u);
+check_keep:
+    uint32_t hd   = static_cast<uint32_t>(diag) & kDiagHashMask;
+    uint32_t b    = rel2 >> w_shift;
+    uint32_t w_sz = 1u << w_shift;
+    bool     keep = (is_cand != 0) ||
+                    (right_scanned + par.seed_len > w_sz) ||
+                    (b == 0u) ||
+                    (b + 1u >= n_bins) ||
+                    (b == __ldg(&d_max_bin[hd])) ||
+                    d_grid_has_neighbor(d_grid_s1, d_grid_s2, grid_words32, hd, b, n_bins);
+    if (keep) {
+        uint32_t slot = atomicAdd(d_rep_cnt, 1u);
+        if (slot < rep_raw_cap) {
             RcCudaReplayRec rec;
             rec.key           = key;
             rec.pos1          = pos1;
@@ -930,6 +854,37 @@ int rc_cuda_sync_target(const RcCudaTargetDesc *td) {
     std::memcpy(p.msub64,         td->msub64,         64 * sizeof(int16_t));
     g_cur_target_params = p;
 
+    /* Fast O(1) host-side VRAM cache-hit check (ZERO std::thread spawn across multi-contig queries!) */
+    bool all_cached = true;
+    for (int s = 0; s < ng; ++s) {
+        GpuDeviceState &dev = g_devs[s];
+        dev.base_params = p;
+        if (!dev.tgt_valid ||
+            dev.tgt_key_lo != td->target_key_lo ||
+            dev.tgt_key_hi != td->target_key_hi ||
+            dev.t_len      != td->t_len ||
+            dev.n_t_seeds  != td->n_t_seeds ||
+            dev.csr_groups != td->csr_groups) {
+            all_cached = false;
+        }
+    }
+    if (all_cached) {
+        if (td->raw_sub_flat != nullptr) {
+            for (int s = 0; s < ng; ++s) {
+                GpuDeviceState &dev = g_devs[s];
+                RC_CUDA_CHECK(cudaSetDevice(dev.cuda_dev));
+                RC_CUDA_CHECK(cudaMemcpyAsync(dev.d_raw_sub, td->raw_sub_flat,
+                                              256u * 256u * sizeof(int32_t),
+                                              cudaMemcpyHostToDevice, dev.stream));
+            }
+            for (int s = 0; s < ng; ++s) {
+                RC_CUDA_CHECK(cudaSetDevice(g_devs[s].cuda_dev));
+                RC_CUDA_CHECK(cudaStreamSynchronize(g_devs[s].stream));
+            }
+        }
+        return 0;
+    }
+
     std::vector<int> errs(static_cast<size_t>(ng), 0);
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(ng));
@@ -938,28 +893,6 @@ int rc_cuda_sync_target(const RcCudaTargetDesc *td) {
         workers.emplace_back([&, s]() {
             GpuDeviceState &dev = g_devs[s];
             if (cudaSetDevice(dev.cuda_dev) != cudaSuccess) { errs[s] = -1; return; }
-
-            dev.base_params = p;
-            if (dev.tgt_valid &&
-                dev.tgt_key_lo == td->target_key_lo &&
-                dev.tgt_key_hi == td->target_key_hi &&
-                dev.t_len      == td->t_len &&
-                dev.n_t_seeds  == td->n_t_seeds &&
-                dev.csr_groups == td->csr_groups) {
-                /* Even on cache hit, msub64 may have been upgraded for NUL partitions! */
-                if (td->raw_sub_flat != nullptr) {
-                    if (cudaMemcpyAsync(dev.d_raw_sub, td->raw_sub_flat,
-                                        256u * 256u * sizeof(int32_t),
-                                        cudaMemcpyHostToDevice, dev.stream) != cudaSuccess) {
-                        errs[s] = -1;
-                        return;
-                    }
-                    if (cudaStreamSynchronize(dev.stream) != cudaSuccess) {
-                        errs[s] = -1;
-                    }
-                }
-                return;
-            }
 
             size_t tcls_bytes = (static_cast<size_t>(td->t_len) >> 1) + 128u;
             if (ensureDeviceBuf(&dev.d_t_v,        &dev.t_v_cap,      static_cast<size_t>(td->t_len) + 64u) != 0 ||
@@ -972,6 +905,38 @@ int rc_cuda_sync_target(const RcCudaTargetDesc *td) {
                 return;
             }
             dev.d_t_cls = dev.d_t_cls_base + 64u;
+
+            /* Pre-warm common strip working buffers once at target build to avoid mid-strand cudaMalloc stalls */
+            if (td->t_len >= (1u << 20)) {
+                if (dev.hits_cap < (12ULL << 20)) {
+                    size_t hc = 12ULL << 20;
+                    if (dev.d_hits_a) cudaFree(dev.d_hits_a);
+                    if (dev.d_hits_b) cudaFree(dev.d_hits_b);
+                    if (cudaMalloc(reinterpret_cast<void **>(&dev.d_hits_a), hc * sizeof(uint64_t)) != cudaSuccess ||
+                        cudaMalloc(reinterpret_cast<void **>(&dev.d_hits_b), hc * sizeof(uint64_t)) != cudaSuccess) {
+                        errs[s] = -1;
+                        return;
+                    }
+                    dev.hits_cap = hc;
+                }
+                if (dev.rep_raw_cap < (1ULL << 20)) {
+                    size_t rc = 1ULL << 20;
+                    if (dev.d_rep_raw) cudaFree(dev.d_rep_raw);
+                    if (dev.d_ord_a)   cudaFree(dev.d_ord_a);
+                    if (dev.d_idx_a)   cudaFree(dev.d_idx_a);
+                    if (cudaMalloc(reinterpret_cast<void **>(&dev.d_rep_raw), rc * sizeof(RcCudaReplayRec)) != cudaSuccess ||
+                        cudaMalloc(reinterpret_cast<void **>(&dev.d_ord_a),   rc * sizeof(uint64_t)) != cudaSuccess ||
+                        cudaMalloc(reinterpret_cast<void **>(&dev.d_idx_a),   rc * sizeof(uint32_t)) != cudaSuccess) {
+                        errs[s] = -1;
+                        return;
+                    }
+                    dev.rep_raw_cap = rc;
+                }
+                if (ensureCubTemp(dev, 64ULL << 20) != 0 || ensurePinnedRep(dev, 524288u) != 0) {
+                    errs[s] = -1;
+                    return;
+                }
+            }
 
             if (cudaMemsetAsync(dev.d_t_cls_base, 0, 64u, dev.stream) != cudaSuccess ||
                 cudaMemsetAsync(dev.d_t_cls + (td->t_len >> 1), 0, 128u, dev.stream) != cudaSuccess ||
@@ -1028,58 +993,40 @@ int rc_cuda_prepare_query(const RcCudaQueryDesc *qd) {
     qp.n_q_parts    = (qd->self_mode == 3) ? qd->n_q_parts : 0u;
     g_cur_query_params = qp;
 
-    std::vector<int> errs(static_cast<size_t>(ng), 0);
-    std::vector<std::thread> workers;
-    workers.reserve(static_cast<size_t>(ng));
-
+    /* Issue asynchronous H2D DMA across all active GPUs without spawning std::threads */
     for (int s = 0; s < ng; ++s) {
-        workers.emplace_back([&, s]() {
-            GpuDeviceState &dev = g_devs[s];
-            if (!dev.tgt_valid || cudaSetDevice(dev.cuda_dev) != cudaSuccess) {
-                errs[s] = -1;
-                return;
-            }
-            dev.base_params = qp;
-            if (ensureDeviceBuf(&dev.d_q_v,        &dev.q_v_cap,   static_cast<size_t>(qd->q_len) + 128u) != 0 ||
-                ensureDeviceBuf(&dev.d_q_cls_base, &dev.q_cls_cap, static_cast<size_t>(qd->q_len) + 256u) != 0) {
-                errs[s] = -1;
-                return;
-            }
-            dev.d_q_cls = dev.d_q_cls_base + 64u;
+        GpuDeviceState &dev = g_devs[s];
+        if (!dev.tgt_valid) return -1;
+        RC_CUDA_CHECK(cudaSetDevice(dev.cuda_dev));
+        dev.base_params = qp;
+        if (ensureDeviceBuf(&dev.d_q_v,        &dev.q_v_cap,   static_cast<size_t>(qd->q_len) + 128u) != 0 ||
+            ensureDeviceBuf(&dev.d_q_cls_base, &dev.q_cls_cap, static_cast<size_t>(qd->q_len) + 256u) != 0) {
+            return -1;
+        }
+        dev.d_q_cls = dev.d_q_cls_base + 64u;
 
-            if (cudaMemsetAsync(dev.d_q_cls_base, 0, 64u, dev.stream) != cudaSuccess ||
-                cudaMemsetAsync(dev.d_q_cls + qd->q_len, 0, 128u, dev.stream) != cudaSuccess ||
-                cudaMemcpyAsync(dev.d_q_v,   qd->q_v,   qd->q_len, cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
-                cudaMemcpyAsync(dev.d_q_cls, qd->q_cls, qd->q_len, cudaMemcpyHostToDevice, dev.stream) != cudaSuccess) {
-                errs[s] = -1;
-                return;
-            }
+        RC_CUDA_CHECK(cudaMemsetAsync(dev.d_q_cls_base, 0, 64u, dev.stream));
+        RC_CUDA_CHECK(cudaMemsetAsync(dev.d_q_cls + qd->q_len, 0, 128u, dev.stream));
+        RC_CUDA_CHECK(cudaMemcpyAsync(dev.d_q_v,   qd->q_v,   qd->q_len, cudaMemcpyHostToDevice, dev.stream));
+        RC_CUDA_CHECK(cudaMemcpyAsync(dev.d_q_cls, qd->q_cls, qd->q_len, cudaMemcpyHostToDevice, dev.stream));
 
-            if (qd->self_mode == 3 && qd->q_parts != nullptr && qd->n_q_parts > 0u) {
-                if (ensureDeviceBuf(&dev.d_q_parts, &dev.q_parts_cap, static_cast<size_t>(qd->n_q_parts) + 4u) != 0 ||
-                    cudaMemcpyAsync(dev.d_q_parts, qd->q_parts,
-                                    static_cast<size_t>(qd->n_q_parts) * sizeof(RcCudaPartitionRec),
-                                    cudaMemcpyHostToDevice, dev.stream) != cudaSuccess) {
-                    errs[s] = -1;
-                    return;
-                }
+        if (qd->self_mode == 3 && qd->q_parts != nullptr && qd->n_q_parts > 0u) {
+            if (ensureDeviceBuf(&dev.d_q_parts, &dev.q_parts_cap, static_cast<size_t>(qd->n_q_parts) + 4u) != 0) {
+                return -1;
             }
-            if (qd->raw_sub_flat != nullptr) {
-                if (cudaMemcpyAsync(dev.d_raw_sub, qd->raw_sub_flat,
-                                    256u * 256u * sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, dev.stream) != cudaSuccess) {
-                    errs[s] = -1;
-                    return;
-                }
-            }
-            if (cudaStreamSynchronize(dev.stream) != cudaSuccess) {
-                errs[s] = -1;
-            }
-        });
+            RC_CUDA_CHECK(cudaMemcpyAsync(dev.d_q_parts, qd->q_parts,
+                                          static_cast<size_t>(qd->n_q_parts) * sizeof(RcCudaPartitionRec),
+                                          cudaMemcpyHostToDevice, dev.stream));
+        }
+        if (qd->raw_sub_flat != nullptr) {
+            RC_CUDA_CHECK(cudaMemcpyAsync(dev.d_raw_sub, qd->raw_sub_flat,
+                                          256u * 256u * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, dev.stream));
+        }
     }
-    for (auto &th : workers) th.join();
-    for (int e : errs) {
-        if (e != 0) return -1;
+    for (int s = 0; s < ng; ++s) {
+        RC_CUDA_CHECK(cudaSetDevice(g_devs[s].cuda_dev));
+        RC_CUDA_CHECK(cudaStreamSynchronize(g_devs[s].stream));
     }
     return 0;
 }
@@ -1188,12 +1135,12 @@ int rc_cuda_eval_strip(int gpu_slot,
         d_grid_s1, d_grid_s2, d_max_bin);
     RC_CUDA_CHECK(cudaGetLastError());
 
-    /* 3. Target-2D L2-cache radix bucket on pos1 >> 18 (256 Kbp = 128 KiB t_cls4 tiles -> 100% 6 MiB L2 hit!) */
+    /* 3. Target-2D L1/L2-cache radix sort on pos1 >> 12 (4 Kbp..256 Kbp locality for 1-thread-per-hit warps!) */
     const uint64_t *d_eval_hits = dev.d_hits_a;
-    if (dev.t_len > (1u << 21) && n_hits >= 32768u) {
+    if (dev.t_len > (1u << 18) && n_hits >= 16384u) {
         int end_bit = 32 + (32 - __builtin_clz(dev.t_len));
         if (end_bit > 63) end_bit = 63;
-        int beg_bit = 32 + 18;
+        int beg_bit = 32 + 12;
         if (end_bit > beg_bit) {
             size_t tile_sort_bytes = 0;
             RC_CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
@@ -1207,45 +1154,73 @@ int rc_cuda_eval_strip(int gpu_slot,
         }
     }
 
-    /* Ensure replay output buffers >= n_hits so even 100% dense repeat arrays never overflow */
-    if (static_cast<size_t>(n_hits) + 16u > dev.rep_cap) {
-        size_t nc = std::max<size_t>(dev.rep_cap ? dev.rep_cap * 2u : (512ULL << 10),
-                                     static_cast<size_t>(n_hits) + 16u);
-        if (dev.d_rep_raw)    cudaFree(dev.d_rep_raw);
-        if (dev.d_rep_sorted) cudaFree(dev.d_rep_sorted);
-        if (dev.d_ord_a)      cudaFree(dev.d_ord_a);
-        if (dev.d_ord_b)      cudaFree(dev.d_ord_b);
-        if (dev.d_idx_a)      cudaFree(dev.d_idx_a);
-        if (dev.d_idx_b)      cudaFree(dev.d_idx_b);
-        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_rep_raw),    nc * sizeof(RcCudaReplayRec)));
-        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_rep_sorted), nc * sizeof(RcCudaReplayRec)));
-        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_ord_a),      nc * sizeof(uint64_t)));
-        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_ord_b),      nc * sizeof(uint64_t)));
-        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_idx_a),      nc * sizeof(uint32_t)));
-        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_idx_b),      nc * sizeof(uint32_t)));
-        dev.rep_cap = nc;
+    /* 4. 1-thread-per-hit word-unpacked X-drop + exact P2 sparse keeping (auto-grows rep_raw_cap on overflow) */
+    if (dev.rep_raw_cap < 262144u) {
+        size_t rc = std::max<size_t>(262144u, static_cast<size_t>(n_hits / 4u) + 16384u);
+        if (dev.d_rep_raw) cudaFree(dev.d_rep_raw);
+        if (dev.d_ord_a)   cudaFree(dev.d_ord_a);
+        if (dev.d_idx_a)   cudaFree(dev.d_idx_a);
+        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_rep_raw), rc * sizeof(RcCudaReplayRec)));
+        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_ord_a),   rc * sizeof(uint64_t)));
+        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_idx_a),   rc * sizeof(uint32_t)));
+        dev.rep_raw_cap = rc;
     }
 
-    /* 4. Quarter-warp (8 lanes/hit -> 32 hits per 256-thread block) unclipped X-drop + sparse keeping */
-    const uint32_t grd_qw = (n_hits + 31u) >> 5;
-    k_eval_xdrop_pass1b<<<grd_qw, 256u, 0, dev.stream>>>(
-        dev.base_params,
-        dev.d_t_v, dev.d_t_cls,
-        dev.d_q_v, dev.d_q_cls,
-        dev.d_raw_sub,
-        d_eval_hits, n_hits,
-        p2_base, w_shift, n_bins, grid_words32,
-        d_grid_s1, d_grid_s2, d_max_bin,
-        dev.d_rep_raw, dev.d_ord_a, dev.d_idx_a, dev.d_rep_cnt);
-    RC_CUDA_CHECK(cudaGetLastError());
+    uint32_t n_rep = 0u;
+    for (;;) {
+        const uint32_t grd_eval = (n_hits + blk256 - 1u) / blk256;
+        if (dev.base_params.has_sentinel) {
+            k_eval_xdrop_pass1b<true><<<grd_eval, blk256, 0, dev.stream>>>(
+                dev.base_params,
+                dev.d_t_v, dev.d_t_cls, dev.d_q_v, dev.d_q_cls, dev.d_raw_sub,
+                d_eval_hits, n_hits,
+                p2_base, w_shift, n_bins, grid_words32,
+                d_grid_s1, d_grid_s2, d_max_bin,
+                static_cast<uint32_t>(dev.rep_raw_cap),
+                dev.d_rep_raw, dev.d_ord_a, dev.d_idx_a, dev.d_rep_cnt);
+        } else {
+            k_eval_xdrop_pass1b<false><<<grd_eval, blk256, 0, dev.stream>>>(
+                dev.base_params,
+                dev.d_t_v, dev.d_t_cls, dev.d_q_v, dev.d_q_cls, dev.d_raw_sub,
+                d_eval_hits, n_hits,
+                p2_base, w_shift, n_bins, grid_words32,
+                d_grid_s1, d_grid_s2, d_max_bin,
+                static_cast<uint32_t>(dev.rep_raw_cap),
+                dev.d_rep_raw, dev.d_ord_a, dev.d_idx_a, dev.d_rep_cnt);
+        }
+        RC_CUDA_CHECK(cudaGetLastError());
+        RC_CUDA_CHECK(cudaMemcpyAsync(&dev.h_pinned_cnt[1], dev.d_rep_cnt,
+                                      sizeof(uint32_t), cudaMemcpyDeviceToHost, dev.stream));
+        RC_CUDA_CHECK(cudaStreamSynchronize(dev.stream));
+        n_rep = dev.h_pinned_cnt[1];
+        if (n_rep <= dev.rep_raw_cap) break;
 
-    RC_CUDA_CHECK(cudaMemcpyAsync(&dev.h_pinned_cnt[1], dev.d_rep_cnt,
-                                  sizeof(uint32_t), cudaMemcpyDeviceToHost, dev.stream));
-    RC_CUDA_CHECK(cudaStreamSynchronize(dev.stream));
+        /* Rare dense-repeat strip exceeded rep_raw_cap: grow to exact n_rep + 16384 and re-evaluate cleanly */
+        size_t nc = static_cast<size_t>(n_rep) + 16384u;
+        cudaFree(dev.d_rep_raw);
+        cudaFree(dev.d_ord_a);
+        cudaFree(dev.d_idx_a);
+        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_rep_raw), nc * sizeof(RcCudaReplayRec)));
+        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_ord_a),   nc * sizeof(uint64_t)));
+        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_idx_a),   nc * sizeof(uint32_t)));
+        dev.rep_raw_cap = nc;
+        RC_CUDA_CHECK(cudaMemsetAsync(dev.d_rep_cnt, 0, sizeof(uint32_t), dev.stream));
+    }
 
-    const uint32_t n_rep = dev.h_pinned_cnt[1];
     *out_len = n_rep;
     if (n_rep == 0u) return 0;
+
+    if (static_cast<size_t>(n_rep) + 16u > dev.rep_sort_cap) {
+        size_t sc = std::max<size_t>(dev.rep_sort_cap ? dev.rep_sort_cap * 2u : 262144u,
+                                     static_cast<size_t>(n_rep) + 16u);
+        if (dev.d_rep_sorted) cudaFree(dev.d_rep_sorted);
+        if (dev.d_ord_b)      cudaFree(dev.d_ord_b);
+        if (dev.d_idx_b)      cudaFree(dev.d_idx_b);
+        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_rep_sorted), sc * sizeof(RcCudaReplayRec)));
+        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_ord_b),      sc * sizeof(uint64_t)));
+        RC_CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&dev.d_idx_b),      sc * sizeof(uint32_t)));
+        dev.rep_sort_cap = sc;
+    }
 
     /* 5. Sort surviving P2ReplayRecs on GPU into strict ascending canonical ord64 = (key << 32) | ~pos1 */
     const RcCudaReplayRec *d_final_rep = dev.d_rep_raw;
