@@ -2508,8 +2508,21 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                   uint64_t &outRefBytes) -> double {
         const auto &sp = plan.subproblemsPostOrder[ai];
         auto &st = ancStates[ai];
-        /* Float deferredBarLease CAF (~1.3 avg cores) across all node CPUs so pipelined CAF never fights active BAR on Socket 1 */
-        const std::vector<int> *pinPtr = (deferredBarLease || slot.cpus.empty()) ? nullptr : &slot.cpus;
+        /* Float deferredBarLease CAF across all node CPUs while LASTZ runs; pin full-node CAF to 1 NUMA socket
+         * on multi-socket servers (>=16C/socket) to avoid cross-socket UPI latency on pointer/graph sweeps, then
+         * expand to full dual-socket 144T/72C at the BAR handshake! */
+        const bool numaLocalFullCaf = (nPhysSocks >= 2 && sockets.size() >= 2 && sockets[0].numThreads >= 16);
+        const size_t cafFullSockIdx = (targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < sockets.size())
+                                          ? static_cast<size_t>(targetPhysSock)
+                                          : 0u;
+        const int fullNodeCafThreads = (isFullNode && numaLocalFullCaf)
+                                           ? std::max(1, std::min(physConsCores, sockets[cafFullSockIdx].numThreads))
+                                           : std::max(1, slot.numThreads);
+        const std::vector<int> &fullNodeCafCpus =
+            (isFullNode && numaLocalFullCaf && !sockets[cafFullSockIdx].cpus.empty())
+                ? sockets[cafFullSockIdx].cpus
+                : slot.cpus;
+        const std::vector<int> *pinPtr = (deferredBarLease || fullNodeCafCpus.empty()) ? nullptr : &fullNodeCafCpus;
         const int chainThreads = deferredBarLease
                                      ? std::max(1, std::min(12, slot.numThreads))
                                      : std::max(1, slot.numThreads);
@@ -2758,7 +2771,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
 
         const int initConsThreads = deferredBarLease
                                         ? std::max(1, std::min(8, slot.numThreads))
-                                        : std::max(1, slot.numThreads);
+                                        : fullNodeCafThreads;
         std::vector<std::string> consCmd = {
             bins.consolidatedBin,
             "--seqFile", ancSeqFile.string(),
@@ -2790,7 +2803,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
             wantEarlyRef = (itRc != remainingConsumers.end() && itRc->second > 1);
         }
 
-        const bool useHandshake = deferredBarLease || (isFullNode && allowFullSmtBar);
+        const bool useHandshake = deferredBarLease || (isFullNode && (allowFullSmtBar || numaLocalFullCaf));
         if (useHandshake || wantEarlyRef) {
             int notifyPipe[2] = {-1, -1};
             int ackPipe[2]    = {-1, -1};
@@ -2834,7 +2847,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                             leasePtr = static_cast<RcConsLiveLeaseWire *>(mp);
                             std::memset(leasePtr, 0, sizeof(*leasePtr));
                             writeLiveLease(leasePtr, initConsThreads,
-                                           deferredBarLease ? std::vector<int>{} : slot.cpus,
+                                           deferredBarLease ? std::vector<int>{} : fullNodeCafCpus,
                                            isFullNode ? physConsCores : 0,
                                            isFullNode ? allNodePhysCpus : std::vector<int>{});
                             consEnv.emplace_back("RC_CONS_LEASE_FD", std::to_string(leaseFd));
@@ -2860,15 +2873,24 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                     while (!leaseStop) {
                         bool upgradedToFull = false;
                         bool upgradedToSock = false;
+                        int  upCafTLog      = physConsCores;
                         /* Expand CAF threads opportunistically WITHOUT setting fullNodeConsBusy so late-arriving
-                         * outgroup/early-ref LASTZ batches are NEVER blocked behind a ~1.3-core CAF phase! */
+                         * outgroup/early-ref LASTZ batches are NEVER blocked behind a CAF phase! */
                         if (!cafExpandedFull &&
                             isAlignDrainedLocked() &&
                             inFlightConsCount == 1 && readyAncQueue.empty() &&
                             !fullNodeAlignBusy && !fullNodeConsBusy) {
                             cafExpandedFull = true;
                             upgradedToFull  = true;
-                            writeLiveLease(leasePtr, physConsCores, allNodePhysCpus,
+                            const int upCafT = numaLocalFullCaf
+                                                   ? std::max(1, std::min(physConsCores, sockets[cafFullSockIdx].numThreads))
+                                                   : physConsCores;
+                            upCafTLog = upCafT;
+                            const std::vector<int> &upCafCpus =
+                                (numaLocalFullCaf && !sockets[cafFullSockIdx].cpus.empty())
+                                    ? sockets[cafFullSockIdx].cpus
+                                    : allNodePhysCpus;
+                            writeLiveLease(leasePtr, upCafT, upCafCpus,
                                            physConsCores, allNodePhysCpus);
                         } else if (!cafExpandedFull && !cafExpandedSock &&
                                    targetPhysSock >= 0 && static_cast<size_t>(targetPhysSock) < nPhysSocks &&
@@ -2884,7 +2906,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                             std::lock_guard<std::mutex> llk(logMutex);
                             logProgress("Elastic CAF live lease upgrade for " + sp.eventName + ": " +
                                         (upgradedToFull
-                                             ? ("expanded to full node (" + std::to_string(physConsCores) + "C)")
+                                             ? (numaLocalFullCaf
+                                                    ? ("expanded to NUMA-local CAF (" + std::to_string(upCafTLog) +
+                                                       "C) + full-node post (" + std::to_string(physConsCores) + "C)")
+                                                    : ("expanded to full node (" + std::to_string(physConsCores) + "C)"))
                                              : ("expanded to socket " + std::to_string(targetPhysSock) + " (" +
                                                 std::to_string(std::max(1, slot.numThreads)) + "C)")));
                         }
@@ -2978,12 +3003,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
                                 const int ncp = std::min<int>(256, static_cast<int>(fullBarCpus.size()));
                                 grant.num_cpus = ncp;
                                 for (int i = 0; i < ncp; ++i) grant.cpus[i] = fullBarCpus[static_cast<size_t>(i)];
-                                if (usedSmtBar) {
-                                    grant.post_threads = physConsCores;
-                                    const int npp = std::min<int>(256, static_cast<int>(allNodePhysCpus.size()));
-                                    grant.post_num_cpus = npp;
-                                    for (int i = 0; i < npp; ++i) grant.post_cpus[i] = allNodePhysCpus[static_cast<size_t>(i)];
-                                }
+                                grant.post_threads = physConsCores;
+                                const int npp = std::min<int>(256, static_cast<int>(allNodePhysCpus.size()));
+                                grant.post_num_cpus = npp;
+                                for (int i = 0; i < npp; ++i) grant.post_cpus[i] = allNodePhysCpus[static_cast<size_t>(i)];
                                 writeLiveLease(leasePtr, physConsCores, allNodePhysCpus,
                                                physConsCores, allNodePhysCpus);
                             } else if (fatalErr.empty() &&
