@@ -55,7 +55,12 @@ VERSION_DEFS := \
 	-DREVISION_DATE="\"20260928\"" \
 	-DSUBVERSION_REV="\"\""
 
-BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I $(VERSION_DEFS) $(CUDA_DEFS) $(BASE_INC)
+ASM_NO_VPCLMUL  := $(shell printf 'void f(void){__asm__("vpclmulqdq $$0,%%zmm0,%%zmm0,%%zmm0");}\n' | $(CC) -mavx512vl -mvpclmulqdq -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_VPCLMULQDQ)
+ASM_NO_AVX512VN := $(shell printf 'void f(void){__asm__("vpdpbusd %%zmm0,%%zmm0,%%zmm0");}\n' | $(CC) -mavx512vnni -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_AVX512VNNI)
+ASM_NO_AVXVNNI  := $(shell printf 'void f(void){__asm__("{vex} vpdpbusd %%ymm0,%%ymm0,%%ymm0");}\n' | $(CC) -mavxvnni -x c -c - -o /dev/null 2>/dev/null || echo -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_AVX_VNNI)
+ASM_COMPAT_DEFS := $(ASM_NO_VPCLMUL) $(ASM_NO_AVX512VN) $(ASM_NO_AVXVNNI)
+
+BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I $(VERSION_DEFS) $(CUDA_DEFS) $(ASM_COMPAT_DEFS) $(BASE_INC)
 WARN_BASE := -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-unused-but-set-variable
 
 ifeq ($(ISA),avx2)

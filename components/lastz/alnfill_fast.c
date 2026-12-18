@@ -698,6 +698,7 @@ static void *copy_backbone_paf_thread(void *arg) {
 
     if (!is_gz && fstat(in_fd, &st_in) == 0 && S_ISREG(st_in.st_mode)) {
         size_t rem = (size_t)st_in.st_size;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27))
         if (fstat(ba->out_fd, &st_out) == 0 && S_ISREG(st_out.st_mode)) {
             while (rem > 0) {
                 ssize_t cp = copy_file_range(in_fd, NULL, ba->out_fd, NULL, rem, 0);
@@ -710,6 +711,9 @@ static void *copy_backbone_paf_thread(void *arg) {
                 rem -= (size_t)cp;
             }
         }
+#else
+        (void)st_out;
+#endif
         if (rem > 0) {
             off_t cur_in = (off_t)ba->bytes_written;
             void *mp = mmap(NULL, (size_t)st_in.st_size, PROT_READ, MAP_PRIVATE, in_fd, 0);
