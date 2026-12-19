@@ -11,6 +11,7 @@ namespace rc_engine {
 struct MpiEngineOptions {
     EngineRunOptions base;
     std::string      shardSubtreesDir; /* Optional B10K clade-sharded .chal output directory */
+    bool             resume = false;   /* Resume from committed ancestor checkpoints in workDir */
 };
 
 EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,

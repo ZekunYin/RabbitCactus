@@ -62,6 +62,8 @@ OBJS := $(SRCS:.cpp=.o)
 
 MPI_OBJS := \
 	rc_mpi_transport.o \
+	rc_zygote.o \
+	rc_b10k_coord.o \
 	rc_mpi_runner.o
 
 CONS_LIBDIR := ../consolidated/build/lib
@@ -90,6 +92,12 @@ ENGINE_HEADERS := $(wildcard *.h ../../include/*.h ../chal/*.h)
 
 rc_mpi_transport.o: rc_mpi_transport.cpp $(ENGINE_HEADERS)
 	$(MPICXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
+
+rc_zygote.o: rc_zygote.cpp $(ENGINE_HEADERS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
+
+rc_b10k_coord.o: rc_b10k_coord.cpp $(ENGINE_HEADERS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 
 rc_mpi_runner.o: rc_mpi_runner.cpp $(ENGINE_HEADERS)
 	$(MPICXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@

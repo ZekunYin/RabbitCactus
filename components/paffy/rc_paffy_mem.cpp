@@ -434,6 +434,12 @@ static void serialize_paf_vector_parallel(const std::vector<Paf *> &kept,
     }
 
     char *outBuf = static_cast<char *>(std::malloc(totalBytes + 1u));
+    if (!outBuf) {
+        for (char *s : printed) { if (s) std::free(s); }
+        *out_paf_buf = nullptr;
+        *out_len     = 0;
+        return;
+    }
     #pragma omp parallel for num_threads(threads) schedule(static)
     for (size_t i = 0; i < nKept; ++i) {
         std::memcpy(outBuf + offsets[i], printed[i], lengths[i]);
@@ -839,6 +845,11 @@ extern "C" int rc_paffy_left_align_dechunk_mem(const char *in_paf_buf,
             const size_t beg = cid * kChunk;
             const size_t end = std::min(nLines, beg + kChunk);
             for (size_t i = beg; i < end; ++i) {
+                if (std::memchr(lines[i].first, '\0', lines[i].second) != nullptr ||
+                    std::memchr(lines[i].first, '\t', lines[i].second) == nullptr) {
+                    errCode.store(-4, std::memory_order_relaxed);
+                    break;
+                }
                 lineBuf.assign(lines[i].first, lines[i].second);
                 Paf *paf = paf_parse(&lineBuf[0], /*parse_cigar_string=*/true);
                 if (align_mode != RC_PAFFY_NO_ALIGN && paf->cigar != nullptr) {
@@ -899,6 +910,10 @@ extern "C" int rc_paffy_left_align_dechunk_mem(const char *in_paf_buf,
     }
 
     char *outBuf = static_cast<char *>(std::malloc(totalBytes + 1u));
+    if (!outBuf) {
+        for (char *s : printed) { if (s) std::free(s); }
+        return -5;
+    }
     if (nWorkers == 1 || totalBytes < (4ULL << 20)) {
         for (size_t i = 0; i < nLines; ++i) {
             std::memcpy(outBuf + offsets[i], printed[i], lengths[i]);
@@ -1079,6 +1094,10 @@ extern "C" int rc_paffy_left_align_dechunk_bpaf(const RcBpafBlock *in_bpaf,
     }
 
     char *outBuf = static_cast<char *>(std::malloc(totalBytes + 1u));
+    if (!outBuf) {
+        for (char *s : printed) { if (s) std::free(s); }
+        return -5;
+    }
     if (nWorkers == 1 || totalBytes < (4ULL << 20)) {
         for (size_t i = 0; i < nRecs; ++i) {
             std::memcpy(outBuf + offsets[i], printed[i], lengths[i]);

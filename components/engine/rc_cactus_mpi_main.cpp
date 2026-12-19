@@ -1,4 +1,5 @@
 #include "rc_mpi_runner.h"
+#include "rc_zygote.h"
 
 #include <cctype>
 #include <cstdio>
@@ -43,7 +44,8 @@ static void printHelp() {
               << "  --consCores <N>         Max threads per cactus_consolidated job [default: maxCores]\n"
               << "  --shardSubtrees <dir>   Write B10K distributed per-ancestor .chal shards + manifest.json\n"
               << "  --noMonolithicHal       Skip Rank-0 monolithic .hal merge when --shardSubtrees is set\n"
-              << "  --workDir <dir>         Scratch directory when /dev/shm is insufficient\n"
+              << "  --workDir <dir>         Shared scratch/checkpoint directory across cluster nodes\n"
+              << "  --resume                Resume from completed leaf/ancestor checkpoints in --workDir\n"
               << "  --maxOutgroups <N>      Override max_num_outgroups\n"
               << "  --chromInfo <tsv>       Sex chromosome specification file\n"
               << "  --branchScale <float>   Scale branch lengths by factor [default: 1.0]\n"
@@ -57,6 +59,16 @@ static void printHelp() {
 } // namespace
 
 int main(int argc, char **argv) {
+    /*
+     * CRITICAL: Fork clean tiny Pre-MPI Zygote server strictly BEFORE MPI_Init_thread()!
+     * Thereafter, the MPI process NEVER calls fork(), eliminating InfiniBand UCX RDMA
+     * Copy-On-Write receive buffer corruption and multi-GB PTE-copy stalls.
+     */
+    ZygoteClient::initBeforeMpi();
+    struct ZygoteShutdownGuard {
+        ~ZygoteShutdownGuard() { ZygoteClient::shutdown(); }
+    } zygGuard;
+
     MpiTransport mpi(&argc, &argv);
 
     for (int i = 1; i < argc; ++i) {
@@ -85,6 +97,7 @@ int main(int argc, char **argv) {
             else if (arg == "--logFile")          opts.logFilePath      = nextVal();
             else if (arg == "--shardSubtrees")    { mopts.shardSubtreesDir = nextVal(); opts.shardSubtreesDir = mopts.shardSubtreesDir; }
             else if (arg == "--noMonolithicHal")  opts.noMonolithicHal = true;
+            else if (arg == "--resume")           mopts.resume         = true;
             else if (arg == "--maxCores" || arg == "--threads") opts.maxCores = std::stoi(nextVal());
             else if (arg == "--consCores")        opts.consCores        = std::stoi(nextVal());
             else if (arg == "--maxMemory")        opts.maxMemoryBytes   = parseHumanBytes(nextVal());
