@@ -18,9 +18,13 @@
 #endif
 
 #include <errno.h>
+#include <pthread.h>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
+
+#define RC_BAR_DEST_ANY_HELPER 0xFFFFFFFEu
+#define RC_BAR_DEST_WAVE_END   0xFFFFFFFFu
 
 typedef struct {
     uint32_t destSlot;
@@ -131,6 +135,97 @@ bool blockFilterFn(stPinchBlock *pinchBlock, void *extraArg) {
 #define BAR_STAGE_A_LARGE_FLOWER_BP   32768LL
 #define BAR_STAGE_A_WAVE_MAX_BP       (128LL << 20)
 #define BAR_STAGE_A_WAVE_MAX_FLOWERS  2048LL
+
+typedef struct {
+    uint32_t nSubTasks;
+    uint8_t *buf;
+    size_t   len;
+} RcBarRemoteResp;
+
+typedef struct {
+    int               barCoordOutFd;
+    int               barCoordInFd;
+    int64_t           nChunks;
+    int64_t           initialRemote;
+    volatile int64_t *nextChunkPtr;
+    uint8_t         **chunkBuf;
+    size_t           *chunkLen;
+    uint32_t         *chunkTasks;
+    RcBarRemoteResp  *resps;
+    int64_t           nResps;
+} RcBarWaveFeederArg;
+
+static void *rcBar_waveFeederThread(void *argPtr) {
+    RcBarWaveFeederArg *a = (RcBarWaveFeederArg *)argPtr;
+    int64_t remoteInFlight = 0;
+
+    for (int64_t c = 0; c < a->initialRemote; c++) {
+        RcBarBatchFrameHdr fhdr;
+        fhdr.destSlot     = RC_BAR_DEST_ANY_HELPER;
+        fhdr.nSubTasks    = a->chunkTasks[c];
+        fhdr.payloadBytes = (uint64_t)a->chunkLen[c];
+        if (!rcBar_writeFdExact(a->barCoordOutFd, &fhdr, sizeof(fhdr)) ||
+            (a->chunkLen[c] > 0 && !rcBar_writeFdExact(a->barCoordOutFd, a->chunkBuf[c], a->chunkLen[c]))) {
+            st_errAbort("Failed writing dynamic Dist-BAR initial chunk frame");
+        }
+        free(a->chunkBuf[c]);
+        a->chunkBuf[c] = NULL;
+        remoteInFlight++;
+    }
+
+    while (remoteInFlight > 0) {
+        RcBarBatchFrameHdr rhdr;
+        if (!rcBar_readFdExact(a->barCoordInFd, &rhdr, sizeof(rhdr))) {
+            st_errAbort("Failed reading dynamic Dist-BAR result header");
+        }
+        size_t pBytes = (size_t)rhdr.payloadBytes;
+        uint8_t *pBuf = (pBytes > 0) ? (uint8_t *)st_malloc(pBytes) : NULL;
+        if (pBytes > 0 && !rcBar_readFdExact(a->barCoordInFd, pBuf, pBytes)) {
+            st_errAbort("Failed reading dynamic Dist-BAR result payload");
+        }
+        a->resps[a->nResps].nSubTasks = rhdr.nSubTasks;
+        a->resps[a->nResps].buf       = pBuf;
+        a->resps[a->nResps].len       = pBytes;
+        a->nResps++;
+        remoteInFlight--;
+
+        int64_t nextC = __sync_fetch_and_add(a->nextChunkPtr, 1);
+        if (nextC < a->nChunks) {
+            RcBarBatchFrameHdr fhdr;
+            fhdr.destSlot     = RC_BAR_DEST_ANY_HELPER;
+            fhdr.nSubTasks    = a->chunkTasks[nextC];
+            fhdr.payloadBytes = (uint64_t)a->chunkLen[nextC];
+            if (!rcBar_writeFdExact(a->barCoordOutFd, &fhdr, sizeof(fhdr)) ||
+                (a->chunkLen[nextC] > 0 && !rcBar_writeFdExact(a->barCoordOutFd, a->chunkBuf[nextC], a->chunkLen[nextC]))) {
+                st_errAbort("Failed writing dynamic Dist-BAR stolen chunk frame");
+            }
+            free(a->chunkBuf[nextC]);
+            a->chunkBuf[nextC] = NULL;
+            remoteInFlight++;
+        }
+    }
+
+    RcBarBatchFrameHdr waveDoneHdr = { RC_BAR_DEST_WAVE_END, 0u, 0ULL };
+    if (!rcBar_writeFdExact(a->barCoordOutFd, &waveDoneHdr, sizeof(waveDoneHdr))) {
+        st_errAbort("Failed writing dynamic Dist-BAR wave-end marker");
+    }
+    return NULL;
+}
+
+typedef struct {
+    const uint8_t *ptr;
+    size_t         avail;
+} RcBarDeserSlice;
+
+static int64_t rcBar_defaultStageAMinBp(int barTeamSize) {
+    if (barTeamSize < 2) return BAR_STAGE_A_LARGE_FLOWER_BP;
+    const char *envMin = getenv("RC_BAR_STAGE_A_MIN_BP");
+    if (envMin && envMin[0] != '\0') {
+        int64_t v = atoll(envMin);
+        if (v >= 0) return v;
+    }
+    return 256LL;
+}
 
 typedef struct {
     int64_t flowerLocalIdx;
@@ -470,7 +565,9 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
             }
         }
     }
-    const int64_t stageAMinFlowerBp = (barTeamSize >= 2) ? 1024LL : BAR_STAGE_A_LARGE_FLOWER_BP;
+    const int64_t stageAMinFlowerBp = rcBar_defaultStageAMinBp(barTeamSize);
+    const int64_t waveMaxFlowers    = (barTeamSize >= 2) ? 16384LL : BAR_STAGE_A_WAVE_MAX_FLOWERS;
+    const int64_t waveMaxBp         = (barTeamSize >= 2) ? (256LL << 20) : BAR_STAGE_A_WAVE_MAX_BP;
 
     uint8_t *flowerDone = st_calloc(flowerNumber > 0 ? flowerNumber : 1, sizeof(uint8_t));
     if (!usePoa && listOfEndAlignmentFiles == NULL && flowerNumber > 0) {
@@ -499,14 +596,14 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
                 int64_t wStart = lCur;
                 int64_t wEnd = wStart;
                 int64_t waveBases = 0;
-                while (wEnd < nLarge && (wEnd - wStart) < BAR_STAGE_A_WAVE_MAX_FLOWERS) {
+                while (wEnd < nLarge && (wEnd - wStart) < waveMaxFlowers) {
                     int64_t fb = largeOrder[wEnd].adjLen;
-                    if (wEnd > wStart && waveBases + fb > BAR_STAGE_A_WAVE_MAX_BP) {
+                    if (wEnd > wStart && waveBases + fb > waveMaxBp) {
                         break;
                     }
                     waveBases += fb;
                     wEnd++;
-                    if (waveBases >= BAR_STAGE_A_WAVE_MAX_BP) {
+                    if (waveBases >= waveMaxBp) {
                         break;
                     }
                 }
@@ -579,99 +676,210 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
                     qsort(sched, nTasks, sizeof(BarEndSchedKey), cmpBarEndSchedKeyDesc);
 
                     if (barTeamSize >= 2 && nTasks >= 2) {
-                        uint8_t **reqBuf = st_calloc(barTeamSize, sizeof(uint8_t *));
-                        size_t   *reqLen = st_calloc(barTeamSize, sizeof(size_t));
-                        size_t   *reqCap = st_calloc(barTeamSize, sizeof(size_t));
-                        uint32_t *reqCnt = st_calloc(barTeamSize, sizeof(uint32_t));
-                        int activeRemoteSlots = 0;
+                        /*
+                         * Dist-BAR v2 (Phase 3.1 promoted):
+                         *  1. Partition descending-size End tasks into weight-bounded micro-chunks
+                         *     (giant Ends get dedicated tiny chunks dispatched first; small Ends pack cleanly).
+                         *  2. OpenMP parallel serialization of all micro-chunks.
+                         *  3. True dynamic work-stealing across Owner OpenMP team + 2-deep pipelined remote
+                         *     helper feeder pthread (zero static-partition stragglers!).
+                         *  4. OpenMP parallel deserialization of all remote AlignedPair sets -> 100% Mode 1A bit-exact!
+                         */
+                        int64_t totalWaveAdjBp = 0;
+                        for (int64_t k = 0; k < nTasks; k++) totalWaveAdjBp += sched[k].adjLen;
 
-                        for (int64_t k = 0; k < nTasks; k++) {
-                            int slot = (int)(k % (int64_t)barTeamSize);
-                            if (slot == 0) continue;
-                            int64_t tIdx = sched[k].idx;
-                            rcBar_serializeEndTask(endTasks[tIdx].end, maximumLength, (uint64_t)tIdx,
-                                                   &reqBuf[slot], &reqLen[slot], &reqCap[slot]);
-                            reqCnt[slot]++;
-                        }
-                        for (int slot = 1; slot < barTeamSize; slot++) {
-                            if (reqCnt[slot] == 0) continue;
-                            RcBarBatchFrameHdr fhdr;
-                            fhdr.destSlot     = (uint32_t)slot;
-                            fhdr.nSubTasks    = reqCnt[slot];
-                            fhdr.payloadBytes = (uint64_t)reqLen[slot];
-                            if (!rcBar_writeFdExact(barCoordOutFd, &fhdr, sizeof(fhdr)) ||
-                                (reqLen[slot] > 0 && !rcBar_writeFdExact(barCoordOutFd, reqBuf[slot], reqLen[slot]))) {
-                                st_errAbort("Failed writing distributed BAR task frame");
-                            }
-                            activeRemoteSlots++;
-                            free(reqBuf[slot]);
-                        }
-                        if (activeRemoteSlots > 0) {
-                            RcBarBatchFrameHdr waveDoneHdr = { 0xFFFFFFFFu, (uint32_t)activeRemoteSlots, 0ULL };
-                            if (!rcBar_writeFdExact(barCoordOutFd, &waveDoneHdr, sizeof(waveDoneHdr))) {
-                                st_errAbort("Failed writing distributed BAR wave-end marker");
-                            }
-                        }
-                        free(reqBuf);
-                        free(reqLen);
-                        free(reqCap);
-                        free(reqCnt);
+                        int64_t targetChunks = (int64_t)barTeamSize * 6LL;
+                        if (targetChunks < (int64_t)barTeamSize * 2LL) targetChunks = (int64_t)barTeamSize * 2LL;
+                        if (targetChunks > 256LL) targetChunks = 256LL;
+                        if (targetChunks > nTasks) targetChunks = nTasks;
 
-                        /* Compute owner slot (k % barTeamSize == 0) locally in parallel while remote ranks work! */
-                        int64_t nLocal = (nTasks + barTeamSize - 1) / barTeamSize;
-#if defined(_OPENMP)
-                        cpecan_set_allow_inner_tasks(nLocal < 4 * (int64_t)omp_get_max_threads() ? 1 : 0);
-                        #pragma omp parallel
+                        int64_t maxTasksPerChunk = (nTasks + targetChunks - 1LL) / targetChunks;
+                        if (maxTasksPerChunk < 1LL) maxTasksPerChunk = 1LL;
+                        int64_t maxBpPerChunk = totalWaveAdjBp / targetChunks;
+                        if (maxBpPerChunk < 65536LL) maxBpPerChunk = 65536LL;
+
+                        int64_t *cStart = st_malloc(sizeof(int64_t) * (size_t)(nTasks + 1LL));
+                        int64_t nChunks = 0;
                         {
-                            #pragma omp single
+                            int64_t cur = 0;
+                            while (cur < nTasks) {
+                                cStart[nChunks++] = cur;
+                                int64_t cTasks = 0;
+                                int64_t cBp    = 0;
+                                while (cur < nTasks && cTasks < maxTasksPerChunk) {
+                                    if (cTasks > 0 && cBp + sched[cur].adjLen > maxBpPerChunk) break;
+                                    cBp += sched[cur].adjLen;
+                                    cTasks++;
+                                    cur++;
+                                }
+                            }
+                            cStart[nChunks] = nTasks;
+                        }
+
+                        if (nChunks < 2) {
+                            free(cStart);
+#if defined(_OPENMP)
+                            cpecan_set_allow_inner_tasks(nTasks < 4 * (int64_t)omp_get_max_threads() ? 1 : 0);
+                            #pragma omp parallel
                             {
-                                for (int64_t k = 0; k < nTasks; k += barTeamSize) {
-                                    int64_t tIdx = sched[k].idx;
-                                    #pragma omp task firstprivate(tIdx)
-                                    {
-                                        endTasks[tIdx].alignment = makeEndAlignment(
-                                            sM, endTasks[tIdx].end, spanningTrees, maximumLength,
-                                            useProgressiveMerging, matchGamma, pairwiseAlignmentParameters);
+                                #pragma omp single
+                                {
+                                    for (int64_t k = 0; k < nTasks; k++) {
+                                        int64_t tIdx = sched[k].idx;
+                                        #pragma omp task firstprivate(tIdx)
+                                        {
+                                            endTasks[tIdx].alignment = makeEndAlignment(
+                                                sM, endTasks[tIdx].end, spanningTrees, maximumLength,
+                                                useProgressiveMerging, matchGamma, pairwiseAlignmentParameters);
+                                        }
                                     }
                                 }
                             }
-                        }
-                        cpecan_set_allow_inner_tasks(1);
+                            cpecan_set_allow_inner_tasks(1);
 #else
-                        for (int64_t k = 0; k < nTasks; k += barTeamSize) {
-                            int64_t tIdx = sched[k].idx;
-                            endTasks[tIdx].alignment = makeEndAlignment(
-                                sM, endTasks[tIdx].end, spanningTrees, maximumLength,
-                                useProgressiveMerging, matchGamma, pairwiseAlignmentParameters);
-                        }
+                            for (int64_t k = 0; k < nTasks; k++) {
+                                int64_t tIdx = sched[k].idx;
+                                endTasks[tIdx].alignment = makeEndAlignment(
+                                    sM, endTasks[tIdx].end, spanningTrees, maximumLength,
+                                    useProgressiveMerging, matchGamma, pairwiseAlignmentParameters);
+                            }
 #endif
-                        /* Harvest precomputed (End, AlignedPair) sets from remote MPI helper ranks */
-                        uint8_t *respBuf = NULL;
-                        size_t   respCap = 0;
-                        for (int r = 0; r < activeRemoteSlots; r++) {
-                            RcBarBatchFrameHdr rhdr;
-                            if (!rcBar_readFdExact(barCoordInFd, &rhdr, sizeof(rhdr))) {
-                                st_errAbort("Failed reading distributed BAR result header");
+                        } else {
+                            uint8_t  **chunkBuf   = st_calloc((size_t)nChunks, sizeof(uint8_t *));
+                            size_t    *chunkLen   = st_calloc((size_t)nChunks, sizeof(size_t));
+                            uint32_t  *chunkTasks = st_calloc((size_t)nChunks, sizeof(uint32_t));
+
+#if defined(_OPENMP)
+                            #pragma omp parallel for schedule(dynamic, 1) if(nChunks >= 2 && omp_get_max_threads() > 1)
+#endif
+                            for (int64_t c = 0; c < nChunks; c++) {
+                                uint8_t *buf = NULL;
+                                size_t   len = 0;
+                                size_t   cap = 0;
+                                for (int64_t k = cStart[c]; k < cStart[c + 1]; k++) {
+                                    int64_t tIdx = sched[k].idx;
+                                    rcBar_serializeEndTask(endTasks[tIdx].end, maximumLength, (uint64_t)tIdx,
+                                                           &buf, &len, &cap);
+                                }
+                                chunkBuf[c]   = buf;
+                                chunkLen[c]   = len;
+                                chunkTasks[c] = (uint32_t)(cStart[c + 1] - cStart[c]);
                             }
-                            size_t pBytes = (size_t)rhdr.payloadBytes;
-                            if (pBytes > respCap) {
-                                respBuf = st_realloc(respBuf, pBytes);
-                                respCap = pBytes;
+
+                            int64_t numHelpers = (int64_t)(barTeamSize - 1);
+                            int64_t initialRemote = 2LL * numHelpers;
+                            if (initialRemote > nChunks - 1LL) initialRemote = nChunks - 1LL;
+                            if (initialRemote < 1LL) initialRemote = 1LL;
+
+                            volatile int64_t nextChunk = initialRemote;
+                            RcBarRemoteResp *remoteResps = st_calloc((size_t)nChunks, sizeof(RcBarRemoteResp));
+
+                            RcBarWaveFeederArg farg;
+                            farg.barCoordOutFd = barCoordOutFd;
+                            farg.barCoordInFd  = barCoordInFd;
+                            farg.nChunks       = nChunks;
+                            farg.initialRemote = initialRemote;
+                            farg.nextChunkPtr  = &nextChunk;
+                            farg.chunkBuf      = chunkBuf;
+                            farg.chunkLen      = chunkLen;
+                            farg.chunkTasks    = chunkTasks;
+                            farg.resps         = remoteResps;
+                            farg.nResps        = 0;
+
+                            pthread_t feederTid;
+                            if (pthread_create(&feederTid, NULL, rcBar_waveFeederThread, &farg) != 0) {
+                                st_errAbort("Failed to spawn Dist-BAR feeder pthread");
                             }
-                            if (pBytes > 0 && !rcBar_readFdExact(barCoordInFd, respBuf, pBytes)) {
-                                st_errAbort("Failed reading distributed BAR result payload");
+
+                            /* Owner OpenMP team dynamically steals chunks alongside remote helpers! */
+#if defined(_OPENMP)
+                            int64_t ownerThreads = (int64_t)omp_get_max_threads();
+                            #pragma omp parallel
+                            {
+                                #pragma omp single
+                                {
+                                    for (;;) {
+                                        int64_t c = __sync_fetch_and_add(&nextChunk, 1);
+                                        if (c >= nChunks) break;
+                                        free(chunkBuf[c]);
+                                        chunkBuf[c] = NULL;
+                                        int64_t cCnt = cStart[c + 1] - cStart[c];
+                                        cpecan_set_allow_inner_tasks(cCnt < 4 * ownerThreads ? 1 : 0);
+                                        #pragma omp taskgroup
+                                        {
+                                            for (int64_t k = cStart[c]; k < cStart[c + 1]; k++) {
+                                                int64_t tIdx = sched[k].idx;
+                                                #pragma omp task firstprivate(tIdx)
+                                                {
+                                                    endTasks[tIdx].alignment = makeEndAlignment(
+                                                        sM, endTasks[tIdx].end, spanningTrees, maximumLength,
+                                                        useProgressiveMerging, matchGamma, pairwiseAlignmentParameters);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            size_t off = 0;
-                            for (uint32_t u = 0; u < rhdr.nSubTasks; u++) {
-                                uint64_t tid = 0;
-                                size_t consumed = 0;
-                                stSortedSet *aln = rcBar_deserializeEndResult(respBuf + off, pBytes - off, &tid, &consumed);
-                                assert(tid < (uint64_t)nTasks);
-                                endTasks[tid].alignment = aln;
-                                off += consumed;
+                            cpecan_set_allow_inner_tasks(1);
+#else
+                            for (;;) {
+                                int64_t c = __sync_fetch_and_add(&nextChunk, 1);
+                                if (c >= nChunks) break;
+                                free(chunkBuf[c]);
+                                chunkBuf[c] = NULL;
+                                for (int64_t k = cStart[c]; k < cStart[c + 1]; k++) {
+                                    int64_t tIdx = sched[k].idx;
+                                    endTasks[tIdx].alignment = makeEndAlignment(
+                                        sM, endTasks[tIdx].end, spanningTrees, maximumLength,
+                                        useProgressiveMerging, matchGamma, pairwiseAlignmentParameters);
+                                }
                             }
+#endif
+                            if (pthread_join(feederTid, NULL) != 0) {
+                                st_errAbort("Failed to join Dist-BAR feeder pthread");
+                            }
+
+                            /* Parallel OpenMP deserialization of all remote (End, AlignedPair) sets! */
+                            size_t totalRemoteEnds = 0;
+                            for (int64_t r = 0; r < farg.nResps; r++) {
+                                totalRemoteEnds += (size_t)remoteResps[r].nSubTasks;
+                            }
+                            if (totalRemoteEnds > 0) {
+                                RcBarDeserSlice *slices = st_malloc(sizeof(RcBarDeserSlice) * totalRemoteEnds);
+                                size_t sw = 0;
+                                for (int64_t r = 0; r < farg.nResps; r++) {
+                                    const uint8_t *rb = remoteResps[r].buf;
+                                    size_t rlen       = remoteResps[r].len;
+                                    size_t off        = 0;
+                                    for (uint32_t u = 0; u < remoteResps[r].nSubTasks; u++) {
+                                        size_t sz = rcBar_peekSerializedResultSize(rb + off, rlen - off);
+                                        slices[sw].ptr   = rb + off;
+                                        slices[sw].avail = sz;
+                                        sw++;
+                                        off += sz;
+                                    }
+                                }
+#if defined(_OPENMP)
+                                #pragma omp parallel for schedule(dynamic, 32) if(sw >= 64 && omp_get_max_threads() > 1)
+#endif
+                                for (size_t i = 0; i < sw; i++) {
+                                    uint64_t tid = 0;
+                                    size_t consumed = 0;
+                                    stSortedSet *aln = rcBar_deserializeEndResult(
+                                        slices[i].ptr, slices[i].avail, &tid, &consumed);
+                                    assert(tid < (uint64_t)nTasks);
+                                    endTasks[tid].alignment = aln;
+                                }
+                                free(slices);
+                            }
+                            for (int64_t r = 0; r < farg.nResps; r++) free(remoteResps[r].buf);
+                            free(remoteResps);
+                            for (int64_t c = 0; c < nChunks; c++) free(chunkBuf[c]);
+                            free(chunkBuf);
+                            free(chunkLen);
+                            free(chunkTasks);
+                            free(cStart);
                         }
-                        free(respBuf);
                     } else {
 #if defined(_OPENMP)
                         cpecan_set_allow_inner_tasks(nTasks < 4 * (int64_t)omp_get_max_threads() ? 1 : 0);

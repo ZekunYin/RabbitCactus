@@ -46,6 +46,7 @@ static void printHelp() {
               << "  --noMonolithicHal       Skip Rank-0 monolithic .hal merge when --shardSubtrees is set\n"
               << "  --workDir <dir>         Shared scratch/checkpoint directory across cluster nodes\n"
               << "  --resume                Resume from completed leaf/ancestor checkpoints in --workDir\n"
+              << "  --dedicatedCoord        Dedicate Rank 0 solely to DAG control-plane scheduling (recommended at >=256 ranks)\n"
               << "  --maxOutgroups <N>      Override max_num_outgroups\n"
               << "  --chromInfo <tsv>       Sex chromosome specification file\n"
               << "  --branchScale <float>   Scale branch lengths by factor [default: 1.0]\n"
@@ -98,6 +99,7 @@ int main(int argc, char **argv) {
             else if (arg == "--shardSubtrees")    { mopts.shardSubtreesDir = nextVal(); opts.shardSubtreesDir = mopts.shardSubtreesDir; }
             else if (arg == "--noMonolithicHal")  opts.noMonolithicHal = true;
             else if (arg == "--resume")           mopts.resume         = true;
+            else if (arg == "--dedicatedCoord")   mopts.dedicatedCoord = true;
             else if (arg == "--maxCores" || arg == "--threads") opts.maxCores = std::stoi(nextVal());
             else if (arg == "--consCores")        opts.consCores        = std::stoi(nextVal());
             else if (arg == "--maxMemory")        opts.maxMemoryBytes   = parseHumanBytes(nextVal());

@@ -437,6 +437,13 @@ void rcBar_computeSerializedEndTask(StateMachine *sM,
     multipleAlignment_destruct(mA);
 }
 
+size_t rcBar_peekSerializedResultSize(const uint8_t *resPtr, size_t availBytes) {
+    assert(availBytes >= sizeof(RcEndResultWireHdr));
+    RcEndResultWireHdr rhdr;
+    memcpy(&rhdr, resPtr, sizeof(rhdr));
+    return sizeof(RcEndResultWireHdr) + (size_t)rhdr.numPairs * sizeof(RcAlignedPairWire);
+}
+
 stSortedSet *rcBar_deserializeEndResult(const uint8_t *resPtr, size_t resAvail,
                                         uint64_t *outTaskId, size_t *outConsumed) {
     assert(resAvail >= sizeof(RcEndResultWireHdr));

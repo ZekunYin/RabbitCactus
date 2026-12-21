@@ -80,6 +80,8 @@ void rcBar_serializeEndTask(End *end, int64_t maxSequenceLength, uint64_t taskId
 
 size_t rcBar_peekSerializedTaskSize(const uint8_t *taskPtr, size_t availBytes);
 
+size_t rcBar_peekSerializedResultSize(const uint8_t *resPtr, size_t availBytes);
+
 void rcBar_computeSerializedEndTask(StateMachine *sM,
                                     const uint8_t *taskPtr, size_t taskBytes, size_t *outConsumed,
                                     int64_t spanningTrees, bool useProgressiveMerging, float gapGamma,

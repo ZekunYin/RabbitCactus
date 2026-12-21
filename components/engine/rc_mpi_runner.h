@@ -12,6 +12,7 @@ struct MpiEngineOptions {
     EngineRunOptions base;
     std::string      shardSubtreesDir; /* Optional B10K clade-sharded .chal output directory */
     bool             resume = false;   /* Resume from committed ancestor checkpoints in workDir */
+    bool             dedicatedCoord = false; /* Phase 1.1: Dedicate Rank 0 solely to DAG coordination */
 };
 
 EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,

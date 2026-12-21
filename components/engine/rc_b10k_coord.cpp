@@ -32,9 +32,15 @@ void B10kDagCoordinator::init(const ProgressivePlan &plan,
                               const B10kCoordConfig &cfg) {
     cfg_ = cfg;
     if (cfg_.worldSize < 1) cfg_.worldSize = 1;
+    if (cfg_.worldSize < 2) cfg_.dedicatedCoord = false;
+    effWorkerRanks_ = cfg_.dedicatedCoord
+                          ? static_cast<uint32_t>(cfg_.worldSize - 1)
+                          : static_cast<uint32_t>(cfg_.worldSize);
     if (cfg_.maxActiveAncs == 0) {
-        cfg_.maxActiveAncs = static_cast<uint32_t>(std::max<int>(cfg_.worldSize * 2, 16));
+        cfg_.maxActiveAncs = static_cast<uint32_t>(std::max<uint32_t>(effWorkerRanks_ * 2u, 16u));
     }
+    cfg_.maxBarHelpers = std::clamp<uint32_t>(cfg_.maxBarHelpers == 0u ? 32u : cfg_.maxBarHelpers, 1u, kMaxBarHelpers);
+    if (cfg_.consMemSlotGiB == 0u) cfg_.consMemSlotGiB = 180u;
 
     nLeaves_ = static_cast<uint32_t>(orderedLeaves.size());
     nAnc_    = static_cast<uint32_t>(plan.subproblemsPostOrder.size());
@@ -135,18 +141,24 @@ void B10kDagCoordinator::init(const ProgressivePlan &plan,
 
     /* 3. O(N) Clade-Sticky Home-Rank Assignment via DFS Post-Order Intervals!
      *    Sibling & parent ancestors inside a clade share the same homeRank, giving O(1) warm-cache
-     *    locality across W = 1,000..10,000 ranks for B10K. */
-    const uint64_t W64 = static_cast<uint64_t>(cfg_.worldSize);
+     *    locality across W = 1,000..10,000 ranks for B10K. When --dedicatedCoord is active, all
+     *    clades map strictly to worker ranks [1 .. W-1]. */
+    const uint64_t effW64 = static_cast<uint64_t>(effWorkerRanks_);
+    const uint32_t rankBase = cfg_.dedicatedCoord ? 1u : 0u;
     for (uint32_t ai = 0; ai < nAnc_; ++ai) {
         if (ai + 1u == nAnc_) {
-            ancs_[ai].homeRank = 0u; /* Root ancestor prefers Rank 0 */
+            ancs_[ai].homeRank = rankBase; /* Root ancestor prefers Rank 0 (or Rank 1 if dedicatedCoord) */
         } else {
-            ancs_[ai].homeRank = static_cast<uint32_t>((static_cast<uint64_t>(ai) * W64) / std::max<uint64_t>(1ULL, nAnc_));
+            ancs_[ai].homeRank = rankBase +
+                static_cast<uint32_t>((static_cast<uint64_t>(ai) * effW64) / std::max<uint64_t>(1ULL, nAnc_));
         }
         ancs_[ai].ownerRank = static_cast<int>(ancs_[ai].homeRank);
     }
 
     ranks_.assign(static_cast<size_t>(cfg_.worldSize), RankSlot{});
+    for (int r = 0; r < cfg_.worldSize; ++r) {
+        ranks_[static_cast<size_t>(r)].nodeId = static_cast<uint32_t>(r);
+    }
     cladeReadyByRank_.assign(static_cast<size_t>(cfg_.worldSize), {});
     readyLocalAncHeap_   = std::priority_queue<uint32_t, std::vector<uint32_t>, AncPriCmp>(AncPriCmp{&ancs_});
     readyPartialAncHeap_ = std::priority_queue<uint32_t, std::vector<uint32_t>, AncPriCmp>(AncPriCmp{&ancs_});
@@ -155,6 +167,10 @@ void B10kDagCoordinator::init(const ProgressivePlan &plan,
     unclaimedTargetHeap_ = std::priority_queue<uint32_t, std::vector<uint32_t>, BatchPriCmp>(BatchPriCmp{&batches_});
     warmBatches_.clear();
     targetInFlightCount_.clear();
+    targetWarmOwner_.clear();
+    eventTouchRanks_.assign(nEv, {});
+    nodeMaxCons_.clear();
+    nodeConsOwners_.clear();
 
     /* Push leaves in ascending size order so leafQueue_.back() pops LARGEST leaf first (LPT) */
     leafQueue_.clear();
@@ -289,21 +305,22 @@ void B10kDagCoordinator::enqueuePairMicroBatches(uint32_t ancIdx,
     numChunksB = std::max<uint32_t>(1u, numChunksB);
 
     const auto &nd = ancs_[ancIdx];
-    const uint32_t W = static_cast<uint32_t>(cfg_.worldSize);
+    const uint32_t W = effWorkerRanks_;
 
     /* Adaptive micro-batch sizing (Phase 0/1.2 warm-TargetIndex stickiness + Lustre MDS protection):
-     *  - Factors in active L2 ancestor concurrency (`activeL2AncCount_`) so we only split a TargetChunk
-     *    finely when tree width truly narrows below W/2 (e.g., B10K top spine on 1,000 ranks).
-     *  - Keeps TargetIndex hot across 6-8 query chunks per batch when plenty of TargetChunks exist,
-     *    cutting cold TargetIndex rebuilds AND Lustre `.paf.zst` file counts dramatically! */
+     *  - Factors in active L2 ancestor concurrency (`activeL2AncCount_`) so wide B10K trees (>=16 active
+     *    ancestors with <=2 ranks/ancestor) batch up to 8 query chunks to suppress Lustre MDS file counts,
+     *    while narrow/critical-path trees cap at 4 query chunks to avoid `trimIngroups` tail stragglers
+     *    (relying on `targetWarmOwner_` O(1) stickiness for 60-75% warm TargetIndex hits without huge batches!). */
     uint32_t qPerBatch = 1u;
     if (numChunksB > 1u) {
         const uint32_t effAncs = std::max<uint32_t>(1u, activeL2AncCount_);
         const uint32_t effW    = std::max<uint32_t>(1u, (W + effAncs - 1u) / effAncs);
         const uint32_t desiredTotalBatches = std::max<uint32_t>(effW * 3u, numChunksA);
         const uint32_t batchesPerA = std::max<uint32_t>(1u, (desiredTotalBatches + numChunksA - 1u) / numChunksA);
+        const uint32_t qCap = (effAncs >= 16u && effW <= 2u) ? 8u : 4u;
         qPerBatch = std::max<uint32_t>(1u, (numChunksB + batchesPerA - 1u) / batchesPerA);
-        qPerBatch = std::min<uint32_t>(qPerBatch, 8u);
+        qPerBatch = std::min<uint32_t>(qPerBatch, qCap);
     }
 
     const uint32_t enc = encodePairSlot(isIngroup, slotIdx, ogStage);
@@ -312,7 +329,8 @@ void B10kDagCoordinator::enqueuePairMicroBatches(uint32_t ancIdx,
     for (uint32_t ia = 0; ia < numChunksA; ++ia) {
         const uint64_t tKey = targetChunkKey(tgtEvId, ia);
         auto &wdq = warmBatches_[tKey];
-        const bool wasUnclaimed = wdq.empty() && (targetInFlightCount_[tKey] == 0u);
+        const bool wasUnclaimed = wdq.empty() && (targetInFlightCount_[tKey] == 0u) &&
+                                  (targetWarmOwner_.find(tKey) == targetWarmOwner_.end());
         bool pushedHead = false;
         for (uint32_t ib = 0; ib < numChunksB; ib += qPerBatch) {
             const uint32_t qEnd = std::min<uint32_t>(numChunksB, ib + qPerBatch);
@@ -438,10 +456,79 @@ void B10kDagCoordinator::checkAncestorReadyForCons(uint32_t ancIdx) {
     consHeap_.push(ancIdx);
 }
 
+void B10kDagCoordinator::recordEventTouch(uint32_t evId, int rank) {
+    if (rank <= 0 || evId >= eventTouchRanks_.size()) return;
+    auto &vec = eventTouchRanks_[evId];
+    for (int r : vec) {
+        if (r == rank) return;
+    }
+    vec.push_back(rank);
+}
+
+void B10kDagCoordinator::releasePrevWarmTarget(int rank, uint64_t newTargetKey) {
+    auto &rs = ranks_[static_cast<size_t>(rank)];
+    if (rs.warmTargetEv == kNoEventId) return;
+    const uint64_t prevKey = targetChunkKey(rs.warmTargetEv, rs.warmChunkA);
+    if (prevKey == newTargetKey) return;
+    auto itOw = targetWarmOwner_.find(prevKey);
+    if (itOw != targetWarmOwner_.end() && itOw->second == rank) {
+        targetWarmOwner_.erase(itOw);
+        auto itInf = targetInFlightCount_.find(prevKey);
+        if (itInf == targetInFlightCount_.end() || itInf->second == 0u) {
+            auto itW = warmBatches_.find(prevKey);
+            if (itW != warmBatches_.end()) {
+                auto &dq = itW->second;
+                while (!dq.empty() && batches_[dq.front()].dispatched) dq.pop_front();
+                if (!dq.empty()) {
+                    unclaimedTargetHeap_.push(dq.front());
+                } else {
+                    warmBatches_.erase(itW);
+                }
+            }
+        }
+    }
+}
+
+uint32_t B10kDagCoordinator::nodeConsLimit(uint32_t nodeId) const {
+    auto it = nodeMaxCons_.find(nodeId);
+    if (it != nodeMaxCons_.end()) return it->second;
+    return (cfg_.maxConsPerNode > 0u) ? cfg_.maxConsPerNode : UINT32_MAX;
+}
+
+bool B10kDagCoordinator::nodeCanAcquireCons(int rank) const {
+    const auto &rs = ranks_[static_cast<size_t>(rank)];
+    if (rs.ownsNodeConsSlot) return true;
+    const uint32_t lim = nodeConsLimit(rs.nodeId);
+    auto it = nodeConsOwners_.find(rs.nodeId);
+    const uint32_t cur = (it != nodeConsOwners_.end()) ? it->second : 0u;
+    return cur < lim;
+}
+
+void B10kDagCoordinator::acquireNodeConsSlot(int rank) {
+    auto &rs = ranks_[static_cast<size_t>(rank)];
+    if (!rs.ownsNodeConsSlot) {
+        rs.ownsNodeConsSlot = true;
+        ++nodeConsOwners_[rs.nodeId];
+    }
+}
+
+void B10kDagCoordinator::releaseNodeConsSlotIfIdle(int rank) {
+    auto &rs = ranks_[static_cast<size_t>(rank)];
+    if (rs.ownsNodeConsSlot && !rs.consBusy && rs.localAncCount == 0u) {
+        rs.ownsNodeConsSlot = false;
+        auto it = nodeConsOwners_.find(rs.nodeId);
+        if (it != nodeConsOwners_.end()) {
+            if (it->second > 1u) --it->second;
+            else nodeConsOwners_.erase(it);
+        }
+    }
+}
+
 void B10kDagCoordinator::completeAncestor(uint32_t ancIdx,
                                           int ownerRank,
                                           uint32_t refNumChunks,
-                                          std::vector<uint32_t> &outGcEvents) {
+                                          std::vector<uint32_t> &outGcEvents,
+                                          std::vector<std::pair<int, RcCtrlMsg>> &replies) {
     auto &nd = ancs_[ancIdx];
     if (nd.state == kAncDone) return;
     if (nd.state == kAncLevel1 && activeL1Count_ > 0) --activeL1Count_;
@@ -459,27 +546,48 @@ void B10kDagCoordinator::completeAncestor(uint32_t ancIdx,
         }
     }
 
-    /* Decrement consumer ref-counts of all unique inputs; reclaim immediately when count hits 0! */
+    /* Decrement consumer ref-counts of all unique inputs; reclaim immediately when count hits 0
+     * AND notify only the remote ranks that actually loaded each dead genome (O(1) targeted GC!). */
     std::set<uint32_t> uniqDeps;
     for (uint32_t id : nd.igEvIds) uniqDeps.insert(id);
     for (uint32_t id : nd.ogEvIds) uniqDeps.insert(id);
+
+    std::unordered_map<int, std::vector<uint32_t>> remoteGcByRank;
     for (uint32_t depId : uniqDeps) {
         if (remainingConsumers_[depId] > 0) {
             --remainingConsumers_[depId];
             if (remainingConsumers_[depId] == 0) {
                 outGcEvents.push_back(depId);
                 ++stats_.gcEventsReclaimed;
+                if (depId < eventTouchRanks_.size() && !eventTouchRanks_[depId].empty()) {
+                    for (int r : eventTouchRanks_[depId]) {
+                        remoteGcByRank[r].push_back(depId);
+                    }
+                    std::vector<int>().swap(eventTouchRanks_[depId]);
+                }
             }
+        }
+    }
+    for (const auto &kv : remoteGcByRank) {
+        const int r = kv.first;
+        const auto &evs = kv.second;
+        for (size_t off = 0; off < evs.size(); off += 6u) {
+            RcCtrlMsg gm{};
+            packGcEventBatch(gm, evs.data() + off, evs.size() - off);
+            replies.emplace_back(r, gm);
+            ++stats_.remoteGcMsgsSent;
         }
     }
 }
 
 bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
+    if (cfg_.dedicatedCoord && rank == 0) return false;
     auto &rs = ranks_[static_cast<size_t>(rank)];
     if (rs.alignBusy || rs.barHelperBusy) return false;
 
     /* 1. Leaf preprocessing (LPT largest-first) */
     if (!leafQueue_.empty()) {
+        releasePrevWarmTarget(rank, UINT64_MAX);
         uint32_t leafIdx = leafQueue_.back();
         leafQueue_.pop_back();
         rs.alignBusy = true;
@@ -492,10 +600,14 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
 
     /* 2. High-priority fast pair post-processing (`trimIngroups` unlocking ogStage+1 / Cons!) */
     if (!trimQueue_.empty()) {
+        releasePrevWarmTarget(rank, UINT64_MAX);
         TrimTask tt = trimQueue_.front();
         trimQueue_.pop_front();
         rs.alignBusy = true;
         ++inFlightAlignCount_;
+        if (tt.ancIdx < ancs_.size() && tt.ogSlot < ancs_[tt.ancIdx].igEvIds.size()) {
+            recordEventTouch(ancs_[tt.ancIdx].igEvIds[tt.ogSlot], rank);
+        }
         outMsg      = RcCtrlMsg{};
         outMsg.type = kCtrlAssignPairTrim;
         outMsg.a    = tt.ancIdx;
@@ -507,10 +619,14 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
 
     /* 3. Unmasking (only when --remask / unmaskAction != "none") */
     if (!unmaskQueue_.empty()) {
+        releasePrevWarmTarget(rank, UINT64_MAX);
         auto [ai, igSlot] = unmaskQueue_.front();
         unmaskQueue_.pop_front();
         rs.alignBusy = true;
         ++inFlightAlignCount_;
+        if (ai < ancs_.size() && igSlot < ancs_[ai].igEvIds.size()) {
+            recordEventTouch(ancs_[ai].igEvIds[igSlot], rank);
+        }
         outMsg      = RcCtrlMsg{};
         outMsg.type = kCtrlAssignUnmask;
         outMsg.a    = ai;
@@ -527,8 +643,8 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
 
     /* 4. Existing Level-2 LASTZ micro-batches:
      *    (a) O(1) warm TargetIndex hit first (sticky across same/adjacent wave ancestors!)
-     *    (b) Else claim a DISTINCT unclaimed (tgtEv, chunkA) so no two ranks collide rebuilding
-     *        the same 450 MiB TargetIndex!
+     *    (b) Else claim a DISTINCT unclaimed/unowned (tgtEv, chunkA) so no two ranks collide
+     *        rebuilding the same 450 MiB TargetIndex or steal a rank's hot target between BatchDone & PullWork!
      *    (c) Else tail work-steal from batchHeap_ when all TargetChunks are already claimed! */
     pruneBatchHeap();
     if (!batchHeap_.empty()) {
@@ -549,19 +665,21 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
             }
         }
         if (chosenBid == UINT32_MAX) {
-            /* Spread cold dispatches across distinct unclaimed TargetChunks! */
+            /* Spread cold dispatches across distinct unclaimed/unowned TargetChunks! */
             while (!unclaimedTargetHeap_.empty()) {
                 uint32_t cand = unclaimedTargetHeap_.top();
                 unclaimedTargetHeap_.pop();
                 if (batches_[cand].dispatched) continue;
                 const uint64_t ck = targetChunkKey(batches_[cand].tgtEvId, batches_[cand].chunkA);
                 if (targetInFlightCount_[ck] > 0u) continue;
+                auto itOw = targetWarmOwner_.find(ck);
+                if (itOw != targetWarmOwner_.end() && itOw->second != rank) continue;
                 chosenBid = cand;
                 break;
             }
         }
         if (chosenBid == UINT32_MAX) {
-            /* Tail work-stealing: all TargetChunks have an active owner; steal highest-priority batch! */
+            /* Tail work-stealing: all TargetChunks have an active/warm owner; steal highest-priority batch! */
             chosenBid = batchHeap_.top();
             batchHeap_.pop();
         }
@@ -570,11 +688,16 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         bi.dispatched = true;
         if (pendingBatchCount_ > 0) --pendingBatchCount_;
         const uint64_t chosenTKey = targetChunkKey(bi.tgtEvId, bi.chunkA);
+        releasePrevWarmTarget(rank, chosenTKey);
         ++targetInFlightCount_[chosenTKey];
+        targetWarmOwner_[chosenTKey] = rank;
         rs.alignBusy    = true;
         rs.warmTargetEv = bi.tgtEvId;
         rs.warmChunkA   = bi.chunkA;
         ++inFlightAlignCount_;
+
+        recordEventTouch(bi.tgtEvId, rank);
+        recordEventTouch(bi.qryEvId, rank);
 
         outMsg      = RcCtrlMsg{};
         outMsg.type = kCtrlAssignBatch;
@@ -592,9 +715,10 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
 
     /* 5. Activate a new ready ancestor — Adaptive Level 1 (clade-sticky local) vs Level 2 (work-stealing)! */
     const uint32_t remUnfinished = nAnc_ - completedAncestors_;
-    const uint32_t W = static_cast<uint32_t>(cfg_.worldSize);
+    const uint32_t W = effWorkerRanks_;
     const uint32_t totalL1Parallelism = activeL1Count_ + readyLocalAncLiveCount_;
-    const bool canTakeL1 = (!rs.alignBusy && rs.localAncCount < 2u && (rs.localAncCount > 0 || !rs.consBusy));
+    const bool canTakeL1 = (!rs.alignBusy && rs.localAncCount < 2u &&
+                            (rs.localAncCount > 0 || !rs.consBusy) && nodeCanAcquireCons(rank));
     /* On small trees (nAnc < 32, e.g. 10-Bird on W=2), only commit a rank exclusively to Level 1
      * when at least W unstarted full ancestors are ready simultaneously; otherwise use Level 2 so
      * ALL W ranks swarm the sole critical-path ancestor at 100% combined cores! */
@@ -636,6 +760,7 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
 
     uint32_t nextAnc = UINT32_MAX;
     if (wantLevel1 && popReadyFullAnc(nextAnc)) {
+        releasePrevWarmTarget(rank, UINT64_MAX);
         auto &nd = ancs_[nextAnc];
         nd.state     = kAncLevel1;
         nd.ownerRank = rank;
@@ -643,7 +768,11 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         ++stats_.level1AncestorsRun;
         rs.alignBusy = true;
         ++rs.localAncCount;
+        acquireNodeConsSlot(rank);
         ++inFlightAlignCount_;
+
+        for (uint32_t id : nd.igEvIds) recordEventTouch(id, rank);
+        for (uint32_t id : nd.ogEvIds) recordEventTouch(id, rank);
 
         outMsg      = RcCtrlMsg{};
         outMsg.type = kCtrlAssignLocalAnc;
@@ -652,7 +781,7 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
     }
 
     /* Otherwise activate a ready ancestor in Level 2 (within active window bound) and immediately dispatch! */
-    if (activeL2AncCount_ < cfg_.maxActiveAncs) {
+    if (!cfg_.forceLevel1 && activeL2AncCount_ < cfg_.maxActiveAncs) {
         if (popReadyFullAnc(nextAnc)) {
             auto &nd = ancs_[nextAnc];
             nd.state = kAncLevel2;
@@ -695,9 +824,14 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
 }
 
 bool B10kDagCoordinator::tryDispatchCons(int rank, RcCtrlMsg &outMsg) {
+    if (cfg_.dedicatedCoord && rank == 0) return false;
     auto &rs = ranks_[static_cast<size_t>(rank)];
     if (rs.consBusy || rs.localAncCount > 0 || rs.barHelperBusy) return false;
     if (consHeap_.empty()) return false;
+    if (!nodeCanAcquireCons(rank)) {
+        ++stats_.nodeConsThrottles;
+        return false;
+    }
 
     uint32_t ancIdx = consHeap_.top();
     consHeap_.pop();
@@ -705,7 +839,11 @@ bool B10kDagCoordinator::tryDispatchCons(int rank, RcCtrlMsg &outMsg) {
     nd.state     = kAncConsRun;
     nd.ownerRank = rank;
     rs.consBusy  = true;
+    acquireNodeConsSlot(rank);
     ++inFlightConsCount_;
+
+    for (uint32_t id : nd.igEvIds) recordEventTouch(id, rank);
+    for (uint32_t id : nd.ogEvIds) recordEventTouch(id, rank);
 
     outMsg      = RcCtrlMsg{};
     outMsg.type = kCtrlAssignCons;
@@ -738,13 +876,14 @@ void B10kDagCoordinator::tryServePendingBarReqs(std::vector<std::pair<int, RcCtr
         const bool wantHelpers = cfg_.forceDistBar || (cfg_.allowOppDistBar && alignDrained && consHeap_.empty());
 
         std::vector<int> helpers;
-        if (wantHelpers && cfg_.worldSize >= 2) {
-            const uint32_t cap = std::min<uint32_t>(req.maxHelpers, 8u);
+        if (wantHelpers && effWorkerRanks_ >= 2u) {
+            const uint32_t cap = std::min<uint32_t>(req.maxHelpers, std::min<uint32_t>(cfg_.maxBarHelpers, kMaxBarHelpers));
             for (int r : parkedAlignList_) {
                 if (helpers.size() >= cap) break;
-                if (r == req.ownerRank) continue;
+                if (r == req.ownerRank || (cfg_.dedicatedCoord && r == 0)) continue;
                 auto &rs = ranks_[static_cast<size_t>(r)];
                 if (rs.alignWaiting && !rs.alignBusy && !rs.consBusy && rs.localAncCount == 0 && !rs.barHelperBusy) {
+                    releasePrevWarmTarget(r, UINT64_MAX);
                     rs.alignWaiting  = false;
                     rs.barHelperBusy = true;
                     helpers.push_back(r);
@@ -757,7 +896,7 @@ void B10kDagCoordinator::tryServePendingBarReqs(std::vector<std::pair<int, RcCtr
         const size_t activeNonBlockedCons = (inFlightConsCount_ > pendingBarReqs_.size())
                                                 ? (inFlightConsCount_ - pendingBarReqs_.size())
                                                 : 0u;
-        if (cfg_.forceDistBar && helpers.empty() && cfg_.worldSize >= 2 &&
+        if (cfg_.forceDistBar && helpers.empty() && effWorkerRanks_ >= 2u &&
             (inFlightAlignCount_ > 0 || activeNonBlockedCons > 0)) {
             break;
         }
@@ -773,12 +912,23 @@ void B10kDagCoordinator::tryServePendingBarReqs(std::vector<std::pair<int, RcCtr
             replies.emplace_back(helpers[i], hm);
         }
 
-        RcCtrlMsg gm{};
-        gm.type = kCtrlGrantBarHelpers;
-        gm.a    = req.ancIdx;
-        packBarHelperRanks(gm, helpers);
-        replies.emplace_back(req.ownerRank, gm);
-        if (!helpers.empty()) ++stats_.distBarGrants;
+        if (helpers.empty()) {
+            RcCtrlMsg gm{};
+            gm.type = kCtrlGrantBarHelpers;
+            gm.a    = req.ancIdx;
+            packBarHelperRanksSlice(gm, helpers, 0u);
+            replies.emplace_back(req.ownerRank, gm);
+        } else {
+            for (size_t off = 0; off < helpers.size(); off += 8u) {
+                RcCtrlMsg gm{};
+                gm.type = kCtrlGrantBarHelpers;
+                gm.a    = req.ancIdx;
+                packBarHelperRanksSlice(gm, helpers, off);
+                replies.emplace_back(req.ownerRank, gm);
+            }
+            ++stats_.distBarGrants;
+            stats_.distBarHelperTotal += helpers.size();
+        }
     }
 }
 
@@ -838,22 +988,34 @@ void B10kDagCoordinator::wakeWaitingWorkers(std::vector<std::pair<int, RcCtrlMsg
         parkedConsList_.resize(keep);
     }
 
-    /* 2. Wake parked ALIGN threads in O(woken) amortized time (pop from back, stop immediately when queues empty!) */
-    while (!parkedAlignList_.empty()) {
-        int r = parkedAlignList_.back();
-        auto &rs = ranks_[static_cast<size_t>(r)];
-        if (!rs.alignWaiting) {
-            parkedAlignList_.pop_back();
-            continue;
+    /* 2. Wake parked ALIGN threads in O(woken) amortized time (O(1) fast-exit when no align work exists!) */
+    const bool anyAlignWork = !leafQueue_.empty() || !trimQueue_.empty() || !unmaskQueue_.empty() ||
+                              pendingBatchCount_ > 0 || readyLocalAncLiveCount_ > 0 ||
+                              (!cfg_.forceLevel1 && !readyPartialAncHeap_.empty());
+    if (anyAlignWork && !parkedAlignList_.empty()) {
+        size_t keep = 0;
+        for (size_t i = 0; i < parkedAlignList_.size(); ++i) {
+            int r = parkedAlignList_[i];
+            auto &rs = ranks_[static_cast<size_t>(r)];
+            if (!rs.alignWaiting) continue;
+            RcCtrlMsg m{};
+            if (tryDispatchAlign(r, m)) {
+                rs.alignWaiting = false;
+                replies.emplace_back(r, m);
+                continue;
+            }
+            const bool stillAny = !leafQueue_.empty() || !trimQueue_.empty() || !unmaskQueue_.empty() ||
+                                  pendingBatchCount_ > 0 || readyLocalAncLiveCount_ > 0 ||
+                                  (!cfg_.forceLevel1 && !readyPartialAncHeap_.empty());
+            if (!stillAny) {
+                const size_t rem = parkedAlignList_.size() - i;
+                if (keep != i) std::memmove(parkedAlignList_.data() + keep, parkedAlignList_.data() + i, rem * sizeof(int));
+                keep += rem;
+                break;
+            }
+            parkedAlignList_[keep++] = r;
         }
-        RcCtrlMsg m{};
-        if (tryDispatchAlign(r, m)) {
-            parkedAlignList_.pop_back();
-            rs.alignWaiting = false;
-            replies.emplace_back(r, m);
-        } else {
-            break; /* No more alignable work for any idle rank right now — O(1) exit at W = 10,000! */
-        }
+        parkedAlignList_.resize(keep);
     }
 
     /* 3. Serve any pending Dist-BAR helper requests once idle ranks are parked */
@@ -875,6 +1037,14 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
         case kCtrlFatalError: {
             fatalError_ = true;
             wakeWaitingWorkers(replies);
+            return replies;
+        }
+        case kCtrlRegisterRank: {
+            rs.nodeId = msg.a;
+            if (msg.c > 0) rs.cores = msg.c;
+            const uint32_t memGiB  = std::max<uint32_t>(1u, msg.b);
+            const uint32_t autoLim = std::max<uint32_t>(1u, memGiB / std::max<uint32_t>(1u, cfg_.consMemSlotGiB));
+            nodeMaxCons_[rs.nodeId] = (cfg_.maxConsPerNode > 0u) ? cfg_.maxConsPerNode : autoLim;
             return replies;
         }
         case kCtrlPullWork: {
@@ -975,8 +1145,9 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
                 rs.alignBusy = false;
                 if (inFlightAlignCount_ > 0) --inFlightAlignCount_;
             }
+            releaseNodeConsSlotIfIdle(srcRank);
             stats_.totalChunkPairs += msg.c;
-            completeAncestor(msg.a, srcRank, msg.b, outGcEvents);
+            completeAncestor(msg.a, srcRank, msg.b, outGcEvents, replies);
             break;
         }
         case kCtrlBatchDone: {
@@ -993,14 +1164,24 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
                     --itInf->second;
                 } else {
                     targetInFlightCount_.erase(itInf);
-                    auto itW = warmBatches_.find(doneTKey);
-                    if (itW != warmBatches_.end()) {
-                        auto &dq = itW->second;
-                        while (!dq.empty() && batches_[dq.front()].dispatched) dq.pop_front();
-                        if (!dq.empty()) {
-                            unclaimedTargetHeap_.push(dq.front());
-                        } else {
-                            warmBatches_.erase(itW);
+                    const bool ownerStillWarm = (rs.warmTargetEv == bi.tgtEvId && rs.warmChunkA == bi.chunkA);
+                    if (ownerStillWarm) {
+                        /* Keep (tgtEv, chunkA) sticky to srcRank across the 5us BatchDone->PullWork gap! */
+                        targetWarmOwner_[doneTKey] = srcRank;
+                    } else {
+                        auto itOw = targetWarmOwner_.find(doneTKey);
+                        if (itOw != targetWarmOwner_.end() && itOw->second == srcRank) {
+                            targetWarmOwner_.erase(itOw);
+                        }
+                        auto itW = warmBatches_.find(doneTKey);
+                        if (itW != warmBatches_.end()) {
+                            auto &dq = itW->second;
+                            while (!dq.empty() && batches_[dq.front()].dispatched) dq.pop_front();
+                            if (!dq.empty()) {
+                                unclaimedTargetHeap_.push(dq.front());
+                            } else {
+                                warmBatches_.erase(itW);
+                            }
                         }
                     }
                 }
@@ -1059,7 +1240,8 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
                 rs.consBusy = false;
                 if (inFlightConsCount_ > 0) --inFlightConsCount_;
             }
-            completeAncestor(msg.a, srcRank, msg.b, outGcEvents);
+            releaseNodeConsSlotIfIdle(srcRank);
+            completeAncestor(msg.a, srcRank, msg.b, outGcEvents, replies);
             break;
         }
         case kCtrlReqBarHelpers: {

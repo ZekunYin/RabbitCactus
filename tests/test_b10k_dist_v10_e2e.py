@@ -156,16 +156,23 @@ def main():
         ref_sha = sha256_file(ref_hal)
         print(f"        Reference SHA-256: {ref_sha[:24]}...", flush=True)
 
-        # 2. Test Forced L1, Forced L2, Adaptive L1+L2, and Pre-MPI Zygote dualSub=2 companions!
+        # 2. Test Forced L1, Forced L2, Adaptive L1+L2, Pre-MPI Zygote dualSub=2,
+        #    Phase 1.1 (--dedicatedCoord + brokerCpu), Phase 1.3 (per-node OOM guard), & Phase 3.1 (Dist-BAR v2)!
         cases = [
-            ("np2_L1_force", 2, {"RC_MPI_FORCE_L1": "1"}),
-            ("np2_L2_force", 2, {"RC_MPI_FORCE_L2": "1"}),
-            ("np4_L2_force", 4, {"RC_MPI_FORCE_L2": "1"}),
-            ("np2_dualSub2_zygote", 2, {"RC_MPI_SUB_WORKERS": "2", "RC_MPI_FORCE_L2": "1"}),
-            ("np2_adaptive_L1L2", 2, {}),
+            ("np2_L1_force", 2, {"RC_MPI_FORCE_L1": "1"}, []),
+            ("np2_L2_force", 2, {"RC_MPI_FORCE_L2": "1"}, []),
+            ("np4_L2_force", 4, {"RC_MPI_FORCE_L2": "1"}, []),
+            ("np2_dualSub2_zygote", 2, {"RC_MPI_SUB_WORKERS": "2", "RC_MPI_FORCE_L2": "1"}, []),
+            ("np2_adaptive_L1L2", 2, {}, []),
+            ("np4_dedicatedCoord_distBarV2", 4,
+             {"RC_MPI_DIST_BAR": "1", "RC_MPI_DIST_BAR_MAX_HELPERS": "16", "RC_MPI_MAX_CONS_PER_NODE": "1"},
+             ["--dedicatedCoord"]),
+            ("np4_brokerCore_oomGuard", 4,
+             {"RC_MPI_BROKER_DEDICATED_CORE": "1", "RC_MPI_MAX_CONS_PER_NODE": "1", "RC_MPI_FORCE_L2": "1"},
+             []),
         ]
-        print("  [2/5] Verifying L1, L2, adaptive, & Pre-MPI Zygote dualSub=2 multi-chunk bit-exactness...", flush=True)
-        for label, np, extra in cases:
+        print("  [2/5] Verifying L1, L2, adaptive, Zygote dualSub=2, --dedicatedCoord, OOM guard, & Dist-BAR v2...", flush=True)
+        for label, np, extra, extra_cli in cases:
             e = base_env.copy()
             e.update(extra)
             out_hal = tmp / f"{label}.hal"
@@ -178,12 +185,18 @@ def main():
                     "--workDir", tmp / f"wd_{label}",
                     "--maxCores", "8", "--validate",
                     "--logFile", log_f,
-                ],
+                ] + extra_cli,
                 env=e,
             )
             got = sha256_file(out_hal)
             assert got == ref_sha, f"SHA-256 mismatch on {label}: {got} != {ref_sha}"
-            summary = [ln for ln in log_f.read_text().splitlines() if "v10-B10K" in ln]
+            log_text = log_f.read_text()
+            if label == "np4_dedicatedCoord_distBarV2":
+                assert "dedicatedCoord=1" in log_text, f"Expected dedicatedCoord=1 in {log_text}"
+                assert "distBarGrants=" in log_text and "distBarGrants=0" not in log_text, f"Expected Dist-BAR v2 grants in {log_text}"
+            if label == "np4_brokerCore_oomGuard":
+                assert "brokerCpu=-1" not in log_text, f"Expected dedicated brokerCpu>=0 in {log_text}"
+            summary = [ln for ln in log_text.splitlines() if "v10-B10K" in ln]
             print(f"        [OK] {label}: exact SHA-256! {summary[-1] if summary else ''}", flush=True)
 
         # 3. Real --resume checkpoint recovery test (graceful stop after 3/5 ancestors, then --resume -> exact SHA-256!)

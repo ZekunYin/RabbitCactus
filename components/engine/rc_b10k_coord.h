@@ -33,6 +33,7 @@ enum RcCtrlType : uint16_t {
     kCtrlReqBarHelpers   = 10, /* a=ancIdx, b=wantMaxHelpers */
     kCtrlBarHelperDone   = 11, /* a=ancIdx */
     kCtrlFatalError      = 12, /* a=errCode */
+    kCtrlRegisterRank    = 13, /* a=nodeId, b=nodeMemGiB, c=rankPhysCores, d=nodeLocalSize */
 
     /* Coordinator -> Worker */
     kCtrlAssignWait      = 100,
@@ -44,8 +45,8 @@ enum RcCtrlType : uint16_t {
     kCtrlAssignPairTrim  = 106, /* a=ancIdx, b=ogSlot, c=stage, d=numBatches */
     kCtrlAssignCons      = 107, /* a=ancIdx, b=numIgPairs, c=useDistBarHint, u0=totalBatchesSum */
     kCtrlAssignBarHelper = 108, /* a=ancIdx, b=ownerRank, c=teamSlot */
-    kCtrlGrantBarHelpers = 109, /* a=ancIdx, b=numHelpers, u0..u3 = up to 8 int32_t helperRanks */
-    kCtrlGcEvent         = 110  /* a=eventId */
+    kCtrlGrantBarHelpers = 109, /* a=ancIdx, b=frameCount(0..8), c=totalHelpers(0..64), d=frameOffset, u0..u3 = up to 8 int32_t helperRanks */
+    kCtrlGcEvent         = 110  /* flags=count(0->1 in a; 1..6 in a..f) */
 };
 
 constexpr uint32_t kTrackAlign    = 0u;
@@ -80,15 +81,25 @@ inline void decodePairSlot(uint32_t enc, bool &isIngroup, uint32_t &slotIdx, uin
     ogStage   = enc & 0xFFu;
 }
 
-inline void packBarHelperRanks(RcCtrlMsg &m, const std::vector<int> &helpers) {
+constexpr uint32_t kMaxBarHelpers = 64u;
+
+inline void packBarHelperRanksSlice(RcCtrlMsg &m, const std::vector<int> &helpers, size_t offset) {
     uint32_t words[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    const size_t n = std::min<size_t>(helpers.size(), 8u);
+    const size_t total = std::min<size_t>(helpers.size(), kMaxBarHelpers);
+    const size_t rem   = (offset < total) ? (total - offset) : 0u;
+    const size_t n     = std::min<size_t>(rem, 8u);
     m.b = static_cast<uint32_t>(n);
-    for (size_t i = 0; i < n; ++i) words[i] = static_cast<uint32_t>(helpers[i]);
+    m.c = static_cast<uint32_t>(total);
+    m.d = static_cast<uint32_t>(offset);
+    for (size_t i = 0; i < n; ++i) words[i] = static_cast<uint32_t>(helpers[offset + i]);
     m.u0 = (static_cast<uint64_t>(words[0]) << 32) | words[1];
     m.u1 = (static_cast<uint64_t>(words[2]) << 32) | words[3];
     m.u2 = (static_cast<uint64_t>(words[4]) << 32) | words[5];
     m.u3 = (static_cast<uint64_t>(words[6]) << 32) | words[7];
+}
+
+inline void packBarHelperRanks(RcCtrlMsg &m, const std::vector<int> &helpers) {
+    packBarHelperRanksSlice(m, helpers, 0u);
 }
 
 inline std::vector<int> unpackBarHelperRanks(const RcCtrlMsg &m) {
@@ -105,6 +116,25 @@ inline std::vector<int> unpackBarHelperRanks(const RcCtrlMsg &m) {
     return out;
 }
 
+inline void packGcEventBatch(RcCtrlMsg &m, const uint32_t *evIds, size_t count) {
+    m = RcCtrlMsg{};
+    m.type  = kCtrlGcEvent;
+    const size_t n = std::min<size_t>(count, 6u);
+    m.flags = static_cast<uint16_t>(n);
+    if (n > 0) m.a = evIds[0];
+    if (n > 1) m.b = evIds[1];
+    if (n > 2) m.c = evIds[2];
+    if (n > 3) m.d = evIds[3];
+    if (n > 4) m.e = evIds[4];
+    if (n > 5) m.f = evIds[5];
+}
+
+inline std::vector<uint32_t> unpackGcEventBatch(const RcCtrlMsg &m) {
+    const uint32_t arr[6] = {m.a, m.b, m.c, m.d, m.e, m.f};
+    const size_t n = (m.flags == 0u) ? 1u : std::min<size_t>(static_cast<size_t>(m.flags), 6u);
+    return std::vector<uint32_t>(arr, arr + n);
+}
+
 /* Deterministic 256-bucket directory hash (`"00"`..`"ff"`) to eliminate Lustre/GPFS MDS storms at B10K. */
 std::string eventBucketHex(const std::string &eventName);
 
@@ -117,8 +147,12 @@ struct B10kCoordConfig {
     bool forceLevel2        = false;
     bool forceDistBar       = false;
     bool allowOppDistBar    = true;
-    uint32_t maxActiveAncs  = 0; /* 0 = auto: max(2 * W, 16) */
-    uint32_t stopAfterAnc   = 0; /* >0: graceful checkpoint stop once K ancestors complete */
+    bool dedicatedCoord     = false; /* Phase 1.1: Rank 0 acts purely as coordinator (no compute) */
+    uint32_t maxActiveAncs  = 0;     /* 0 = auto: max(2 * effW, 16) */
+    uint32_t stopAfterAnc   = 0;     /* >0: graceful checkpoint stop once K ancestors complete */
+    uint32_t maxConsPerNode = 0;     /* Phase 1.3: 0 = auto max(1, nodeMemGiB / consMemSlotGiB) */
+    uint32_t consMemSlotGiB = 180u;  /* Phase 1.3: GiB RAM budget per concurrent consolidated on a node */
+    uint32_t maxBarHelpers  = 32u;   /* Phase 3.1 promoted: max Dist-BAR helper ranks (1..64) */
 };
 
 struct B10kCoordStats {
@@ -132,7 +166,10 @@ struct B10kCoordStats {
     uint64_t resumedLeaves        = 0;
     uint64_t resumedAncestors     = 0;
     uint64_t gcEventsReclaimed    = 0;
+    uint64_t remoteGcMsgsSent     = 0;
+    uint64_t nodeConsThrottles    = 0;
     uint64_t distBarGrants        = 0;
+    uint64_t distBarHelperTotal   = 0;
     uint64_t ctrlMessagesHandled  = 0;
 };
 
@@ -277,16 +314,18 @@ private:
     };
 
     struct RankSlot {
-        bool     alignWaiting   = false;
-        bool     consWaiting    = false;
-        bool     alignBusy      = false;
-        bool     consBusy       = false;
+        bool     alignWaiting      = false;
+        bool     consWaiting       = false;
+        bool     alignBusy         = false;
+        bool     consBusy          = false;
+        bool     ownsNodeConsSlot  = false;
         uint8_t  localAncCount     = 0; /* Up to 2 pipelined L1 ancestors (1 in cons + 1 in align!) */
         uint8_t  localConsInFlight = 0;
-        bool     barHelperBusy  = false;
-        uint32_t warmTargetEv   = kNoEventId;
-        uint32_t warmChunkA     = 0;
-        uint32_t cores          = 1;
+        bool     barHelperBusy     = false;
+        uint32_t warmTargetEv      = kNoEventId;
+        uint32_t warmChunkA        = 0;
+        uint32_t cores             = 1;
+        uint32_t nodeId            = 0;
     };
 
     struct TrimTask {
@@ -317,7 +356,17 @@ private:
                                  uint32_t numChunksA,
                                  uint32_t numChunksB);
     void checkAncestorReadyForCons(uint32_t ancIdx);
-    void completeAncestor(uint32_t ancIdx, int ownerRank, uint32_t refNumChunks, std::vector<uint32_t> &outGcEvents);
+    void completeAncestor(uint32_t ancIdx,
+                          int ownerRank,
+                          uint32_t refNumChunks,
+                          std::vector<uint32_t> &outGcEvents,
+                          std::vector<std::pair<int, RcCtrlMsg>> &replies);
+    void recordEventTouch(uint32_t evId, int rank);
+    void releasePrevWarmTarget(int rank, uint64_t newTargetKey);
+    uint32_t nodeConsLimit(uint32_t nodeId) const;
+    bool nodeCanAcquireCons(int rank) const;
+    void acquireNodeConsSlot(int rank);
+    void releaseNodeConsSlotIfIdle(int rank);
 
     bool tryDispatchAlign(int rank, RcCtrlMsg &outMsg);
     bool tryDispatchCons(int rank, RcCtrlMsg &outMsg);
@@ -325,6 +374,7 @@ private:
     void tryServePendingBarReqs(std::vector<std::pair<int, RcCtrlMsg>> &replies);
 
     B10kCoordConfig cfg_;
+    uint32_t effWorkerRanks_     = 1;
     uint32_t nLeaves_            = 0;
     uint32_t nAnc_               = 0;
     uint32_t completedAncestors_ = 0;
@@ -365,7 +415,15 @@ private:
     std::priority_queue<uint32_t, std::vector<uint32_t>, BatchPriCmp> unclaimedTargetHeap_;
     std::unordered_map<uint64_t, std::deque<uint32_t>> warmBatches_;
     std::unordered_map<uint64_t, uint32_t> targetInFlightCount_;
+    std::unordered_map<uint64_t, int>      targetWarmOwner_;
     uint32_t                              pendingBatchCount_ = 0;
+
+    /* Phase 1.2: Per-event remote ranks that loaded evId (for O(1) targeted remote GC broadcast!) */
+    std::vector<std::vector<int>>         eventTouchRanks_;
+
+    /* Phase 1.3: Per-physical-node concurrent `consolidated` memory admission guard */
+    std::unordered_map<uint32_t, uint32_t> nodeMaxCons_;
+    std::unordered_map<uint32_t, uint32_t> nodeConsOwners_;
 
     std::deque<PendingBarReq>             pendingBarReqs_;
     B10kCoordStats                        stats_{};

@@ -243,6 +243,97 @@ static std::string readZstdFile(const fs::path &srcPath) {
     return decompressZstd(z.data(), z.size());
 }
 
+static uint64_t queryMemTotalGiB() {
+    if (const char *ov = std::getenv("RC_MPI_NODE_MEM_GIB"); ov && ov[0] != '\0') {
+        long long v = std::atoll(ov);
+        if (v > 0) return static_cast<uint64_t>(v);
+    }
+    std::ifstream ifs("/proc/meminfo");
+    std::string key, unit;
+    uint64_t valKb = 0;
+    while (ifs >> key >> valKb) {
+        std::getline(ifs, unit);
+        if (key == "MemTotal:") {
+            return std::max<uint64_t>(1ULL, (valKb + (1ULL << 19)) >> 20);
+        }
+    }
+    return 64ULL;
+}
+
+struct BarZstdWireHdr {
+    uint32_t magic    = 0x5243425Au; /* "RCBZ" */
+    uint32_t flags    = 0u;          /* bit 0: 1 = ZSTD compressed, 0 = raw */
+    uint64_t rawBytes = 0ULL;
+};
+
+static std::vector<uint8_t> compressBarBlobZstd(const uint8_t *raw, size_t rawLen) {
+    BarZstdWireHdr hdr{};
+    hdr.magic    = 0x5243425Au;
+    hdr.flags    = 0u;
+    hdr.rawBytes = static_cast<uint64_t>(rawLen);
+    if (rawLen >= 1024u) {
+        const size_t bound = ZSTD_compressBound(rawLen);
+        std::vector<uint8_t> out(sizeof(hdr) + bound);
+        const size_t csz = ZSTD_compress(out.data() + sizeof(hdr), bound, raw, rawLen, 1);
+        if (!ZSTD_isError(csz) && csz < rawLen) {
+            hdr.flags = 1u;
+            std::memcpy(out.data(), &hdr, sizeof(hdr));
+            out.resize(sizeof(hdr) + csz);
+            return out;
+        }
+    }
+    std::vector<uint8_t> out(sizeof(hdr) + rawLen);
+    std::memcpy(out.data(), &hdr, sizeof(hdr));
+    if (rawLen > 0) std::memcpy(out.data() + sizeof(hdr), raw, rawLen);
+    return out;
+}
+
+static std::vector<uint8_t> decompressBarBlobZstd(const std::vector<uint8_t> &wire) {
+    if (wire.size() < sizeof(BarZstdWireHdr)) return wire;
+    BarZstdWireHdr hdr{};
+    std::memcpy(&hdr, wire.data(), sizeof(hdr));
+    if (hdr.magic != 0x5243425Au) return wire; /* Backward-compatible raw fallback */
+    const size_t payloadLen = wire.size() - sizeof(hdr);
+    const size_t rawLen     = static_cast<size_t>(hdr.rawBytes);
+    if ((hdr.flags & 1u) == 0u) {
+        if (payloadLen != rawLen) {
+            throw std::runtime_error("Corrupt raw Dist-BAR envelope length");
+        }
+        return std::vector<uint8_t>(wire.begin() + sizeof(hdr), wire.end());
+    }
+    std::vector<uint8_t> raw(rawLen);
+    if (rawLen > 0) {
+        const size_t dsz = ZSTD_decompress(raw.data(), rawLen, wire.data() + sizeof(hdr), payloadLen);
+        if (ZSTD_isError(dsz) || dsz != rawLen) {
+            throw std::runtime_error(std::string("Dist-BAR ZSTD_decompress failed: ") + ZSTD_getErrorName(dsz));
+        }
+    }
+    return raw;
+}
+
+static void tryApplyLustreStripeZygote(const fs::path &dir, int stripeCount, const std::string &stripeSize) {
+    if (!ZygoteClient::isActive()) return;
+    static const char *kLfsPaths[] = {"/usr/bin/lfs", "/bin/lfs", "/usr/local/bin/lfs"};
+    std::string lfsBin;
+    for (const char *p : kLfsPaths) {
+        if (::access(p, X_OK) == 0) { lfsBin = p; break; }
+    }
+    if (lfsBin.empty()) return;
+    try {
+        ZygoteSubprocRequest req;
+        req.args = {lfsBin, "setstripe", "-c", std::to_string(stripeCount)};
+        if (!stripeSize.empty()) {
+            req.args.push_back("-S");
+            req.args.push_back(stripeSize);
+        }
+        req.args.push_back(dir.string());
+        req.checkZero = false;
+        (void)ZygoteClient::runSubprocess(req);
+    } catch (...) {
+        /* Non-Lustre filesystem or restricted OSTs: silently ignore */
+    }
+}
+
 static uint64_t queryMemAvailableBytes() {
     std::ifstream ifs("/proc/meminfo");
     std::string key, unit;
@@ -366,6 +457,7 @@ struct MpiRankCpuTopology {
     int              numPhys       = 1;
     int              numSmt        = 1;
     int              nodePhysCores = 1; /* Physical cores available on this node (capped by --maxCores) */
+    int              brokerCpu     = -1; /* Phase 1.1: Dedicated physical core for Rank 0 MpiCommBroker (-1 = shared) */
     /* Disjoint sub-worker groups strictly within NUMA boundaries (zero cross-UPI TargetIndex lookups!) */
     std::vector<std::vector<int>> subSmtCpus;       /* Active CPUs for sub-worker s */
     std::vector<int>              subNumaGroup;     /* Dense NUMA group index [0..numaGroupSmtCpus.size()-1] */
@@ -406,7 +498,8 @@ static std::vector<int> parseCpuListString(const std::string &s) {
     return out;
 }
 
-static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalSize, int nodeCoresArg) {
+static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalSize, int nodeCoresArg,
+                                               bool reserveBrokerCore = false) {
     MpiRankCpuTopology topo;
     cpu_set_t mask;
     CPU_ZERO(&mask);
@@ -519,6 +612,11 @@ static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalS
         const size_t e = (flat.size() * static_cast<size_t>(nodeLocalRank + 1)) / static_cast<size_t>(nodeLocalSize);
         for (size_t i = b; i < e; ++i) myCores.push_back(flat[i]);
         if (myCores.empty() && !flat.empty()) myCores.push_back(flat[static_cast<size_t>(nodeLocalRank) % flat.size()]);
+    }
+
+    if (reserveBrokerCore && myCores.size() >= 2u) {
+        topo.brokerCpu = myCores.front().siblings[0];
+        myCores.erase(myCores.begin());
     }
 
     const bool useSmt = isSmtOptInMpi("RC_LASTZ_SMT");
@@ -816,16 +914,17 @@ public:
         return g;
     }
 
-    void evictPath(const std::string &path) {
+    size_t evictPath(const std::string &path) {
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = map_.find(path);
         if (it != map_.end() && it->second.genome.use_count() == 1) {
-            curBytes_ = (curBytes_ >= it->second.genome->approxBytes)
-                            ? (curBytes_ - it->second.genome->approxBytes)
-                            : 0u;
+            const size_t freed = it->second.genome->approxBytes;
+            curBytes_ = (curBytes_ >= freed) ? (curBytes_ - freed) : 0u;
             lru_.erase(it->second.lruIt);
             map_.erase(it);
+            return freed;
         }
+        return 0u;
     }
 
     void clear() {
@@ -882,12 +981,12 @@ private:
  */
 class RankAlignEngine {
 public:
-    RankAlignEngine(const MpiRankCpuTopology &topo, int alignMode)
+    RankAlignEngine(const MpiRankCpuTopology &topo, int alignMode, bool disableCompanions = false)
         : topo_(topo), alignMode_(alignMode) {
         rc_bpaf_block_init(&inProcBpaf_);
         const size_t nSub    = topo_.subSmtCpus.size();
         const size_t nGroups = topo_.numaGroupSmtCpus.size();
-        const bool wantCompanions = (nSub >= 2u && nGroups >= 1u &&
+        const bool wantCompanions = (!disableCompanions && nSub >= 2u && nGroups >= 1u &&
                                      topo_.subNumaGroup.size() == nSub && ZygoteClient::isActive());
         if (wantCompanions) {
             constexpr size_t kIoCap  = 64ULL << 20;   /* 64 MiB per companion IO shm */
@@ -1534,18 +1633,31 @@ public:
         consCv_.notify_all();
     }
 
-    RcCtrlMsg recvBarGrant() {
-        std::unique_lock<std::mutex> lk(inMtx_);
-        barGrantCv_.wait(lk, [&]() { return !barGrantInbox_.empty() || aborted_; });
-        if (barGrantInbox_.empty()) {
+    bool isAborted() const noexcept {
+        return aborted_.load(std::memory_order_acquire);
+    }
+
+    std::vector<int> recvBarGrantTeam() {
+        std::vector<int> helpers;
+        uint32_t expectedTotal = UINT32_MAX;
+        for (;;) {
             RcCtrlMsg m{};
-            m.type = kCtrlGrantBarHelpers;
-            m.b    = 0;
-            return m;
+            {
+                std::unique_lock<std::mutex> lk(inMtx_);
+                barGrantCv_.wait(lk, [&]() { return !barGrantInbox_.empty() || aborted_; });
+                if (barGrantInbox_.empty()) return {};
+                m = barGrantInbox_.front();
+                barGrantInbox_.pop_front();
+            }
+            if (expectedTotal == UINT32_MAX) {
+                expectedTotal = (m.c > 0u) ? std::min<uint32_t>(m.c, kMaxBarHelpers) : m.b;
+                helpers.reserve(expectedTotal);
+            }
+            auto slice = unpackBarHelperRanks(m);
+            for (int r : slice) helpers.push_back(r);
+            if (helpers.size() >= expectedTotal || m.b == 0u) break;
         }
-        RcCtrlMsg m = barGrantInbox_.front();
-        barGrantInbox_.pop_front();
-        return m;
+        return helpers;
     }
 
     /* P2P binary blob transfer for Dist-BAR (verified with MPI_Get_count on every chunk!) */
@@ -1567,19 +1679,42 @@ public:
     }
 
     std::vector<uint8_t> recvBarBlob(int srcRank, uint64_t chanKey) {
-        const uint64_t mapKey = (static_cast<uint64_t>(static_cast<uint32_t>(srcRank)) << 32) ^
-                                (chanKey * 11400714819323198485ULL);
         std::unique_lock<std::mutex> lk(barInMtx_);
         barInCv_.wait(lk, [&]() {
-            auto it = barInQ_.find(mapKey);
-            return (it != barInQ_.end() && !it->second.empty()) || aborted_;
+            if (aborted_.load(std::memory_order_acquire)) return true;
+            auto it = barInQ_.find(chanKey);
+            if (it == barInQ_.end()) return false;
+            for (const auto &pr : it->second) {
+                if (pr.first == srcRank) return true;
+            }
+            return false;
         });
-        auto it = barInQ_.find(mapKey);
-        if (it == barInQ_.end() || it->second.empty()) return {};
-        std::vector<uint8_t> out = std::move(it->second.front());
+        auto it = barInQ_.find(chanKey);
+        if (it == barInQ_.end()) return {};
+        for (auto dit = it->second.begin(); dit != it->second.end(); ++dit) {
+            if (dit->first == srcRank) {
+                std::vector<uint8_t> out = std::move(dit->second);
+                it->second.erase(dit);
+                if (it->second.empty()) barInQ_.erase(it);
+                return out;
+            }
+        }
+        return {};
+    }
+
+    std::pair<int, std::vector<uint8_t>> recvAnyBarBlob(uint64_t chanKey) {
+        std::unique_lock<std::mutex> lk(barInMtx_);
+        barInCv_.wait(lk, [&]() {
+            if (aborted_.load(std::memory_order_acquire)) return true;
+            auto it = barInQ_.find(chanKey);
+            return it != barInQ_.end() && !it->second.empty();
+        });
+        auto it = barInQ_.find(chanKey);
+        if (it == barInQ_.end() || it->second.empty()) return {-1, {}};
+        auto pr = std::move(it->second.front());
         it->second.pop_front();
         if (it->second.empty()) barInQ_.erase(it);
-        return out;
+        return pr;
     }
 
     void markLocalWorkersDone() {
@@ -1628,6 +1763,13 @@ public:
         std::vector<uint32_t>                      gcEvents;
 
         auto routeLocalReply = [&](const RcCtrlMsg &m) {
+            if (m.type == kCtrlGcEvent) {
+                /* Phase 1.2: Targeted remote genome-cache GC without touching align/cons inboxes! */
+                if (onGcEvent_) {
+                    for (uint32_t evId : unpackGcEventBatch(m)) onGcEvent_(evId);
+                }
+                return;
+            }
             std::lock_guard<std::mutex> lk(inMtx_);
             if (m.type == kCtrlAssignCons ||
                 (m.type == kCtrlAssignShutdown && m.a == kTrackCons)) {
@@ -1756,10 +1898,8 @@ public:
                         }
                         off += static_cast<size_t>(chunk);
                     }
-                    const uint64_t mapKey = (static_cast<uint64_t>(static_cast<uint32_t>(src)) << 32) ^
-                                            (bh.chanKey * 11400714819323198485ULL);
                     std::lock_guard<std::mutex> blk(barInMtx_);
-                    barInQ_[mapKey].push_back(std::move(payload));
+                    barInQ_[bh.chanKey].emplace_back(src, std::move(payload));
                     barInCv_.notify_all();
                 }
             }
@@ -1887,9 +2027,9 @@ private:
     std::deque<RcCtrlMsg>   consInbox_;
     std::deque<RcCtrlMsg>   barGrantInbox_;
 
-    std::mutex                                          barInMtx_;
-    std::condition_variable                             barInCv_;
-    std::unordered_map<uint64_t, std::deque<std::vector<uint8_t>>> barInQ_;
+    std::mutex                                                                barInMtx_;
+    std::condition_variable                                                   barInCv_;
+    std::unordered_map<uint64_t, std::deque<std::pair<int, std::vector<uint8_t>>>> barInQ_;
 
     std::atomic<bool> localWorkersDone_{false};
     std::atomic<bool> aborted_{false};
@@ -1965,42 +2105,132 @@ static std::string runOwnerConsolidatedDistBarZygote(const std::vector<std::stri
         });
     }
 
-    std::vector<uint8_t> buf;
-    std::vector<uint32_t> waveActiveSlots;
-    for (;;) {
-        RcBarWireFrameHdr fhdr{};
-        if (!readPipeExactMpi(coordToParent[0], &fhdr, sizeof(fhdr))) break;
-        if (fhdr.destSlot == 0 && fhdr.nSubTasks == 0 && fhdr.payloadBytes == 0) break;
-
-        if (fhdr.destSlot == 0xFFFFFFFFu) {
-            for (uint32_t sl : waveActiveSlots) {
-                const int helperRank = teamRanks[sl];
-                auto blob = broker.recvBarBlob(helperRank, chRes);
-                if (blob.size() < sizeof(RcBarWireFrameHdr)) {
-                    throw std::runtime_error("Truncated Dist-BAR result blob from rank " + std::to_string(helperRank));
-                }
-                if (!writePipeExactMpi(parentToCoord[1], blob.data(), blob.size())) {
-                    throw std::runtime_error("Failed writing Dist-BAR result to consolidated");
-                }
-            }
-            waveActiveSlots.clear();
-            continue;
+    /* Dist-BAR v2 (Phase 3.1 promoted): 2-deep pipelined dynamic work-stealing + ZSTD-1 wire compression! */
+    const size_t nHelpers = (teamRanks.size() > 1u) ? (teamRanks.size() - 1u) : 0u;
+    std::unordered_map<int, size_t> rankToSlot;
+    rankToSlot.reserve(nHelpers * 2u + 1u);
+    std::deque<size_t> availSlotQ;
+    for (int depth = 0; depth < 2; ++depth) {
+        for (size_t sl = 1; sl < teamRanks.size(); ++sl) {
+            if (depth == 0) rankToSlot[teamRanks[sl]] = sl;
+            availSlotQ.push_back(sl);
         }
-
-        buf.resize(sizeof(RcBarWireFrameHdr) + static_cast<size_t>(fhdr.payloadBytes));
-        std::memcpy(buf.data(), &fhdr, sizeof(fhdr));
-        if (fhdr.payloadBytes > 0 &&
-            !readPipeExactMpi(coordToParent[0], buf.data() + sizeof(fhdr), static_cast<size_t>(fhdr.payloadBytes))) {
-            throw std::runtime_error("Truncated Dist-BAR task payload from consolidated");
-        }
-        const int helperRank = teamRanks[fhdr.destSlot];
-        broker.sendBarBlob(helperRank, chTask, buf.data(), buf.size());
-        waveActiveSlots.push_back(fhdr.destSlot);
     }
 
+    std::mutex bridgeMtx;
+    std::condition_variable bridgeCv;
+    int64_t waveInFlight = 0;
+    int64_t pendingRecvs = 0;
+    bool    eofFromPipe  = false;
+    std::string bridgeErr;
+
+    std::thread mpiToPipe([&]() {
+        try {
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lk(bridgeMtx);
+                    bridgeCv.wait(lk, [&]() {
+                        return pendingRecvs > 0 || eofFromPipe || broker.isAborted();
+                    });
+                    if (pendingRecvs == 0 && (eofFromPipe || broker.isAborted())) break;
+                }
+                auto [srcRank, zblob] = broker.recvAnyBarBlob(chRes);
+                if (zblob.empty()) {
+                    if (broker.isAborted()) break;
+                    throw std::runtime_error("Empty Dist-BAR result blob from rank " + std::to_string(srcRank));
+                }
+                auto raw = decompressBarBlobZstd(zblob);
+                if (raw.size() < sizeof(RcBarWireFrameHdr)) {
+                    throw std::runtime_error("Truncated Dist-BAR result blob from rank " + std::to_string(srcRank));
+                }
+                if (!writePipeExactMpi(parentToCoord[1], raw.data(), raw.size())) {
+                    throw std::runtime_error("Failed writing Dist-BAR result to consolidated");
+                }
+                {
+                    std::lock_guard<std::mutex> lk(bridgeMtx);
+                    auto itSl = rankToSlot.find(srcRank);
+                    if (itSl != rankToSlot.end()) availSlotQ.push_back(itSl->second);
+                    if (pendingRecvs > 0) --pendingRecvs;
+                    if (waveInFlight > 0) --waveInFlight;
+                    bridgeCv.notify_all();
+                }
+            }
+        } catch (const std::exception &e) {
+            std::lock_guard<std::mutex> lk(bridgeMtx);
+            if (bridgeErr.empty()) bridgeErr = e.what();
+            eofFromPipe = true;
+            bridgeCv.notify_all();
+        }
+    });
+
+    std::string pipeErr;
+    try {
+        std::vector<uint8_t> buf;
+        for (;;) {
+            RcBarWireFrameHdr fhdr{};
+            if (!readPipeExactMpi(coordToParent[0], &fhdr, sizeof(fhdr))) break;
+            if (fhdr.destSlot == 0 && fhdr.nSubTasks == 0 && fhdr.payloadBytes == 0) break;
+
+            if (fhdr.destSlot == 0xFFFFFFFFu) {
+                std::unique_lock<std::mutex> lk(bridgeMtx);
+                bridgeCv.wait(lk, [&]() {
+                    return waveInFlight == 0 || !bridgeErr.empty() || broker.isAborted();
+                });
+                if (!bridgeErr.empty()) throw std::runtime_error(bridgeErr);
+                continue;
+            }
+
+            buf.resize(sizeof(RcBarWireFrameHdr) + static_cast<size_t>(fhdr.payloadBytes));
+            std::memcpy(buf.data(), &fhdr, sizeof(fhdr));
+            if (fhdr.payloadBytes > 0 &&
+                !readPipeExactMpi(coordToParent[0], buf.data() + sizeof(fhdr), static_cast<size_t>(fhdr.payloadBytes))) {
+                throw std::runtime_error("Truncated Dist-BAR task payload from consolidated");
+            }
+
+            size_t chosenSlot = 1u;
+            {
+                std::unique_lock<std::mutex> lk(bridgeMtx);
+                bridgeCv.wait(lk, [&]() {
+                    return !availSlotQ.empty() || !bridgeErr.empty() || broker.isAborted();
+                });
+                if (!bridgeErr.empty()) throw std::runtime_error(bridgeErr);
+                if (broker.isAborted()) break;
+                if (fhdr.destSlot == 0xFFFFFFFEu) {
+                    chosenSlot = availSlotQ.front();
+                    availSlotQ.pop_front();
+                } else {
+                    chosenSlot = std::min<size_t>(static_cast<size_t>(fhdr.destSlot), nHelpers);
+                    auto it = std::find(availSlotQ.begin(), availSlotQ.end(), chosenSlot);
+                    if (it != availSlotQ.end()) availSlotQ.erase(it);
+                    else if (!availSlotQ.empty()) { chosenSlot = availSlotQ.front(); availSlotQ.pop_front(); }
+                }
+                ++waveInFlight;
+                ++pendingRecvs;
+                bridgeCv.notify_all();
+            }
+
+            auto zblob = compressBarBlobZstd(buf.data(), buf.size());
+            const int helperRank = teamRanks[chosenSlot];
+            broker.sendBarBlob(helperRank, chTask, zblob.data(), zblob.size());
+        }
+    } catch (const std::exception &e) {
+        pipeErr = e.what();
+    }
+
+    {
+        std::unique_lock<std::mutex> lk(bridgeMtx);
+        if (pipeErr.empty() && bridgeErr.empty() && !broker.isAborted()) {
+            bridgeCv.wait(lk, [&]() { return waveInFlight == 0 || !bridgeErr.empty() || broker.isAborted(); });
+        }
+        eofFromPipe = true;
+        bridgeCv.notify_all();
+    }
+    if (mpiToPipe.joinable()) mpiToPipe.join();
+
     RcBarWireFrameHdr eofHdr{0u, 0u, 0ULL};
+    auto zEof = compressBarBlobZstd(reinterpret_cast<const uint8_t *>(&eofHdr), sizeof(eofHdr));
     for (size_t sl = 1; sl < teamRanks.size(); ++sl) {
-        broker.sendBarBlob(teamRanks[sl], chTask, &eofHdr, sizeof(eofHdr));
+        broker.sendBarBlob(teamRanks[sl], chTask, zEof.data(), zEof.size());
     }
 
     ::close(coordToParent[0]);
@@ -2009,6 +2239,8 @@ static std::string runOwnerConsolidatedDistBarZygote(const std::vector<std::stri
     if (refWatcher.joinable()) refWatcher.join();
 
     int rc = child.waitExit();
+    if (!pipeErr.empty()) throw std::runtime_error(pipeErr);
+    if (!bridgeErr.empty()) throw std::runtime_error(bridgeErr);
     if (rc != 0) {
         throw std::runtime_error("Distributed BAR consolidated failed (rc=" + std::to_string(rc) + "):\n" + errBytes);
     }
@@ -2066,7 +2298,9 @@ static void runHelperDistBarZygote(int ownerRank,
 
     std::vector<uint8_t> resBuf;
     for (;;) {
-        auto taskBlob = broker.recvBarBlob(ownerRank, chTask);
+        auto zTaskBlob = broker.recvBarBlob(ownerRank, chTask);
+        if (zTaskBlob.empty()) break;
+        auto taskBlob = decompressBarBlobZstd(zTaskBlob);
         if (taskBlob.size() < sizeof(RcBarWireFrameHdr)) break;
         RcBarWireFrameHdr fhdr{};
         std::memcpy(&fhdr, taskBlob.data(), sizeof(fhdr));
@@ -2085,7 +2319,8 @@ static void runHelperDistBarZygote(int ownerRank,
             !readPipeExactMpi(outPipe[0], resBuf.data() + sizeof(rhdr), static_cast<size_t>(rhdr.payloadBytes))) {
             throw std::runtime_error("Failed reading Dist-BAR result payload from helper worker");
         }
-        broker.sendBarBlob(ownerRank, chRes, resBuf.data(), resBuf.size());
+        auto zResBlob = compressBarBlobZstd(resBuf.data(), resBuf.size());
+        broker.sendBarBlob(ownerRank, chRes, zResBlob.data(), zResBlob.size());
     }
 
     ::close(inPipe[1]);
@@ -2204,13 +2439,12 @@ static std::string runElasticConsolidatedZygote(const std::vector<std::string> &
 
     std::thread refWatcher;
     if (useRefPipe) {
-        refWatcher = std::thread([fd = refPipe[0], &barPausedByUs, &alignEngine, onEarlyRef]() {
+        refWatcher = std::thread([fd = refPipe[0], onEarlyRef]() {
             uint8_t tag = 0;
             if (readPipeExactMpi(fd, &tag, 1) && tag == static_cast<uint8_t>('R')) {
-                /* Reference finished -> release BAR pause so LASTZ overlaps c2h serialization! */
-                if (barPausedByUs.exchange(false, std::memory_order_acq_rel)) {
-                    alignEngine.setBarPause(false);
-                }
+                /* Reference finished -> immediately publish .ref.fa so ALL OTHER W-1 nodes start parent LASTZ!
+                 * Keep THIS rank's alignEngine paused until consolidated exits (~10-15s) so 48T OpenMP c2h
+                 * never collides with 48T LASTZ on the same physical cores (cuts c2h_wall_s from ~150s -> ~15s!). */
                 onEarlyRef();
             }
             ::close(fd);
@@ -2322,10 +2556,31 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         ? opts.maxCores
         : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
 
-    const MpiRankCpuTopology topo = discoverRankTopology(nodeLocalRank, nodeLocalSize, nodeCores);
+    /* Phase 1.1: Dedicated Coordinator (`--dedicatedCoord` or W >= 256 auto) & Rank 0 dedicated broker core (W >= 32) */
+    bool dedicatedCoord = false;
+    if (W >= 2) {
+        if (mopts.dedicatedCoord) {
+            dedicatedCoord = true;
+        } else if (const char *dcEnv = std::getenv("RC_MPI_DEDICATED_COORD"); dcEnv && dcEnv[0] != '\0') {
+            dedicatedCoord = (std::atoi(dcEnv) != 0);
+        } else if (W >= 256) {
+            dedicatedCoord = true;
+        }
+    }
+    bool reserveBrokerCore = false;
+    if (R == 0 && !dedicatedCoord && W >= 2) {
+        if (const char *bcEnv = std::getenv("RC_MPI_BROKER_DEDICATED_CORE"); bcEnv && bcEnv[0] != '\0') {
+            reserveBrokerCore = (std::atoi(bcEnv) != 0);
+        } else {
+            reserveBrokerCore = (W >= 32);
+        }
+    }
+
+    const MpiRankCpuTopology topo = discoverRankTopology(nodeLocalRank, nodeLocalSize, nodeCores, reserveBrokerCore);
     const int effNodeCores = std::max(1, std::min(nodeCores, topo.nodePhysCores));
     const int maxConsCores = (opts.consCores > 0) ? std::min(opts.consCores, effNodeCores) : effNodeCores;
     const int rankConsCap  = std::max(1, std::min(maxConsCores, topo.numPhys));
+    const uint64_t nodeMemGiB = queryMemTotalGiB();
 
     /* 1. Deterministic config & O(N log N) B10K-ready progressive tree plan independently on all ranks */
     const double tPlan0 = nowSec();
@@ -2401,6 +2656,9 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         fs::path baseDir;
         if (!opts.workDir.empty()) {
             baseDir = fs::path(opts.workDir);
+        } else if (const char *envShared = std::getenv("RC_MPI_SHARED_WORKDIR"); envShared && envShared[0] != '\0') {
+            /* Phase 1.2: Burst Buffer / NVMe aggregation layer override */
+            baseDir = fs::path(envShared);
         } else if (mpi.num_nodes() == 1) {
             struct statvfs shmVfs{};
             bool okShm = false;
@@ -2429,6 +2687,16 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         fs::create_directories(root / "c2h");
         fs::create_directories(root / "tmp");
         if (!effectiveShardDir.empty()) fs::create_directories(effectiveShardDir);
+
+        /* Phase 1.2: Non-fatal Lustre directory striping via Pre-MPI Zygote (zero post-MPI fork!) */
+        const char *stripeEnv = std::getenv("RC_MPI_LUSTRE_STRIPE");
+        const bool wantStripe = (stripeEnv && stripeEnv[0] != '\0') ? (std::atoi(stripeEnv) != 0) : (mpi.num_nodes() >= 2);
+        if (wantStripe) {
+            tryApplyLustreStripeZygote(root / "paf", 1, "");
+            tryApplyLustreStripeZygote(root / "seqs", 4, "4M");
+            tryApplyLustreStripeZygote(root / "c2h", 4, "4M");
+            if (!effectiveShardDir.empty()) tryApplyLustreStripeZygote(fs::path(effectiveShardDir), 4, "4M");
+        }
         sharedRootStr = root.string();
     }
     mpi.bcast_string(0, sharedRootStr);
@@ -2536,6 +2804,10 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
     const bool forceLevel1  = (std::getenv("RC_MPI_FORCE_L1") != nullptr && std::getenv("RC_MPI_FORCE_L1")[0] == '1');
     const bool forceLevel2  = (std::getenv("RC_MPI_FORCE_L2") != nullptr && std::getenv("RC_MPI_FORCE_L2")[0] == '1');
     const bool needUnmask   = (config.unmaskAction != "none" && !config.unmaskAction.empty());
+    uint32_t maxBarHelpers  = 32u;
+    if (const char *bhEnv = std::getenv("RC_MPI_DIST_BAR_MAX_HELPERS"); bhEnv && bhEnv[0] != '\0') {
+        maxBarHelpers = static_cast<uint32_t>(std::clamp<int>(std::atoi(bhEnv), 1, static_cast<int>(kMaxBarHelpers)));
+    }
 
     if (R == 0) {
         coord = std::make_unique<B10kDagCoordinator>();
@@ -2548,6 +2820,16 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         ccfg.forceLevel2     = forceLevel2;
         ccfg.forceDistBar    = forceDistBar;
         ccfg.allowOppDistBar = (W >= 2);
+        ccfg.dedicatedCoord  = dedicatedCoord;
+        ccfg.maxBarHelpers   = maxBarHelpers;
+        if (const char *mcEnv = std::getenv("RC_MPI_MAX_CONS_PER_NODE"); mcEnv && mcEnv[0] != '\0') {
+            int v = std::atoi(mcEnv);
+            if (v > 0) ccfg.maxConsPerNode = static_cast<uint32_t>(v);
+        }
+        if (const char *cmEnv = std::getenv("RC_MPI_CONS_MEM_GIB"); cmEnv && cmEnv[0] != '\0') {
+            int v = std::atoi(cmEnv);
+            if (v > 0) ccfg.consMemSlotGiB = static_cast<uint32_t>(v);
+        }
         if (const char *saEnv = std::getenv("RC_MPI_STOP_AFTER_ANC")) {
             ccfg.stopAfterAnc = static_cast<uint32_t>(std::max(0, std::atoi(saEnv)));
         }
@@ -2658,7 +2940,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
     const int alignMode = (config.leftAlign == "canonical")
                               ? RC_PAFFY_CANONICAL_ALIGN
                               : ((config.leftAlign == "left") ? RC_PAFFY_LEFT_ALIGN : RC_PAFFY_NO_ALIGN);
-    RankAlignEngine alignEngine(topo, alignMode);
+    RankAlignEngine alignEngine(topo, alignMode, /*disableCompanions=*/(dedicatedCoord && R == 0));
 
     /* Optional progress log writer */
     const bool consTimingOn = (std::getenv("RC_CONS_TIMING") != nullptr && std::getenv("RC_CONS_TIMING")[0] == '1');
@@ -2689,20 +2971,39 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         }
     };
 
-    /* Zero-barrier GC callback on Rank 0 when remainingConsumers[evId] reaches 0! */
-    auto onGcEventRank0 = [&](uint32_t evId) {
+    /* Zero-barrier GC callback: Rank 0 unlinks shared FASTA + evicts local cache;
+     * remote ranks receive targeted kCtrlGcEvent (Phase 1.2) and evict dead genomes + trim heap! */
+    std::atomic<size_t> gcFreedBytesAcc{0};
+    auto onGcEvent = [&](uint32_t evId) {
         if (evId >= allEventNames.size()) return;
         const std::string &ev = allEventNames[evId];
         const bool keepLeafForVal = opts.validateHal && (isLeafSet.count(ev) > 0);
-        if (!keepLeafForVal) {
+        if (R == 0 && !keepLeafForVal) {
             std::error_code ec;
             fs::remove(seqPathOf(ev), ec);
             fs::remove(seqMetaPathOf(ev), ec);
-            genomeCache.evictPath(seqPathOf(ev).string());
+        }
+        const size_t freed = genomeCache.evictPath(seqPathOf(ev).string());
+        if (freed > 0) {
+            if (gcFreedBytesAcc.fetch_add(freed, std::memory_order_relaxed) + freed >= (128ULL << 20)) {
+                gcFreedBytesAcc.store(0, std::memory_order_relaxed);
+                rcReleaseHeapToOs();
+            }
         }
     };
 
-    MpiCommBroker broker(R, W, coord.get(), onGcEventRank0);
+    MpiCommBroker broker(R, W, coord.get(), onGcEvent);
+
+    /* Phase 1.3: Register each rank's physical (nodeId, nodeMemGiB, physCores, nodeLocalSize) BEFORE pulling work! */
+    {
+        RcCtrlMsg reg{};
+        reg.type = kCtrlRegisterRank;
+        reg.a    = static_cast<uint32_t>(mpi.node_id());
+        reg.b    = static_cast<uint32_t>(std::min<uint64_t>(nodeMemGiB, 0xFFFFFFFFULL));
+        reg.c    = static_cast<uint32_t>(topo.numPhys);
+        reg.d    = static_cast<uint32_t>(std::max(1, nodeLocalSize));
+        broker.sendCtrl(reg);
+    }
 
     /* Local Level-1 handoff queue between alignThread -> consThread on THIS rank */
     std::mutex localConsMtx;
@@ -2932,17 +3233,19 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             ogSpaceSep += sp.outgroups[i];
         }
 
-        /* 5. Optionally request idle Dist-BAR helpers (when RC_MPI_DIST_BAR=1 or root spine!) */
+        /* 5. Optionally request idle Dist-BAR helpers (up to 16-64 ranks; Phase 3.1 promoted!) */
         std::vector<int> barTeam = {R};
         if (W >= 2 && (forceDistBar || allowDistBarHint)) {
-            RcCtrlMsg req{};
-            req.type = kCtrlReqBarHelpers;
-            req.a    = ancIdx;
-            req.b    = static_cast<uint32_t>(std::min<int>(W - 1, 8));
-            broker.sendCtrl(req);
-            RcCtrlMsg grant = broker.recvBarGrant();
-            auto helpers = unpackBarHelperRanks(grant);
-            for (int h : helpers) barTeam.push_back(h);
+            const int availPeers = dedicatedCoord ? std::max(0, W - 2) : (W - 1);
+            if (availPeers >= 1) {
+                RcCtrlMsg req{};
+                req.type = kCtrlReqBarHelpers;
+                req.a    = ancIdx;
+                req.b    = static_cast<uint32_t>(std::min<int>(availPeers, static_cast<int>(maxBarHelpers)));
+                broker.sendCtrl(req);
+                auto helpers = broker.recvBarGrantTeam();
+                for (int h : helpers) barTeam.push_back(h);
+            }
         }
 
         const bool useDistBar   = (barTeam.size() >= 2u);
@@ -3065,15 +3368,24 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                std::to_string(mpi.num_nodes()) + " nodes): r0 phys=" + std::to_string(topo.numPhys) +
                "C, lastzT=" + std::to_string(topo.numSmt) + "T, companions=" +
                std::to_string(alignEngine.numSubWorkers()) + " across " +
-               std::to_string(alignEngine.numNumaGroups()) + " NUMA group(s), localTmp=" +
-               rankLocalTmp.string() + (rankTmpIsLocal ? " (node-local)" : " (shared)"));
+               std::to_string(alignEngine.numNumaGroups()) + " NUMA group(s), nodeMem=" +
+               std::to_string(nodeMemGiB) + "GiB, dedicatedCoord=" + (dedicatedCoord ? "1" : "0") +
+               ", brokerCpu=" + std::to_string(topo.brokerCpu) +
+               ", maxBarHelpers=" + std::to_string(maxBarHelpers) +
+               ", localTmp=" + rankLocalTmp.string() + (rankTmpIsLocal ? " (node-local)" : " (shared)"));
     }
 
-    /* 5. Launch Per-Rank Asynchronous `alignThread` and `consThread`! */
+    /* 5. Launch Per-Rank Asynchronous `alignThread` and `consThread` (skipped on Rank 0 when --dedicatedCoord)! */
     const double tDag0 = nowSec();
     std::atomic<int> threadsDone{0};
+    const bool runLocalWorkers = !(dedicatedCoord && R == 0);
 
-    std::thread alignThread([&]() {
+    std::thread alignThread;
+    std::thread consThread;
+    if (!runLocalWorkers) {
+        broker.markLocalWorkersDone();
+    } else {
+        alignThread = std::thread([&]() {
         try {
             pinCurrentThreadCpus(topo.smtCpus);
             uint32_t warmTgtEv = kNoEventId;
@@ -3410,7 +3722,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         }
     });
 
-    std::thread consThread([&]() {
+    consThread = std::thread([&]() {
         try {
             pinCurrentThreadCpus(topo.physCpus);
             bool consPullOutstanding = false;
@@ -3547,6 +3859,16 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             broker.markLocalWorkersDone();
         }
     });
+    } /* if (runLocalWorkers) */
+
+    /* Phase 1.1: Pin Rank 0 MpiCommBroker main thread to its dedicated physical core when reserved! */
+    if (R == 0) {
+        if (topo.brokerCpu >= 0) {
+            pinCurrentThreadCpus({topo.brokerCpu});
+        } else if (dedicatedCoord && !topo.physCpus.empty()) {
+            pinCurrentThreadCpus({topo.physCpus[0]});
+        }
+    }
 
     /* Main thread pumps MPI_THREAD_FUNNELED control & Dist-BAR broker until all work completes! */
     broker.runMainThreadLoop();
@@ -3670,8 +3992,10 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             << stats.totalWallSeconds << "s (L1=" << cs.level1AncestorsRun
             << ", L2=" << cs.level2AncestorsRun << ", microBatches=" << cs.totalMicroBatches
             << ", warmTargetHits=" << cs.warmTargetHits << ", distBarGrants=" << cs.distBarGrants
+            << ", distBarHelpers=" << cs.distBarHelperTotal
             << ", resumedAnc=" << cs.resumedAncestors << ", ctrlMsgs=" << cs.ctrlMessagesHandled
-            << ", gcEvents=" << cs.gcEventsReclaimed << ")";
+            << ", gcEvents=" << cs.gcEventsReclaimed << ", remoteGcMsgs=" << cs.remoteGcMsgsSent
+            << ", nodeConsThrottles=" << cs.nodeConsThrottles << ")";
         logMsg(oss.str());
     }
     return stats;
