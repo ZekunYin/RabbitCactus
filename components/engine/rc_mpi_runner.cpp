@@ -23,6 +23,9 @@
 #include <iostream>
 #include <list>
 #include <map>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <omp.h>
@@ -55,6 +58,27 @@ constexpr int    kTagBarBlobBody     = 611;
 static double nowSec() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+static inline void rcReleaseHeapToOs() noexcept {
+#if defined(__GLIBC__)
+    (void)::malloc_trim(0);
+#endif
+}
+
+struct ScopedDirCleanup {
+    fs::path dir;
+    bool     active = false;
+    ScopedDirCleanup() = default;
+    ScopedDirCleanup(fs::path p, bool en) : dir(std::move(p)), active(en) {}
+    ~ScopedDirCleanup() {
+        if (active && !dir.empty()) {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    }
+    ScopedDirCleanup(const ScopedDirCleanup &) = delete;
+    ScopedDirCleanup &operator=(const ScopedDirCleanup &) = delete;
+};
 
 static std::string base64Encode(const std::string &in) {
     static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -166,7 +190,7 @@ static void publishFileAtomic(const fs::path &srcPath, const fs::path &dstPath, 
         if (!ifs) throw std::runtime_error("publishFileAtomic cannot open src: " + srcPath.string());
         std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
         if (!ofs) throw std::runtime_error("publishFileAtomic cannot open tmp: " + tmpPath.string());
-        std::vector<char> buf(4u << 20);
+        std::vector<char> buf(8u << 20);
         while (ifs) {
             ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
             std::streamsize g = ifs.gcount();
@@ -334,7 +358,7 @@ static uint32_t countFastaChunksBuf(const char *buf, size_t len, int64_t chunkSi
     return std::max<uint32_t>(1u, nChunks);
 }
 
-/* Exact physical core + SMT sibling + NUMA socket discovery (matches v9 rc_dag_scheduler.cpp!) */
+/* Exact physical core + SMT sibling + NUMA socket discovery (strict per-NUMA sub-worker isolation!) */
 struct MpiRankCpuTopology {
     std::vector<int> physCpus;         /* 1 logical CPU per assigned physical core */
     std::vector<int> hwSmtCpus;        /* All hardware logical CPUs (physical + SMT siblings) of assigned cores */
@@ -342,9 +366,10 @@ struct MpiRankCpuTopology {
     int              numPhys       = 1;
     int              numSmt        = 1;
     int              nodePhysCores = 1; /* Physical cores available on this node (capped by --maxCores) */
-    /* Disjoint sub-worker groups inside this rank (e.g., dualSub=2 half-socket on p3,
-     * or K NUMA/CCD groups on 192C/256C Zen 4/5 nodes!) */
-    std::vector<std::vector<int>> subSmtCpus;
+    /* Disjoint sub-worker groups strictly within NUMA boundaries (zero cross-UPI TargetIndex lookups!) */
+    std::vector<std::vector<int>> subSmtCpus;       /* Active CPUs for sub-worker s */
+    std::vector<int>              subNumaGroup;     /* Dense NUMA group index [0..numaGroupSmtCpus.size()-1] */
+    std::vector<std::vector<int>> numaGroupSmtCpus; /* Full active CPUs of each NUMA group */
 };
 
 static bool isSmtOptInMpi(const char *specificEnv) {
@@ -450,20 +475,24 @@ static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalS
                                    ? std::min<int>(nodeCoresArg, static_cast<int>(totalNodePhys))
                                    : static_cast<int>(totalNodePhys);
 
-    /* Assign physical cores to this rank cleanly along NUMA boundaries! */
-    std::vector<std::pair<int, std::vector<int>>> myCores;
+    /* Assign physical cores to this rank cleanly along NUMA boundaries, preserving each core's NUMA node! */
+    struct AssignedCore {
+        int              numaId = 0;
+        std::vector<int> siblings;
+    };
+    std::vector<AssignedCore> myCores;
     if (nodeLocalSize <= 1) {
-        /* Single rank owns the whole node (e.g. 192C/256C Zen 4/5 node, or np=1) */
+        /* Single rank owns the whole node (e.g. nc-e 2x24C, p3 2x36C, or 192C/256C Zen 4/5) */
         int rem = effNodePhysCap;
         for (const auto &ng : numaGroups) {
             for (const auto &pr : ng.cores) {
                 if (rem-- <= 0) break;
-                myCores.push_back(pr);
+                myCores.push_back(AssignedCore{ng.nodeId, pr.second});
             }
             if (rem <= 0) break;
         }
     } else if (numaGroups.size() >= static_cast<size_t>(nodeLocalSize)) {
-        /* 1+ dedicated NUMA sockets per rank (e.g., p3 np=2 -> Rank 0 = NUMA 0 [36C/72T], Rank 1 = NUMA 1 [36C/72T]!) */
+        /* 1+ dedicated NUMA sockets per rank (e.g., p3 np=2 -> Rank 0 = NUMA 0 [36C], Rank 1 = NUMA 1 [36C]) */
         const size_t nNuma = numaGroups.size();
         const size_t b = (nNuma * static_cast<size_t>(nodeLocalRank)) / static_cast<size_t>(nodeLocalSize);
         const size_t e = (nNuma * static_cast<size_t>(nodeLocalRank + 1)) / static_cast<size_t>(nodeLocalSize);
@@ -473,17 +502,17 @@ static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalS
         for (size_t ni = b; ni < e && rem > 0; ++ni) {
             for (const auto &pr : numaGroups[ni].cores) {
                 if (rem-- <= 0) break;
-                myCores.push_back(pr);
+                myCores.push_back(AssignedCore{numaGroups[ni].nodeId, pr.second});
             }
         }
     } else {
         /* More ranks than NUMA nodes on this machine (e.g., np=4 on 1-2 socket box): slice physical cores evenly */
-        std::vector<std::pair<int, std::vector<int>>> flat;
+        std::vector<AssignedCore> flat;
         flat.reserve(static_cast<size_t>(effNodePhysCap));
         for (const auto &ng : numaGroups) {
             for (const auto &pr : ng.cores) {
                 if (static_cast<int>(flat.size()) >= effNodePhysCap) break;
-                flat.push_back(pr);
+                flat.push_back(AssignedCore{ng.nodeId, pr.second});
             }
         }
         const size_t b = (flat.size() * static_cast<size_t>(nodeLocalRank)) / static_cast<size_t>(nodeLocalSize);
@@ -494,46 +523,133 @@ static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalS
 
     const bool useSmt = isSmtOptInMpi("RC_LASTZ_SMT");
 
-    for (const auto &pr : myCores) {
-        topo.physCpus.push_back(pr.second[0]);
-        for (int lc : pr.second) topo.hwSmtCpus.push_back(lc);
+    std::map<int, std::vector<AssignedCore>> byNuma;
+    for (const auto &ac : myCores) {
+        topo.physCpus.push_back(ac.siblings[0]);
+        for (int lc : ac.siblings) topo.hwSmtCpus.push_back(lc);
         if (useSmt) {
-            for (int lc : pr.second) topo.smtCpus.push_back(lc);
+            for (int lc : ac.siblings) topo.smtCpus.push_back(lc);
         } else {
-            topo.smtCpus.push_back(pr.second[0]);
+            topo.smtCpus.push_back(ac.siblings[0]);
         }
+        byNuma[ac.numaId].push_back(ac);
     }
     topo.numPhys       = std::max<int>(1, static_cast<int>(topo.physCpus.size()));
     topo.numSmt        = std::max<int>(1, static_cast<int>(topo.smtCpus.size()));
     topo.nodePhysCores = std::max<int>(1, effNodePhysCap);
 
-    /* Decide internal LASTZ companion sub-worker count (`dualSub`):
-     *  - p3 np=2 (36C/72T per rank) -> 2 half-socket SMT companions (2 x 36T, matches v9 100%!)
-     *  - 192C/256C single-rank node -> 4..8 NUMA/CCX companions (32C each, breaks 64T cap!)
-     *  - B10K 1000..10000 ranks (< 24C per rank) -> 1 in-process slot (zero extra PIDs!) */
-    int nSub = 1;
+    /*
+     * Decide internal LASTZ companion sub-worker layout STRICTLY WITHIN NUMA BOUNDARIES (Phase 0.1):
+     *  - nc-e 1 rank/node (2 NUMA x 24C): 2 NUMA-local companions (1 per Socket, ZERO cross-UPI TargetIndex!)
+     *  - p3 2 ranks/node (1 NUMA x 36C): 2 half-socket companions sharing local NUMA 0 TargetIndex!
+     *  - p3 1 rank/node (2 NUMA x 36C): 4 companions (2 per Socket, each Socket shares its own local TargetIndex!)
+     *  - 192C/256C EPYC multi-NPS node: 1..2 companions per NUMA domain (up to 8 total), never crossing NUMA!
+     *  - B10K 1000..10000 ranks (< 24C, 1 NUMA): 1 in-process slot (zero extra PIDs!)
+     */
     const char *subEnv = std::getenv("RC_MPI_SUB_WORKERS");
-    if (subEnv && subEnv[0] != '\0') {
-        nSub = std::clamp(std::atoi(subEnv), 1, 8);
-    } else if (topo.numPhys >= 64) {
-        nSub = std::clamp(topo.numPhys / 32, 2, 8);
-    } else if (topo.numPhys >= 24) {
-        nSub = 2; /* Dual half-socket SMT companions (exact v9 dualSub=2!) */
-    }
-    if (nSub > topo.numPhys / 2) nSub = 1;
+    const bool hasSubOverride = (subEnv && subEnv[0] != '\0');
+    const int  reqSubOverride = hasSubOverride ? std::clamp(std::atoi(subEnv), 1, 8) : 0;
 
-    if (nSub >= 2) {
-        topo.subSmtCpus.resize(static_cast<size_t>(nSub));
-        for (int s = 0; s < nSub; ++s) {
-            const size_t b = (myCores.size() * static_cast<size_t>(s)) / static_cast<size_t>(nSub);
-            const size_t e = (myCores.size() * static_cast<size_t>(s + 1)) / static_cast<size_t>(nSub);
-            for (size_t i = b; i < e; ++i) {
-                if (useSmt) {
-                    for (int lc : myCores[i].second) topo.subSmtCpus[static_cast<size_t>(s)].push_back(lc);
-                } else {
-                    topo.subSmtCpus[static_cast<size_t>(s)].push_back(myCores[i].second[0]);
+    std::vector<std::vector<AssignedCore>> numaLists;
+    numaLists.reserve(byNuma.size());
+    for (auto &kv : byNuma) {
+        if (!kv.second.empty()) numaLists.push_back(std::move(kv.second));
+    }
+    const size_t nNumaOwn = numaLists.size();
+
+    std::vector<int> perNumaSplits(nNumaOwn, 1);
+    bool enableCompanions = false;
+    if (hasSubOverride) {
+        if (reqSubOverride >= 2 && topo.numPhys >= 4) {
+            enableCompanions = true;
+            if (nNumaOwn == 1u) {
+                perNumaSplits[0] = std::min(reqSubOverride, std::max(1, topo.numPhys / 2));
+            } else {
+                int total = static_cast<int>(nNumaOwn);
+                /* Start with 1 per NUMA (or cap to reqSubOverride if fewer) and split largest NUMAs up to reqSubOverride */
+                while (total < reqSubOverride) {
+                    size_t bestIdx = 0;
+                    double bestScore = 0.0;
+                    for (size_t g = 0; g < nNumaOwn; ++g) {
+                        const int cPerSub = static_cast<int>(numaLists[g].size()) / (perNumaSplits[g] + 1);
+                        if (cPerSub >= 2 && static_cast<double>(numaLists[g].size()) / perNumaSplits[g] > bestScore) {
+                            bestScore = static_cast<double>(numaLists[g].size()) / perNumaSplits[g];
+                            bestIdx = g;
+                        }
+                    }
+                    if (bestScore <= 0.0) break;
+                    ++perNumaSplits[bestIdx];
+                    ++total;
                 }
             }
+        }
+    } else if (nNumaOwn >= 2u && topo.numPhys >= 4) {
+        enableCompanions = true;
+        int total = 0;
+        for (size_t g = 0; g < nNumaOwn; ++g) {
+            const int nc = static_cast<int>(numaLists[g].size());
+            int sp = (nc >= 36) ? std::clamp(nc / 18, 2, 4) : 1;
+            perNumaSplits[g] = sp;
+            total += sp;
+        }
+        /* Clamp total companions to <= 8 while keeping >= 1 per NUMA domain */
+        while (total > 8) {
+            size_t shrinkIdx = nNumaOwn;
+            int maxSp = 1;
+            for (size_t g = 0; g < nNumaOwn; ++g) {
+                if (perNumaSplits[g] > maxSp) {
+                    maxSp = perNumaSplits[g];
+                    shrinkIdx = g;
+                }
+            }
+            if (shrinkIdx >= nNumaOwn) break;
+            --perNumaSplits[shrinkIdx];
+            --total;
+        }
+    } else if (nNumaOwn == 1u && topo.numPhys >= 24) {
+        enableCompanions = true;
+        perNumaSplits[0] = (topo.numPhys >= 64) ? std::clamp(topo.numPhys / 32, 2, 8) : 2;
+        if (perNumaSplits[0] > topo.numPhys / 2) perNumaSplits[0] = 1;
+        if (perNumaSplits[0] < 2) enableCompanions = false;
+    }
+
+    if (enableCompanions) {
+        for (size_t g = 0; g < nNumaOwn; ++g) {
+            const auto &ncores = numaLists[g];
+            std::vector<int> fullG;
+            fullG.reserve(useSmt ? ncores.size() * 2u : ncores.size());
+            for (const auto &ac : ncores) {
+                if (useSmt) {
+                    for (int lc : ac.siblings) fullG.push_back(lc);
+                } else {
+                    fullG.push_back(ac.siblings[0]);
+                }
+            }
+            const int grpIdx = static_cast<int>(topo.numaGroupSmtCpus.size());
+            topo.numaGroupSmtCpus.push_back(std::move(fullG));
+
+            const int sp = std::max(1, perNumaSplits[g]);
+            for (int s = 0; s < sp; ++s) {
+                const size_t b = (ncores.size() * static_cast<size_t>(s)) / static_cast<size_t>(sp);
+                const size_t e = (ncores.size() * static_cast<size_t>(s + 1)) / static_cast<size_t>(sp);
+                if (e <= b) continue;
+                std::vector<int> subC;
+                subC.reserve(useSmt ? (e - b) * 2u : (e - b));
+                for (size_t i = b; i < e; ++i) {
+                    if (useSmt) {
+                        for (int lc : ncores[i].siblings) subC.push_back(lc);
+                    } else {
+                        subC.push_back(ncores[i].siblings[0]);
+                    }
+                }
+                topo.subSmtCpus.push_back(std::move(subC));
+                topo.subNumaGroup.push_back(grpIdx);
+            }
+        }
+        if (topo.subSmtCpus.size() < 2u) {
+            topo.subSmtCpus.clear();
+            topo.subNumaGroup.clear();
+            topo.numaGroupSmtCpus.clear();
         }
     }
     return topo;
@@ -753,11 +869,15 @@ private:
 };
 
 /*
- * Per-Rank Local LASTZ Alignment Engine:
- * - On large ranks (>= 24 physical cores, e.g., p3 np=2 36C/72T or 192C/256C Zen 4/5):
- *   Uses Pre-MPI Zygote persistent companions (`dualSub = 2..8`) with shared POSIX TargetIndex
- *   and 2 MiB THP arena (exact same speed as v9 single-node, zero fork() after MPI_Init!).
- * - On smaller ranks (< 24 physical cores, e.g., B10K 1,000-10,000 ranks):
+ * Per-Rank Local LASTZ Alignment Engine (Phase 0.1 NUMA-isolated TargetIndex):
+ * - On multi-core / multi-NUMA ranks (e.g., nc-e 2x24C, p3 36C/72C, or 192C/256C Zen 4/5):
+ *   Uses Pre-MPI Zygote persistent companions grouped strictly by NUMA domain:
+ *     * Each NUMA domain builds its OWN local TargetIndex concurrently (ZERO cross-UPI lookups!).
+ *     * Within a NUMA domain with >= 2 half-socket companions, only the NUMA leader publishes into
+ *       a NUMA-local unlinked /dev/shm TargetIndex and same-NUMA siblings attach in 0.000s.
+ *     * Within a NUMA domain with 1 companion (e.g., nc-e 2x24C), it builds directly into private
+ *       local 2 MiB THP DRAM (zero /dev/shm TargetIndex footprint, zero cross-UPI traffic!).
+ * - On smaller ranks (< 24 physical cores, 1 NUMA, e.g., B10K 1,000-10,000 ranks):
  *   Runs `librc_lastz` directly in-process with zero companion PID overhead!
  */
 class RankAlignEngine {
@@ -765,41 +885,81 @@ public:
     RankAlignEngine(const MpiRankCpuTopology &topo, int alignMode)
         : topo_(topo), alignMode_(alignMode) {
         rc_bpaf_block_init(&inProcBpaf_);
-        const bool wantCompanions = (topo_.subSmtCpus.size() >= 2u && ZygoteClient::isActive());
+        const size_t nSub    = topo_.subSmtCpus.size();
+        const size_t nGroups = topo_.numaGroupSmtCpus.size();
+        const bool wantCompanions = (nSub >= 2u && nGroups >= 1u &&
+                                     topo_.subNumaGroup.size() == nSub && ZygoteClient::isActive());
         if (wantCompanions) {
             constexpr size_t kIoCap  = 64ULL << 20;   /* 64 MiB per companion IO shm */
-            constexpr size_t kIdxCap = 1664ULL << 20; /* 1.625 GiB shared TargetIndex arena (matches v9) */
+            constexpr size_t kIdxCap = 1664ULL << 20; /* 1.625 GiB per shared-NUMA TargetIndex arena */
+
+            numaMembers_.assign(nGroups, {});
+            for (size_t s = 0; s < nSub; ++s) {
+                const size_t g = static_cast<size_t>(topo_.subNumaGroup[s]);
+                if (g < nGroups) numaMembers_[g].push_back(s);
+            }
+            size_t sharedGroups = 0;
+            for (size_t g = 0; g < nGroups; ++g) {
+                if (numaMembers_[g].size() >= 2u) ++sharedGroups;
+            }
+
             struct statvfs sv{};
             size_t shmFree = 0;
             if (::statvfs("/dev/shm", &sv) == 0) {
                 shmFree = static_cast<size_t>(sv.f_bavail) * static_cast<size_t>(sv.f_frsize);
             }
-            const size_t nSub = topo_.subSmtCpus.size();
-            const size_t needShm = kIdxCap + nSub * kIoCap + (2ULL << 30);
+            const size_t needShm = sharedGroups * kIdxCap + nSub * kIoCap + (2ULL << 30);
             if (shmFree >= needShm) {
-                idxShmFd_ = createUnlinkedShmFd(kIdxCap, "mpi_idx");
-                if (idxShmFd_ >= 0) {
-                    const bool needPrivThp = !isKernelShmemThpEnabled();
+                numaIdxFds_.assign(nGroups, -1);
+                bool fdsOk = true;
+                for (size_t g = 0; g < nGroups; ++g) {
+                    if (numaMembers_[g].size() >= 2u) {
+                        std::string tag = "mpi_idx_n" + std::to_string(g);
+                        numaIdxFds_[g] = createUnlinkedShmFd(kIdxCap, tag.c_str());
+                        if (numaIdxFds_[g] < 0) { fdsOk = false; break; }
+                    }
+                }
+                if (fdsOk) {
+                    const bool kernelShmemThp = isKernelShmemThpEnabled();
                     companions_.resize(nSub);
                     bool allOk = true;
                     for (size_t s = 0; s < nSub; ++s) {
+                        const size_t g = static_cast<size_t>(topo_.subNumaGroup[s]);
+                        const bool isLeader = (!numaMembers_[g].empty() && numaMembers_[g][0] == s);
+                        const bool groupShared = (numaMembers_[g].size() >= 2u);
+                        const int  idxFd  = groupShared ? numaIdxFds_[g] : -1;
+                        const size_t idxC = groupShared ? kIdxCap : 0u;
+                        /* Every NUMA leader pre-touches a NUMA-local 2 MiB THP arena (for private or non-THP shmem)! */
+                        const bool needPrivThp = isLeader && (!groupShared || !kernelShmemThp);
+
                         companions_[s] = std::make_unique<ZygoteLastzCompanion>();
-                        if (!companions_[s]->start(kIoCap, idxShmFd_, kIdxCap,
-                                                   (s == 0) ? needPrivThp : false,
-                                                   topo_.smtCpus, topo_.subSmtCpus[s])) {
+                        if (!companions_[s]->start(kIoCap, idxFd, idxC, needPrivThp,
+                                                   topo_.numaGroupSmtCpus[g], topo_.subSmtCpus[s])) {
                             allOk = false;
                             break;
                         }
                     }
                     if (allOk) {
+                        subReady_.assign(nSub, false);
                         useCompanions_ = true;
                     } else {
                         for (auto &c : companions_) if (c) c->shutdown();
                         companions_.clear();
-                        ::close(idxShmFd_);
-                        idxShmFd_ = -1;
+                        for (int &fd : numaIdxFds_) {
+                            if (fd >= 0) { ::close(fd); fd = -1; }
+                        }
+                        numaIdxFds_.clear();
+                        numaMembers_.clear();
                     }
+                } else {
+                    for (int &fd : numaIdxFds_) {
+                        if (fd >= 0) { ::close(fd); fd = -1; }
+                    }
+                    numaIdxFds_.clear();
+                    numaMembers_.clear();
                 }
+            } else {
+                numaMembers_.clear();
             }
         }
     }
@@ -807,13 +967,17 @@ public:
     ~RankAlignEngine() {
         for (auto &c : companions_) if (c) c->shutdown();
         companions_.clear();
-        if (idxShmFd_ >= 0) { ::close(idxShmFd_); idxShmFd_ = -1; }
+        for (int &fd : numaIdxFds_) {
+            if (fd >= 0) { ::close(fd); fd = -1; }
+        }
+        numaIdxFds_.clear();
         if (inProcIdx_) { rc_lastz_target_index_destroy(inProcIdx_); inProcIdx_ = nullptr; }
         rc_bpaf_block_free(&inProcBpaf_);
     }
 
     bool usingCompanions() const noexcept { return useCompanions_; }
     size_t numSubWorkers() const noexcept { return useCompanions_ ? companions_.size() : 1u; }
+    size_t numNumaGroups() const noexcept { return useCompanions_ ? numaMembers_.size() : 1u; }
 
     /* Pause hook so local BAR gets 100% of this rank's cores cleanly between chunk queries! */
     void setBarPause(bool paused) {
@@ -866,53 +1030,103 @@ public:
         };
 
         if (useCompanions_) {
-            const size_t nSub   = companions_.size();
-            const bool   usePar = (qCount >= 2u && nSub >= 2u);
+            const size_t nSub    = companions_.size();
+            const size_t nGroups = numaMembers_.size();
+            const bool   usePar  = (qCount >= 2u && nSub >= 2u);
             const size_t activeSubs = usePar ? std::min<size_t>(nSub, qCount) : 1u;
 
-            /* 1. Ensure TargetIndex is built (sub[0] publishes once, sub[1..k-1] attach readonly in 0.000s!) */
-            if (targetKey != cachedTargetKey_ || (usePar && !companionsAttached_)) {
-                waitIfBarPaused();
-                const int buildT = usePar
-                                       ? std::max(1, static_cast<int>(topo_.subSmtCpus[0].size()))
-                                       : std::max(1, topo_.numSmt);
-                const int pubMode = (nSub >= 2u) ? RC_LASTZ_EXT_SHM_PUBLISH : RC_LASTZ_EXT_SHM_OFF;
-                int rc0 = companions_[0]->setTarget(
-                    targetKey, fullLzArgs, targetChunkFa.data(), targetChunkFa.size(),
-                    buildT, pubMode, usePar ? 1 : 0);
-                if (rc0 != 0) {
-                    doneOneLastz();
-                    throw std::runtime_error("Zygote companion[0] setTarget failed on " + targetKey);
-                }
-                companionsAttached_ = false;
-                if (usePar) {
-                    for (size_t s = 1; s < activeSubs; ++s) {
-                        const int attT = std::max(1, static_cast<int>(topo_.subSmtCpus[s].size()));
-                        int rcs = companions_[s]->setTarget(
-                            targetKey, fullLzArgs, targetChunkFa.data(), targetChunkFa.size(),
-                            attT, RC_LASTZ_EXT_SHM_ATTACH, 1);
-                        if (rcs != 0) {
-                            doneOneLastz();
-                            throw std::runtime_error("Zygote companion attach failed on " + targetKey);
-                        }
-                    }
-                    companionsAttached_ = true;
-                }
+            if (targetKey != cachedTargetKey_) {
+                std::fill(subReady_.begin(), subReady_.end(), false);
                 cachedTargetKey_ = targetKey;
-                doneOneLastz();
             }
 
-            /* 2. Run query chunks dynamically across active half-socket/NUMA companions! */
+            /* 1. Prepare NUMA-local TargetIndex in parallel across all active NUMA groups (ZERO cross-UPI!) */
+            std::vector<size_t> groupsToBuild;
+            for (size_t g = 0; g < nGroups; ++g) {
+                bool needGroup = false;
+                for (size_t s : numaMembers_[g]) {
+                    if (s < activeSubs && !subReady_[s]) { needGroup = true; break; }
+                }
+                if (needGroup) groupsToBuild.push_back(g);
+            }
+
+            if (!groupsToBuild.empty()) {
+                waitIfBarPaused();
+                std::mutex bErrMtx;
+                std::string bFirstErr;
+
+                auto prepGroup = [&](size_t g) {
+                    const auto &mems = numaMembers_[g];
+                    if (mems.empty()) return;
+                    const size_t leader = mems[0];
+                    const bool groupShared = (mems.size() >= 2u);
+                    if (!subReady_[leader]) {
+                        const int buildT = std::max(1, static_cast<int>(topo_.numaGroupSmtCpus[g].size()));
+                        const int pubMode = groupShared ? RC_LASTZ_EXT_SHM_PUBLISH : RC_LASTZ_EXT_SHM_OFF;
+                        int rcL = companions_[leader]->setTarget(
+                            targetKey, fullLzArgs, targetChunkFa.data(), targetChunkFa.size(),
+                            buildT, pubMode, /*affinityMode=full local NUMA*/ 0);
+                        if (rcL != 0) {
+                            std::lock_guard<std::mutex> elk(bErrMtx);
+                            if (bFirstErr.empty()) {
+                                bFirstErr = "Zygote NUMA[" + std::to_string(g) + "] leader setTarget failed on " + targetKey;
+                            }
+                            return;
+                        }
+                        subReady_[leader] = true;
+                    }
+                    if (groupShared) {
+                        for (size_t k = 1; k < mems.size(); ++k) {
+                            const size_t s = mems[k];
+                            if (s >= activeSubs || subReady_[s]) continue;
+                            const int attT = std::max(1, static_cast<int>(topo_.subSmtCpus[s].size()));
+                            int rcs = companions_[s]->setTarget(
+                                targetKey, fullLzArgs, targetChunkFa.data(), targetChunkFa.size(),
+                                attT, RC_LASTZ_EXT_SHM_ATTACH, 1);
+                            if (rcs != 0) {
+                                std::lock_guard<std::mutex> elk(bErrMtx);
+                                if (bFirstErr.empty()) {
+                                    bFirstErr = "Zygote NUMA[" + std::to_string(g) + "] attach failed on " + targetKey;
+                                }
+                                return;
+                            }
+                            subReady_[s] = true;
+                        }
+                    }
+                };
+
+                if (groupsToBuild.size() == 1u) {
+                    prepGroup(groupsToBuild[0]);
+                } else {
+                    std::vector<std::thread> bThreads;
+                    bThreads.reserve(groupsToBuild.size() - 1u);
+                    for (size_t i = 1; i < groupsToBuild.size(); ++i) {
+                        bThreads.emplace_back(prepGroup, groupsToBuild[i]);
+                    }
+                    prepGroup(groupsToBuild[0]);
+                    for (auto &th : bThreads) th.join();
+                }
+                doneOneLastz();
+                if (!bFirstErr.empty()) {
+                    std::fill(subReady_.begin(), subReady_.end(), false);
+                    cachedTargetKey_.clear();
+                    throw std::runtime_error(bFirstErr);
+                }
+            }
+
+            /* 2. Run query chunks dynamically across active NUMA-local companions! */
             std::atomic<uint32_t> nextIdx{0u};
             std::mutex errMtx;
             std::string firstErr;
 
             auto runSub = [&](size_t subIdx) {
-                const int lzT = usePar
-                                    ? std::max(1, static_cast<int>(topo_.subSmtCpus[subIdx].size()))
-                                    : std::max(1, topo_.numSmt);
+                const size_t g = static_cast<size_t>(topo_.subNumaGroup[subIdx]);
+                const bool useFullNuma = (!usePar);
+                const int lzT = useFullNuma
+                                    ? std::max(1, static_cast<int>(topo_.numaGroupSmtCpus[g].size()))
+                                    : std::max(1, static_cast<int>(topo_.subSmtCpus[subIdx].size()));
                 const int pfT = std::max(1, std::min(18, lzT));
-                const int affMode = usePar ? 1 : 0;
+                const int affMode = useFullNuma ? 0 : 1;
                 std::vector<uint8_t> dynBuf;
 
                 for (;;) {
@@ -1031,10 +1245,11 @@ public:
 
 private:
     MpiRankCpuTopology topo_;
-    int                alignMode_          = RC_PAFFY_NO_ALIGN;
-    bool               useCompanions_      = false;
-    bool               companionsAttached_ = false;
-    int                idxShmFd_           = -1;
+    int                alignMode_     = RC_PAFFY_NO_ALIGN;
+    bool               useCompanions_ = false;
+    std::vector<int>   numaIdxFds_;
+    std::vector<std::vector<size_t>> numaMembers_;
+    std::vector<bool>  subReady_;
     std::string        cachedTargetKey_;
     std::vector<std::unique_ptr<ZygoteLastzCompanion>> companions_;
 
@@ -2218,8 +2433,47 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
     }
     mpi.bcast_string(0, sharedRootStr);
     const fs::path sharedWorkRoot(sharedRootStr);
-    const fs::path rankLocalTmp = sharedWorkRoot / "tmp" / ("r" + std::to_string(R));
-    fs::create_directories(rankLocalTmp);
+
+    /*
+     * Phase 0.2: Auto-select node-local `/dev/shm` for rank-private scratch (`rankLocalTmp`) so
+     * heavy `consolidated` PAF/c2h/ref writes run at RAM speed (~10-20s vs 110-190s on Lustre)
+     * and never create MDS storms across 1,000 nodes; only final artifacts are atomically published
+     * to `sharedWorkRoot`. RAII guard guarantees zero `/dev/shm/rc_*` residue even on error.
+     */
+    auto selectRankLocalTmp = [&]() -> std::pair<fs::path, bool> {
+        const std::string tag = "rc_mpi_tmp_" + std::to_string(static_cast<unsigned long>(::getuid())) +
+                                "_" + std::to_string(static_cast<unsigned long>(::getpid())) +
+                                "_r" + std::to_string(R);
+        if (const char *envTmp = std::getenv("RC_MPI_LOCAL_TMP"); envTmp && envTmp[0] != '\0') {
+            std::error_code ec;
+            fs::path p = fs::path(envTmp) / tag;
+            fs::create_directories(p, ec);
+            if (!ec) return {p, true};
+        }
+        struct statvfs sv{};
+        if (::statvfs("/dev/shm", &sv) == 0) {
+            const uint64_t shmFree = static_cast<uint64_t>(sv.f_bavail) * static_cast<uint64_t>(sv.f_frsize);
+            const uint64_t perRankFree = shmFree / static_cast<uint64_t>(std::max(1, nodeLocalSize));
+            if (perRankFree >= (8ULL << 30)) {
+                std::error_code ec;
+                fs::path p = fs::path("/dev/shm") / tag;
+                fs::create_directories(p, ec);
+                if (!ec) return {p, true};
+            }
+        }
+        if (const char *sysTmp = std::getenv("TMPDIR"); sysTmp && sysTmp[0] != '\0') {
+            std::error_code ec;
+            fs::path p = fs::path(sysTmp) / tag;
+            fs::create_directories(p, ec);
+            if (!ec) return {p, true};
+        }
+        fs::path fallback = sharedWorkRoot / "tmp" / ("r" + std::to_string(R));
+        fs::create_directories(fallback);
+        return {fallback, false};
+    };
+
+    auto [rankLocalTmp, rankTmpIsLocal] = selectRankLocalTmp();
+    ScopedDirCleanup localTmpGuard(rankLocalTmp, true);
     mpi.barrier();
 
     /* Deterministic 256-bucket path helpers (O(1) MDS directory sizes even at 10,000 genomes!) */
@@ -2799,11 +3053,21 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         std::error_code ec;
         fs::remove_all(ancDir, ec);
         fs::remove_all(pafAncDirOf(sp.eventName), ec);
+        rcReleaseHeapToOs();
 
         logMsg("Consolidated " + sp.eventName + " (" + (isLevel1 ? "L1" : "L2") +
                (useDistBar ? (", distBAR=" + std::to_string(barTeam.size())) : "") +
                ") in " + std::to_string(static_cast<int>(nowSec() - tC0)) + "s");
     };
+
+    if (R == 0) {
+        logMsg("[rabbit-cactus-mpi v10-B10K] Init " + std::to_string(W) + " ranks (" +
+               std::to_string(mpi.num_nodes()) + " nodes): r0 phys=" + std::to_string(topo.numPhys) +
+               "C, lastzT=" + std::to_string(topo.numSmt) + "T, companions=" +
+               std::to_string(alignEngine.numSubWorkers()) + " across " +
+               std::to_string(alignEngine.numNumaGroups()) + " NUMA group(s), localTmp=" +
+               rankLocalTmp.string() + (rankTmpIsLocal ? " (node-local)" : " (shared)"));
+    }
 
     /* 5. Launch Per-Rank Asynchronous `alignThread` and `consThread`! */
     const double tDag0 = nowSec();
@@ -2925,6 +3189,10 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                     for (auto &s : piecePafs) { batchCombined += s; s.clear(); }
 
                     writeZstdFileAtomic(pairBatchPafPath(sp.eventName, isIg, slotIdx, ogStage, orderIdx), batchCombined, R);
+                    batchCombined.clear();
+                    batchCombined.shrink_to_fit();
+                    piecePafs.clear();
+                    piecePafs.shrink_to_fit();
                     warmTgtEv = tgtEv;
                     warmChA   = chunkA;
 
@@ -2991,6 +3259,9 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                             genomeCache.evictPath(prevQPath);
                         }
                     }
+                    combined.clear();
+                    combined.shrink_to_fit();
+                    rcReleaseHeapToOs();
 
                     RcCtrlMsg dn{};
                     dn.type = kCtrlPairTrimDone;
@@ -3291,6 +3562,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
     }
 
     genomeCache.clear();
+    rcReleaseHeapToOs();
     stats.alignAndConsSeconds = nowSec() - tDag0;
     if (R == 0 && coord) {
         stats.totalAncestorsBuilt    = coord->stats().totalAncestorsDone;

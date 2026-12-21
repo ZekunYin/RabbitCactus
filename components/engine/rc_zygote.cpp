@@ -365,9 +365,10 @@ static void runZygoteLastzCompanionLoop(int sockFd,
                                          const std::vector<int> &halfCpus) {
     void  *privThpPtr = nullptr;
     size_t privThpCap = 0;
-    if (needPrivThp && idxShmCap > 0) {
+    if (needPrivThp) {
         constexpr size_t kHuge = 2ULL << 20;
-        const size_t alignedCap = (idxShmCap + kHuge - 1ULL) & ~(kHuge - 1ULL);
+        const size_t reqCap     = (idxShmCap > 0) ? idxShmCap : (1664ULL << 20);
+        const size_t alignedCap = (reqCap + kHuge - 1ULL) & ~(kHuge - 1ULL);
         privThpPtr = allocPreTouchedPrivateThpArena(alignedCap);
         if (privThpPtr != nullptr) {
             privThpCap = alignedCap;

@@ -24,7 +24,8 @@ B10kDagCoordinator::B10kDagCoordinator()
     : readyLocalAncHeap_(AncPriCmp(&ancs_)),
       readyPartialAncHeap_(AncPriCmp(&ancs_)),
       consHeap_(AncPriCmp(&ancs_)),
-      batchHeap_(BatchPriCmp(&batches_)) {}
+      batchHeap_(BatchPriCmp(&batches_)),
+      unclaimedTargetHeap_(BatchPriCmp(&batches_)) {}
 
 void B10kDagCoordinator::init(const ProgressivePlan &plan,
                               const std::vector<std::pair<std::string, uint64_t>> &orderedLeaves,
@@ -151,6 +152,9 @@ void B10kDagCoordinator::init(const ProgressivePlan &plan,
     readyPartialAncHeap_ = std::priority_queue<uint32_t, std::vector<uint32_t>, AncPriCmp>(AncPriCmp{&ancs_});
     consHeap_            = std::priority_queue<uint32_t, std::vector<uint32_t>, AncPriCmp>(AncPriCmp{&ancs_});
     batchHeap_           = std::priority_queue<uint32_t, std::vector<uint32_t>, BatchPriCmp>(BatchPriCmp{&batches_});
+    unclaimedTargetHeap_ = std::priority_queue<uint32_t, std::vector<uint32_t>, BatchPriCmp>(BatchPriCmp{&batches_});
+    warmBatches_.clear();
+    targetInFlightCount_.clear();
 
     /* Push leaves in ascending size order so leafQueue_.back() pops LARGEST leaf first (LPT) */
     leafQueue_.clear();
@@ -287,17 +291,19 @@ void B10kDagCoordinator::enqueuePairMicroBatches(uint32_t ancIdx,
     const auto &nd = ancs_[ancIdx];
     const uint32_t W = static_cast<uint32_t>(cfg_.worldSize);
 
-    /* Adaptive micro-batch sizing:
-     *  - Keeps TargetIndex hot across multiple QueryChunks AND caps Lustre file count per pair!
-     *  - Splits finer when W >> numChunksA (e.g. B10K top spine on 1,000-10,000 ranks) so all
-     *    idle ranks can steal chunks without tail imbalance! */
+    /* Adaptive micro-batch sizing (Phase 0/1.2 warm-TargetIndex stickiness + Lustre MDS protection):
+     *  - Factors in active L2 ancestor concurrency (`activeL2AncCount_`) so we only split a TargetChunk
+     *    finely when tree width truly narrows below W/2 (e.g., B10K top spine on 1,000 ranks).
+     *  - Keeps TargetIndex hot across 6-8 query chunks per batch when plenty of TargetChunks exist,
+     *    cutting cold TargetIndex rebuilds AND Lustre `.paf.zst` file counts dramatically! */
     uint32_t qPerBatch = 1u;
     if (numChunksB > 1u) {
-        const uint32_t desiredTotalBatches = std::max<uint32_t>(W * 4u, numChunksA * 2u);
+        const uint32_t effAncs = std::max<uint32_t>(1u, activeL2AncCount_);
+        const uint32_t effW    = std::max<uint32_t>(1u, (W + effAncs - 1u) / effAncs);
+        const uint32_t desiredTotalBatches = std::max<uint32_t>(effW * 3u, numChunksA);
         const uint32_t batchesPerA = std::max<uint32_t>(1u, (desiredTotalBatches + numChunksA - 1u) / numChunksA);
         qPerBatch = std::max<uint32_t>(1u, (numChunksB + batchesPerA - 1u) / batchesPerA);
-        /* Cap qPerBatch <= 6 so tail imbalance stays within a few seconds even on W=2! */
-        qPerBatch = std::min<uint32_t>(qPerBatch, 6u);
+        qPerBatch = std::min<uint32_t>(qPerBatch, 8u);
     }
 
     const uint32_t enc = encodePairSlot(isIngroup, slotIdx, ogStage);
@@ -305,6 +311,9 @@ void B10kDagCoordinator::enqueuePairMicroBatches(uint32_t ancIdx,
 
     for (uint32_t ia = 0; ia < numChunksA; ++ia) {
         const uint64_t tKey = targetChunkKey(tgtEvId, ia);
+        auto &wdq = warmBatches_[tKey];
+        const bool wasUnclaimed = wdq.empty() && (targetInFlightCount_[tKey] == 0u);
+        bool pushedHead = false;
         for (uint32_t ib = 0; ib < numChunksB; ib += qPerBatch) {
             const uint32_t qEnd = std::min<uint32_t>(numChunksB, ib + qPerBatch);
             const uint32_t bid  = static_cast<uint32_t>(batches_.size());
@@ -313,7 +322,11 @@ void B10kDagCoordinator::enqueuePairMicroBatches(uint32_t ancIdx,
                 tgtEvId, qryEvId, nd.distToRoot, nd.treeHeight, false, false
             });
             batchHeap_.push(bid);
-            warmBatches_[tKey].push_back(bid);
+            wdq.push_back(bid);
+            if (wasUnclaimed && !pushedHead) {
+                unclaimedTargetHeap_.push(bid);
+                pushedHead = true;
+            }
             ++pendingBatchCount_;
             ++stats_.totalMicroBatches;
         }
@@ -512,7 +525,11 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         }
     };
 
-    /* 4. Existing Level-2 LASTZ micro-batches (O(1) warm TargetIndex hit first, else critical-path!) */
+    /* 4. Existing Level-2 LASTZ micro-batches:
+     *    (a) O(1) warm TargetIndex hit first (sticky across same/adjacent wave ancestors!)
+     *    (b) Else claim a DISTINCT unclaimed (tgtEv, chunkA) so no two ranks collide rebuilding
+     *        the same 450 MiB TargetIndex!
+     *    (c) Else tail work-steal from batchHeap_ when all TargetChunks are already claimed! */
     pruneBatchHeap();
     if (!batchHeap_.empty()) {
         const uint32_t topDist = batches_[batchHeap_.top()].distToRoot;
@@ -523,7 +540,7 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
             if (itW != warmBatches_.end()) {
                 auto &dq = itW->second;
                 while (!dq.empty() && batches_[dq.front()].dispatched) dq.pop_front();
-                if (!dq.empty() && batches_[dq.front()].distToRoot + 1u >= topDist) {
+                if (!dq.empty() && batches_[dq.front()].distToRoot + 2u >= topDist) {
                     chosenBid = dq.front();
                     dq.pop_front();
                     ++stats_.warmTargetHits;
@@ -532,6 +549,19 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
             }
         }
         if (chosenBid == UINT32_MAX) {
+            /* Spread cold dispatches across distinct unclaimed TargetChunks! */
+            while (!unclaimedTargetHeap_.empty()) {
+                uint32_t cand = unclaimedTargetHeap_.top();
+                unclaimedTargetHeap_.pop();
+                if (batches_[cand].dispatched) continue;
+                const uint64_t ck = targetChunkKey(batches_[cand].tgtEvId, batches_[cand].chunkA);
+                if (targetInFlightCount_[ck] > 0u) continue;
+                chosenBid = cand;
+                break;
+            }
+        }
+        if (chosenBid == UINT32_MAX) {
+            /* Tail work-stealing: all TargetChunks have an active owner; steal highest-priority batch! */
             chosenBid = batchHeap_.top();
             batchHeap_.pop();
         }
@@ -539,6 +569,8 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         auto &bi = batches_[chosenBid];
         bi.dispatched = true;
         if (pendingBatchCount_ > 0) --pendingBatchCount_;
+        const uint64_t chosenTKey = targetChunkKey(bi.tgtEvId, bi.chunkA);
+        ++targetInFlightCount_[chosenTKey];
         rs.alignBusy    = true;
         rs.warmTargetEv = bi.tgtEvId;
         rs.warmChunkA   = bi.chunkA;
@@ -954,6 +986,25 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
 
             auto &bi = batches_[msg.a];
             bi.done = true;
+            const uint64_t doneTKey = targetChunkKey(bi.tgtEvId, bi.chunkA);
+            auto itInf = targetInFlightCount_.find(doneTKey);
+            if (itInf != targetInFlightCount_.end()) {
+                if (itInf->second > 1u) {
+                    --itInf->second;
+                } else {
+                    targetInFlightCount_.erase(itInf);
+                    auto itW = warmBatches_.find(doneTKey);
+                    if (itW != warmBatches_.end()) {
+                        auto &dq = itW->second;
+                        while (!dq.empty() && batches_[dq.front()].dispatched) dq.pop_front();
+                        if (!dq.empty()) {
+                            unclaimedTargetHeap_.push(dq.front());
+                        } else {
+                            warmBatches_.erase(itW);
+                        }
+                    }
+                }
+            }
             bool isIg = false;
             uint32_t slotIdx = 0, ogStage = 0;
             decodePairSlot(bi.pairEncoded, isIg, slotIdx, ogStage);

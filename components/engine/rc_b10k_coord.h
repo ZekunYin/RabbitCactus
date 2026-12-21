@@ -362,7 +362,9 @@ private:
 
     std::vector<BatchItem>                batches_;
     std::priority_queue<uint32_t, std::vector<uint32_t>, BatchPriCmp> batchHeap_;
+    std::priority_queue<uint32_t, std::vector<uint32_t>, BatchPriCmp> unclaimedTargetHeap_;
     std::unordered_map<uint64_t, std::deque<uint32_t>> warmBatches_;
+    std::unordered_map<uint64_t, uint32_t> targetInFlightCount_;
     uint32_t                              pendingBatchCount_ = 0;
 
     std::deque<PendingBarReq>             pendingBarReqs_;
