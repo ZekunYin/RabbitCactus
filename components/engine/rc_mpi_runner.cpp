@@ -337,13 +337,27 @@ static uint32_t countFastaChunksBuf(const char *buf, size_t len, int64_t chunkSi
 /* Exact physical core + SMT sibling + NUMA socket discovery (matches v9 rc_dag_scheduler.cpp!) */
 struct MpiRankCpuTopology {
     std::vector<int> physCpus;         /* 1 logical CPU per assigned physical core */
-    std::vector<int> smtCpus;          /* All assigned logical CPUs (physical + SMT siblings) */
-    int              numPhys   = 1;
-    int              numSmt    = 1;
-    /* Disjoint sub-worker groups inside this rank (e.g., dualSub=2 half-socket SMT on p3,
+    std::vector<int> hwSmtCpus;        /* All hardware logical CPUs (physical + SMT siblings) of assigned cores */
+    std::vector<int> smtCpus;          /* Active LASTZ CPUs (= physCpus by default; = hwSmtCpus if SMT opted in) */
+    int              numPhys       = 1;
+    int              numSmt        = 1;
+    int              nodePhysCores = 1; /* Physical cores available on this node (capped by --maxCores) */
+    /* Disjoint sub-worker groups inside this rank (e.g., dualSub=2 half-socket on p3,
      * or K NUMA/CCD groups on 192C/256C Zen 4/5 nodes!) */
     std::vector<std::vector<int>> subSmtCpus;
 };
+
+static bool isSmtOptInMpi(const char *specificEnv) {
+    if (specificEnv) {
+        if (const char *v = std::getenv(specificEnv); v && v[0] != '\0') {
+            return std::atoi(v) != 0;
+        }
+    }
+    if (const char *g = std::getenv("RC_ENABLE_SMT"); g && g[0] != '\0') {
+        return std::atoi(g) != 0;
+    }
+    return false; /* Default OFF: physical cores only (auto-detected via sysfs topology) */
+}
 
 static std::vector<int> parseCpuListString(const std::string &s) {
     std::vector<int> out;
@@ -375,8 +389,9 @@ static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalS
         int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
         int cap = (nodeCoresArg > 0) ? std::min(nodeCoresArg, hw) : hw;
         int mine = std::max(1, cap / std::max(1, nodeLocalSize));
-        topo.numPhys = mine;
-        topo.numSmt  = mine;
+        topo.numPhys       = mine;
+        topo.numSmt        = mine;
+        topo.nodePhysCores = cap;
         return topo;
     }
 
@@ -385,7 +400,7 @@ static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalS
         if (CPU_ISSET(c, &mask)) allowed.push_back(c);
     }
     if (allowed.empty()) {
-        topo.numPhys = topo.numSmt = 1;
+        topo.numPhys = topo.numSmt = topo.nodePhysCores = 1;
         return topo;
     }
     std::unordered_set<int> allowedSet(allowed.begin(), allowed.end());
@@ -477,19 +492,20 @@ static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalS
         if (myCores.empty() && !flat.empty()) myCores.push_back(flat[static_cast<size_t>(nodeLocalRank) % flat.size()]);
     }
 
-    const char *smtEnv = std::getenv("RC_LASTZ_SMT");
-    const bool useSmt  = !(smtEnv && smtEnv[0] == '0');
+    const bool useSmt = isSmtOptInMpi("RC_LASTZ_SMT");
 
     for (const auto &pr : myCores) {
         topo.physCpus.push_back(pr.second[0]);
+        for (int lc : pr.second) topo.hwSmtCpus.push_back(lc);
         if (useSmt) {
             for (int lc : pr.second) topo.smtCpus.push_back(lc);
         } else {
             topo.smtCpus.push_back(pr.second[0]);
         }
     }
-    topo.numPhys = std::max<int>(1, static_cast<int>(topo.physCpus.size()));
-    topo.numSmt  = std::max<int>(1, static_cast<int>(topo.smtCpus.size()));
+    topo.numPhys       = std::max<int>(1, static_cast<int>(topo.physCpus.size()));
+    topo.numSmt        = std::max<int>(1, static_cast<int>(topo.smtCpus.size()));
+    topo.nodePhysCores = std::max<int>(1, effNodePhysCap);
 
     /* Decide internal LASTZ companion sub-worker count (`dualSub`):
      *  - p3 np=2 (36C/72T per rank) -> 2 half-socket SMT companions (2 x 36T, matches v9 100%!)
@@ -1948,15 +1964,16 @@ static std::string runElasticConsolidatedZygote(const std::vector<std::string> &
                 alignEngine.waitUntilAlignIdleForBar();
                 barPausedByUs.store(true, std::memory_order_release);
 
-                const char *smtBarEnv = std::getenv("RC_BAR_SMT");
-                const bool allowSmtBar = !(smtBarEnv && smtBarEnv[0] == '0');
-                const bool useSmtBar   = allowSmtBar && (topo.numSmt > topo.numPhys) && (topo.numSmt <= 256);
+                const bool allowSmtBar = isSmtOptInMpi("RC_BAR_SMT");
+                const bool useSmtBar   = allowSmtBar &&
+                                         (topo.hwSmtCpus.size() > topo.physCpus.size()) &&
+                                         (topo.hwSmtCpus.size() <= 256u);
 
                 RcConsBarGrantWire grant{};
                 const int physGrant = std::max(1, std::min(maxConsCores, topo.numPhys));
-                const int barGrant  = useSmtBar ? std::min(256, topo.numSmt) : physGrant;
+                const int barGrant  = useSmtBar ? std::min<int>(256, static_cast<int>(topo.hwSmtCpus.size())) : physGrant;
                 grant.granted_threads = barGrant;
-                const auto &barCpus   = useSmtBar ? topo.smtCpus : topo.physCpus;
+                const auto &barCpus   = useSmtBar ? topo.hwSmtCpus : topo.physCpus;
                 grant.num_cpus        = std::min<int>(256, static_cast<int>(barCpus.size()));
                 for (int i = 0; i < grant.num_cpus; ++i) grant.cpus[i] = barCpus[static_cast<size_t>(i)];
 
@@ -2089,10 +2106,11 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
     const int nodeCores = (opts.maxCores > 0)
         ? opts.maxCores
         : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-    const int maxConsCores = (opts.consCores > 0) ? std::min(opts.consCores, nodeCores) : nodeCores;
 
     const MpiRankCpuTopology topo = discoverRankTopology(nodeLocalRank, nodeLocalSize, nodeCores);
-    const int rankConsCap = std::max(1, std::min(maxConsCores, topo.numPhys));
+    const int effNodeCores = std::max(1, std::min(nodeCores, topo.nodePhysCores));
+    const int maxConsCores = (opts.consCores > 0) ? std::min(opts.consCores, effNodeCores) : effNodeCores;
+    const int rankConsCap  = std::max(1, std::min(maxConsCores, topo.numPhys));
 
     /* 1. Deterministic config & O(N log N) B10K-ready progressive tree plan independently on all ranks */
     const double tPlan0 = nowSec();
@@ -3323,7 +3341,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                 fs::path pNw  = tmpNwDir / (sp.eventName + ".nw");
                 writeBytesToFile(pNw.string(), sp.unscaledHalSubtreeNewick.data(), sp.unscaledHalSubtreeNewick.size());
                 chal::appendCactusSubtree(finalAln, pC2h.string(), pFa.string(),
-                                          pNw.string(), sp.outgroups, nodeCores);
+                                          pNw.string(), sp.outgroups, effNodeCores);
                 std::error_code ec;
                 fs::remove(pNw, ec);
                 if (!mopts.resume) {
@@ -3335,12 +3353,12 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             if (outHal.has_parent_path()) fs::create_directories(outHal.parent_path());
             finalAln.metaData["CACTUS_COMMIT"] = "94b1d5b6";
             finalAln.metaData["CACTUS_CONFIG"] = base64Encode(serializeXml(*config.root));
-            finalAln.save(opts.outputHalPath, false, nodeCores, 3);
+            finalAln.save(opts.outputHalPath, false, effNodeCores, 3);
 
             if (opts.validateHal) {
                 std::unordered_map<std::string, std::string> leafFaPaths;
                 for (const auto &lf : orderedLeaves) leafFaPaths[lf.eventName] = seqPathOf(lf.eventName).string();
-                validateChalGenomesRank0(opts.outputHalPath, leafFaPaths, nodeCores);
+                validateChalGenomesRank0(opts.outputHalPath, leafFaPaths, effNodeCores);
             }
         }
         mpi.barrier();

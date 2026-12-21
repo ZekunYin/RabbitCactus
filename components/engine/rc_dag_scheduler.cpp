@@ -289,12 +289,25 @@ static void extractLastzSeedMeta(const std::vector<std::string> &lzArgs, int &ou
 struct CpuSocketInfo {
     int              nodeId        = 0;
     int              numThreads    = 1; /* Physical cores assigned on this socket (used by BAR/paffy/consolidated) */
-    int              numSmtThreads = 1; /* Logical SMT threads on those physical cores (used by LASTZ!) */
+    int              numSmtThreads = 1; /* Active LASTZ threads on those cores (= numThreads unless SMT opted in) */
     std::vector<int> cpus;              /* 1 primary logical CPU per physical core */
-    std::vector<int> smtCpus;           /* All logical SMT CPUs of those physical cores, grouped by core */
-    std::vector<int> halfSmtCpus[2];    /* Disjoint half-socket physical core + SMT sibling sets */
+    std::vector<int> hwSmtCpus;         /* All hardware logical CPUs (physical + SMT siblings) of those physical cores */
+    std::vector<int> smtCpus;           /* Active LASTZ CPUs (= cpus by default; = hwSmtCpus if SMT opted in) */
+    std::vector<int> halfSmtCpus[2];    /* Disjoint half-socket core sets (physical by default; SMT if opted in) */
     int              halfSmtThreads[2] = {0, 0};
 };
+
+static bool isSmtOptIn(const char *specificEnv) {
+    if (specificEnv) {
+        if (const char *v = std::getenv(specificEnv); v && v[0] != '\0') {
+            return std::atoi(v) != 0;
+        }
+    }
+    if (const char *g = std::getenv("RC_ENABLE_SMT"); g && g[0] != '\0') {
+        return std::atoi(g) != 0;
+    }
+    return false; /* Default OFF: physical cores only (auto-detected via sysfs topology) */
+}
 
 static int readCpuTopologyCoreId(int cpu) {
     std::ifstream ifs("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
@@ -366,9 +379,7 @@ static std::vector<CpuSocketInfo> discoverNumaSockets(int totalCores) {
         totPhysAvail += nb.cores.size();
     }
 
-    const char *smtEnv = std::getenv("RC_ENABLE_SMT");
-    const bool allowSmt = (!smtEnv || smtEnv[0] != '0');
-    const bool forceSmt = (smtEnv && smtEnv[0] == '1');
+    const bool useSmtOptIn = isSmtOptIn("RC_LASTZ_SMT");
 
     auto buildSockFromCores = [&](int nodeId,
                                   const std::vector<std::pair<int, std::vector<int>>> &coreVec,
@@ -376,11 +387,14 @@ static std::vector<CpuSocketInfo> discoverNumaSockets(int totalCores) {
         CpuSocketInfo info{};
         info.nodeId = nodeId;
         const int takeCores = std::max(1, std::min<int>(wantPhys, static_cast<int>(coreVec.size())));
-        const bool useSmt = forceSmt || (allowSmt && (takeCores >= 16 || totalCores > static_cast<int>(totPhysAvail)));
+        const bool useSmt = useSmtOptIn;
 
         for (int i = 0; i < takeCores && i < static_cast<int>(coreVec.size()); ++i) {
             const auto &sibs = coreVec[static_cast<size_t>(i)].second;
             if (!sibs.empty()) info.cpus.push_back(sibs[0]);
+            for (int lc : sibs) {
+                if (static_cast<int>(info.hwSmtCpus.size()) < 128) info.hwSmtCpus.push_back(lc);
+            }
             if (useSmt) {
                 for (int lc : sibs) {
                     if (static_cast<int>(info.smtCpus.size()) < 128) info.smtCpus.push_back(lc);
@@ -1257,11 +1271,16 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     const double tStart = nowSec();
     EngineRunStats stats{};
 
-    const int totalCores = (opts.maxCores > 0)
+    const int reqCores = (opts.maxCores > 0)
         ? opts.maxCores
         : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    const std::vector<CpuSocketInfo> sockets = discoverNumaSockets(reqCores);
+    int discoveredPhysCores = 0;
+    for (const auto &sk : sockets) discoveredPhysCores += std::max(1, sk.numThreads);
+    const int totalCores = (opts.maxCores > 0)
+        ? opts.maxCores
+        : std::max(1, discoveredPhysCores);
     const int consCores = (opts.consCores > 0) ? std::min(opts.consCores, totalCores) : totalCores;
-    const std::vector<CpuSocketInfo> sockets = discoverNumaSockets(totalCores);
 
     /* 1. Load XML config + apply CLI overrides + build ProgressivePlan */
     const double tPlan0 = nowSec();
@@ -1486,11 +1505,10 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
     for (const auto &sk : sockets) {
         totPhysAvail += std::max(1, sk.numThreads);
         allNodePhysCpus.insert(allNodePhysCpus.end(), sk.cpus.begin(), sk.cpus.end());
-        const auto &svec = !sk.smtCpus.empty() ? sk.smtCpus : sk.cpus;
+        const auto &svec = !sk.hwSmtCpus.empty() ? sk.hwSmtCpus : sk.cpus;
         allNodeSmtCpus.insert(allNodeSmtCpus.end(), svec.begin(), svec.end());
     }
-    const char *smtBarEnv = std::getenv("RC_BAR_SMT");
-    const bool smtPolicy = smtBarEnv ? (std::atoi(smtBarEnv) != 0) : true;
+    const bool smtPolicy = isSmtOptIn("RC_BAR_SMT");
     const bool allowFullSmtBar = smtPolicy &&
                                  (opts.consCores <= 0 || consCores >= totPhysAvail) &&
                                  (static_cast<int>(allNodeSmtCpus.size()) > totPhysAvail);
