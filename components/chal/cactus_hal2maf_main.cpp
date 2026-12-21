@@ -142,7 +142,7 @@ int main(int argc, char *argv[]) {
 
         if (arg == "--refGenome") {
             refGenome = nextVal();
-        } else if (arg == "--rootGenome") {
+        } else if (arg == "--rootGenome" || arg == "--subtree") {
             rootGenome = nextVal();
         } else if (arg == "--targetGenomes") {
             targetGenomes = nextVal();

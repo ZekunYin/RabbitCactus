@@ -3920,6 +3920,9 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
         mjs << "  ]\n}\n";
         std::string ms = mjs.str();
         writeFileAtomic(mfPath, ms.data(), ms.size(), R);
+        /* Phase 2.1: Build unified compressed binary `manifest.toc.zst` in parallel so 1,000+ ranks
+         * read sharded B10K metadata in ONE single Lustre open() + MPI_Bcast! */
+        chal::ChalAlignment::buildShardedManifestToc(mfPath.string(), effNodeCores, 3);
     }
     if (!effectiveShardDir.empty()) mpi.barrier();
 

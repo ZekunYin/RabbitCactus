@@ -3746,6 +3746,8 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         mjs << "  ]\n}\n";
         std::string ms = mjs.str();
         writeBytesToFile(mfPath.string(), ms.data(), ms.size());
+        /* Phase 2.1: Build unified compressed binary `manifest.toc.zst` in parallel! */
+        chal::ChalAlignment::buildShardedManifestToc(mfPath.string(), totalCores, 3);
     }
 
     if (wantMonolithicHal) {

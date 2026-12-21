@@ -6,6 +6,8 @@
 #include <deque>
 #include <fcntl.h>
 #include <fstream>
+#include <list>
+#include <mutex>
 #include <omp.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -952,6 +954,142 @@ void deserializeBotSoA(ChalGenome &g, const std::vector<uint8_t> &raw) {
 } // namespace
 
 // ============================================================================
+// Phase 2.2: Bounded LRU Read-Only Shard FD Pool (< 512 open fds at B10K!)
+// ============================================================================
+struct ShardFdPool {
+    struct Entry {
+        int fd = -1;
+        size_t inUse = 0;
+        std::list<std::string>::iterator lruIt;
+    };
+    struct Lease {
+        ShardFdPool *pool = nullptr;
+        std::string path;
+        int fd = -1;
+        bool temporary = false;
+        Lease() = default;
+        Lease(ShardFdPool *p, std::string k, int f, bool tmp) : pool(p), path(std::move(k)), fd(f), temporary(tmp) {}
+        ~Lease() { release(); }
+        Lease(const Lease &) = delete;
+        Lease &operator=(const Lease &) = delete;
+        Lease(Lease &&o) noexcept : pool(o.pool), path(std::move(o.path)), fd(o.fd), temporary(o.temporary) {
+            o.pool = nullptr;
+            o.fd = -1;
+        }
+        void release() {
+            if (fd < 0) return;
+            if (temporary || !pool) {
+                ::close(fd);
+            } else {
+                pool->releasePath(path);
+            }
+            fd = -1;
+            pool = nullptr;
+        }
+    };
+
+    size_t maxOpenFds = 256;
+    size_t totalOpens = 0;
+    size_t curOpen = 0;
+    size_t peakOpen = 0;
+    std::mutex mtx;
+    std::list<std::string> lru;
+    std::unordered_map<std::string, Entry> map;
+
+    explicit ShardFdPool(size_t cap = 256) {
+        size_t eff = cap;
+        if (const char *env = std::getenv("RC_MAF_MAX_OPEN_FDS"); env && env[0] != '\0') {
+            long v = std::atol(env);
+            if (v > 0) eff = static_cast<size_t>(v);
+        }
+        maxOpenFds = std::clamp<size_t>(eff, 16u, 511u);
+    }
+
+    ~ShardFdPool() {
+        std::lock_guard<std::mutex> lk(mtx);
+        for (auto &kv : map) {
+            if (kv.second.fd >= 0) ::close(kv.second.fd);
+        }
+        map.clear();
+        lru.clear();
+    }
+
+    void evictLocked(size_t targetSize) {
+        auto it = lru.rbegin();
+        while (map.size() > targetSize && it != lru.rend()) {
+            auto mit = map.find(*it);
+            if (mit != map.end() && mit->second.inUse == 0) {
+                ::close(mit->second.fd);
+                if (curOpen > 0) --curOpen;
+                auto fwd = std::next(it).base();
+                lru.erase(fwd);
+                map.erase(mit);
+                it = lru.rbegin();
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    Lease acquire(const std::string &path) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            auto it = map.find(path);
+            if (it != map.end()) {
+                ++it->second.inUse;
+                lru.splice(lru.begin(), lru, it->second.lruIt);
+                return Lease(this, path, it->second.fd, false);
+            }
+        }
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            throw chal_exception("Unable to open " + path + ": " + std::strerror(errno));
+        }
+        std::lock_guard<std::mutex> lk(mtx);
+        ++totalOpens;
+        auto it = map.find(path);
+        if (it != map.end()) {
+            ::close(fd);
+            ++it->second.inUse;
+            lru.splice(lru.begin(), lru, it->second.lruIt);
+            return Lease(this, path, it->second.fd, false);
+        }
+        if (map.size() >= maxOpenFds) {
+            evictLocked(maxOpenFds - 1u);
+        }
+        if (map.size() >= maxOpenFds) {
+            /* All slots currently pinned by active threads: use uncached temporary fd to avoid deadlock! */
+            return Lease(nullptr, "", fd, true);
+        }
+        lru.push_front(path);
+        map[path] = Entry{fd, 1u, lru.begin()};
+        ++curOpen;
+        if (curOpen > peakOpen) peakOpen = curOpen;
+        return Lease(this, path, fd, false);
+    }
+
+    void releasePath(const std::string &path) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = map.find(path);
+        if (it != map.end() && it->second.inUse > 0) {
+            --it->second.inUse;
+        }
+    }
+};
+
+size_t ChalAlignment::shardFdTotalOpens() const {
+    if (!fdPool) return 0u;
+    std::lock_guard<std::mutex> lk(fdPool->mtx);
+    return fdPool->totalOpens;
+}
+
+size_t ChalAlignment::shardFdPeakOpen() const {
+    if (!fdPool) return 0u;
+    std::lock_guard<std::mutex> lk(fdPool->mtx);
+    return fdPool->peakOpen;
+}
+
+// ============================================================================
 // ChalAlignment Lazy Loaders & Save/Open
 // ============================================================================
 void ChalAlignment::loadGenomeDna(int32_t gIdx, int numThreads) {
@@ -965,17 +1103,22 @@ void ChalAlignment::loadGenomeDna(int32_t gIdx, int numThreads) {
         return;
     }
     const std::string &srcPath = g.dnaShardPath.empty() ? filePath : g.dnaShardPath;
-    int fd = ::open(srcPath.c_str(), O_RDONLY);
-    if (fd < 0) {
-        throw chal_exception("Unable to open " + srcPath + ": " + std::strerror(errno));
-    }
-    try {
-        readCompressedBlob(fd, g.dnaBlob, g.dnaPacked, numThreads);
-    } catch (...) {
+    if (fdPool) {
+        auto lease = fdPool->acquire(srcPath);
+        readCompressedBlob(lease.fd, g.dnaBlob, g.dnaPacked, numThreads);
+    } else {
+        int fd = ::open(srcPath.c_str(), O_RDONLY);
+        if (fd < 0) {
+            throw chal_exception("Unable to open " + srcPath + ": " + std::strerror(errno));
+        }
+        try {
+            readCompressedBlob(fd, g.dnaBlob, g.dnaPacked, numThreads);
+        } catch (...) {
+            ::close(fd);
+            throw;
+        }
         ::close(fd);
-        throw;
     }
-    ::close(fd);
     g.dnaLoaded = true;
 }
 
@@ -996,18 +1139,23 @@ void ChalAlignment::loadGenomeTop(int32_t gIdx, int numThreads) {
         return;
     }
     const std::string &srcPath = g.topShardPath.empty() ? filePath : g.topShardPath;
-    int fd = ::open(srcPath.c_str(), O_RDONLY);
-    if (fd < 0) {
-        throw chal_exception("Unable to open " + srcPath + ": " + std::strerror(errno));
-    }
     std::vector<uint8_t> raw;
-    try {
-        readCompressedBlob(fd, g.topBlob, raw, numThreads);
-    } catch (...) {
+    if (fdPool) {
+        auto lease = fdPool->acquire(srcPath);
+        readCompressedBlob(lease.fd, g.topBlob, raw, numThreads);
+    } else {
+        int fd = ::open(srcPath.c_str(), O_RDONLY);
+        if (fd < 0) {
+            throw chal_exception("Unable to open " + srcPath + ": " + std::strerror(errno));
+        }
+        try {
+            readCompressedBlob(fd, g.topBlob, raw, numThreads);
+        } catch (...) {
+            ::close(fd);
+            throw;
+        }
         ::close(fd);
-        throw;
     }
-    ::close(fd);
     deserializeTopSoA(g, raw);
     g.topLoaded = true;
     if (g.needsParseCrossLink && g.botLoaded) {
@@ -1035,18 +1183,23 @@ void ChalAlignment::loadGenomeBot(int32_t gIdx, int numThreads) {
         return;
     }
     const std::string &srcPath = g.botShardPath.empty() ? filePath : g.botShardPath;
-    int fd = ::open(srcPath.c_str(), O_RDONLY);
-    if (fd < 0) {
-        throw chal_exception("Unable to open " + srcPath + ": " + std::strerror(errno));
-    }
     std::vector<uint8_t> raw;
-    try {
-        readCompressedBlob(fd, g.botBlob, raw, numThreads);
-    } catch (...) {
+    if (fdPool) {
+        auto lease = fdPool->acquire(srcPath);
+        readCompressedBlob(lease.fd, g.botBlob, raw, numThreads);
+    } else {
+        int fd = ::open(srcPath.c_str(), O_RDONLY);
+        if (fd < 0) {
+            throw chal_exception("Unable to open " + srcPath + ": " + std::strerror(errno));
+        }
+        try {
+            readCompressedBlob(fd, g.botBlob, raw, numThreads);
+        } catch (...) {
+            ::close(fd);
+            throw;
+        }
         ::close(fd);
-        throw;
     }
-    ::close(fd);
     deserializeBotSoA(g, raw);
     g.botLoaded = true;
     if (g.needsParseCrossLink && g.topLoaded) {
@@ -1378,7 +1531,7 @@ bool resolveShardedManifestPath(const std::string &inPath, std::string &outManif
     return true;
 }
 
-std::vector<std::string> parseManifestShardFiles(const std::string &manifestPath) {
+std::pair<std::vector<std::string>, std::vector<std::string>> parseManifestShardFilesWithRel(const std::string &manifestPath) {
     std::ifstream ifs(manifestPath);
     if (!ifs) {
         throw chal_exception("Unable to open sharded CHAL manifest: " + manifestPath);
@@ -1395,7 +1548,8 @@ std::vector<std::string> parseManifestShardFiles(const std::string &manifestPath
     }
 
     const std::string baseDir = dirnameOfPath(manifestPath);
-    std::vector<std::string> shardPaths;
+    std::vector<std::string> relPaths;
+    std::vector<std::string> fullPaths;
     size_t cur = arrBeg + 1;
     while (cur < arrEnd) {
         size_t fKey = json.find("\"file\"", cur);
@@ -1408,15 +1562,37 @@ std::vector<std::string> parseManifestShardFiles(const std::string &manifestPath
         if (q2 == std::string::npos || q2 >= arrEnd) break;
         std::string rel = json.substr(q1 + 1, q2 - (q1 + 1));
         if (!rel.empty()) {
-            if (rel[0] == '/') shardPaths.push_back(rel);
-            else shardPaths.push_back(baseDir + "/" + rel);
+            relPaths.push_back(rel);
+            if (rel[0] == '/') fullPaths.push_back(rel);
+            else fullPaths.push_back(baseDir + "/" + rel);
         }
         cur = q2 + 1;
     }
-    if (shardPaths.empty()) {
+    if (fullPaths.empty()) {
         throw chal_exception("Sharded CHAL manifest contains 0 shard files: " + manifestPath);
     }
-    return shardPaths;
+    return {std::move(relPaths), std::move(fullPaths)};
+}
+
+struct ManifestTocFileHeader {
+    char magic[8];
+    uint32_t version;
+    uint32_t flags;
+    uint64_t rawSize;
+    uint64_t compSize;
+};
+
+static bool checkManifestTocMagic(const std::string &path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(ManifestTocFileHeader))) {
+        return false;
+    }
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    char magic[8] = {0};
+    ssize_t n = ::read(fd, magic, 8);
+    ::close(fd);
+    return (n == 8 && std::memcmp(magic, CHAL_MANIFEST_TOC_MAGIC, 8) == 0);
 }
 
 ChalAlignment openSingleChalToc(const std::string &inPath, int numThreads) {
@@ -1493,21 +1669,44 @@ ChalAlignment openSingleChalToc(const std::string &inPath, int numThreads) {
     return aln;
 }
 
-ChalAlignment openShardedChalManifest(const std::string &inPath,
-                                      const std::string &manifestPath,
-                                      bool loadAll,
-                                      int numThreads) {
-    const std::vector<std::string> shardFiles = parseManifestShardFiles(manifestPath);
+ChalAlignment stitchShardedChalTocs(const std::string &inPath,
+                                    const std::vector<std::string> &shardFullPaths,
+                                    const std::vector<std::string> &shardRelPaths,
+                                    int numThreads,
+                                    std::vector<int32_t> *outDnaShardIdx = nullptr,
+                                    std::vector<int32_t> *outTopShardIdx = nullptr,
+                                    std::vector<int32_t> *outBotShardIdx = nullptr) {
+    const size_t nShards = shardFullPaths.size();
+    std::vector<ChalAlignment> subs(nShards);
+    std::string parErr;
+#pragma omp parallel for num_threads(std::max(1, numThreads)) schedule(dynamic, 16) if (nShards >= 8 && numThreads > 1)
+    for (size_t si = 0; si < nShards; ++si) {
+        try {
+            subs[si] = openSingleChalToc(shardFullPaths[si], 1);
+        } catch (const std::exception &e) {
+#pragma omp critical
+            {
+                if (parErr.empty()) parErr = e.what();
+            }
+        }
+    }
+    if (!parErr.empty()) throw chal_exception(parErr);
 
     ChalAlignment aln;
     aln.filePath = inPath;
     aln.isSharded = true;
     aln.existingTocOffset = 0;
-    aln.genomes.reserve(shardFiles.size() * 2 + 1);
-    aln.genomeNameMap.reserve(shardFiles.size() * 4 + 1);
+    aln.fdPool = std::make_shared<ShardFdPool>();
+    aln.genomes.reserve(nShards * 2 + 1);
+    aln.genomeNameMap.reserve(nShards * 4 + 1);
+    if (outDnaShardIdx) outDnaShardIdx->reserve(nShards * 2 + 1);
+    if (outTopShardIdx) outTopShardIdx->reserve(nShards * 2 + 1);
+    if (outBotShardIdx) outBotShardIdx->reserve(nShards * 2 + 1);
+    (void)shardRelPaths;
 
-    for (const std::string &shardPath : shardFiles) {
-        ChalAlignment sub = openSingleChalToc(shardPath, 1);
+    for (size_t si = 0; si < nShards; ++si) {
+        const std::string &shardPath = shardFullPaths[si];
+        ChalAlignment &sub = subs[si];
         if (sub.rootGenomeIdx < 0 || sub.genomes.empty()) {
             throw chal_exception("Empty shard CHAL archive: " + shardPath);
         }
@@ -1521,6 +1720,9 @@ ChalAlignment openShardedChalManifest(const std::string &inPath,
         int32_t mainRootIdx = -1;
         if (aln.genomes.empty()) {
             mainRootIdx = aln.addRootGenome(subRoot.name);
+            if (outDnaShardIdx) outDnaShardIdx->push_back(static_cast<int32_t>(si));
+            if (outTopShardIdx) outTopShardIdx->push_back(-1);
+            if (outBotShardIdx) outBotShardIdx->push_back(static_cast<int32_t>(si));
             ChalGenome &rg = aln.genomes[static_cast<size_t>(mainRootIdx)];
             rg.totalSequenceLength = subRoot.totalSequenceLength;
             rg.sequences = subRoot.sequences;
@@ -1564,11 +1766,15 @@ ChalAlignment openShardedChalManifest(const std::string &inPath,
             rg.botBlob = subRoot.botBlob;
             rg.botShardPath = shardPath;
             rg.needsParseCrossLink = (rg.numTopSegs > 0 && rg.numBotSegs > 0);
+            if (outBotShardIdx) (*outBotShardIdx)[static_cast<size_t>(mainRootIdx)] = static_cast<int32_t>(si);
         }
 
         for (int32_t scIdx : subRoot.childGenomeIdxs) {
             const ChalGenome &sc = sub.genomes[static_cast<size_t>(scIdx)];
             int32_t cIdx = aln.addLeafGenome(sc.name, subRoot.name, sc.branchLength);
+            if (outDnaShardIdx) outDnaShardIdx->push_back(static_cast<int32_t>(si));
+            if (outTopShardIdx) outTopShardIdx->push_back(static_cast<int32_t>(si));
+            if (outBotShardIdx) outBotShardIdx->push_back(-1);
             ChalGenome &cg = aln.genomes[static_cast<size_t>(cIdx)];
             cg.totalSequenceLength = sc.totalSequenceLength;
             cg.sequences = sc.sequences;
@@ -1583,8 +1789,17 @@ ChalAlignment openShardedChalManifest(const std::string &inPath,
             cg.topShardPath = shardPath;
             cg.needsParseCrossLink = false;
         }
+        sub.genomes.clear();
     }
+    return aln;
+}
 
+ChalAlignment openShardedChalManifest(const std::string &inPath,
+                                      const std::string &manifestPath,
+                                      bool loadAll,
+                                      int numThreads) {
+    auto [relFiles, fullFiles] = parseManifestShardFilesWithRel(manifestPath);
+    ChalAlignment aln = stitchShardedChalTocs(inPath, fullFiles, relFiles, numThreads);
     if (loadAll) {
         aln.loadAllArrays(numThreads);
     }
@@ -1593,7 +1808,250 @@ ChalAlignment openShardedChalManifest(const std::string &inPath,
 
 } // namespace
 
+bool ChalAlignment::resolveManifestTocPath(const std::string &inPath,
+                                           std::string &outTocPath,
+                                           std::string &outBaseDir) {
+    if (const char *ign = std::getenv("RC_CHAL_IGNORE_MANIFEST_TOC"); ign && ign[0] == '1') {
+        return false;
+    }
+    struct stat st{};
+    if (::stat(inPath.c_str(), &st) != 0) return false;
+
+    if (S_ISDIR(st.st_mode)) {
+        std::string dir = inPath;
+        while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+        std::string cand = dir + "/manifest.toc.zst";
+        if (checkManifestTocMagic(cand)) {
+            outTocPath = std::move(cand);
+            outBaseDir = std::move(dir);
+            return true;
+        }
+        return false;
+    }
+    if (S_ISREG(st.st_mode)) {
+        if (checkManifestTocMagic(inPath)) {
+            outTocPath = inPath;
+            outBaseDir = dirnameOfPath(inPath);
+            return true;
+        }
+        std::string mfPath;
+        if (resolveShardedManifestPath(inPath, mfPath)) {
+            std::string dir = dirnameOfPath(mfPath);
+            std::string cand = dir + "/manifest.toc.zst";
+            if (checkManifestTocMagic(cand)) {
+                outTocPath = std::move(cand);
+                outBaseDir = std::move(dir);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void ChalAlignment::buildShardedManifestToc(const std::string &manifestJsonPath, int numThreads, int zstdLevel) {
+    auto [relFiles, fullFiles] = parseManifestShardFilesWithRel(manifestJsonPath);
+    std::vector<int32_t> dnaShardIdx, topShardIdx, botShardIdx;
+    ChalAlignment aln = stitchShardedChalTocs(manifestJsonPath, fullFiles, relFiles, numThreads,
+                                              &dnaShardIdx, &topShardIdx, &botShardIdx);
+
+    ByteWriter tw;
+    tw.writePod<int32_t>(aln.rootGenomeIdx);
+    tw.writeMap(aln.metaData);
+    tw.writePod<uint32_t>(static_cast<uint32_t>(relFiles.size()));
+    for (const std::string &rel : relFiles) {
+        tw.writeStr(rel);
+    }
+    tw.writePod<uint32_t>(static_cast<uint32_t>(aln.genomes.size()));
+    for (size_t i = 0; i < aln.genomes.size(); ++i) {
+        const ChalGenome &g = aln.genomes[i];
+        tw.writeStr(g.name);
+        tw.writePod<int32_t>(g.genomeIdx);
+        tw.writePod<int32_t>(g.parentGenomeIdx);
+        tw.writePod<double>(g.branchLength);
+        tw.writePod<uint32_t>(static_cast<uint32_t>(g.childGenomeIdxs.size()));
+        for (int32_t c : g.childGenomeIdxs) {
+            tw.writePod<int32_t>(c);
+        }
+        tw.writePod<uint64_t>(g.totalSequenceLength);
+        tw.writePod<uint64_t>(g.numTopSegs);
+        tw.writePod<uint64_t>(g.numBotSegs);
+        tw.writePod<uint32_t>(g.botNumChildren);
+        tw.writeMap(g.metaData);
+        tw.writePod<BlobLoc>(g.dnaBlob);
+        tw.writePod<int32_t>(dnaShardIdx[i]);
+        tw.writePod<BlobLoc>(g.topBlob);
+        tw.writePod<int32_t>(topShardIdx[i]);
+        tw.writePod<BlobLoc>(g.botBlob);
+        tw.writePod<int32_t>(botShardIdx[i]);
+        tw.writePod<uint8_t>(g.needsParseCrossLink ? 1u : 0u);
+
+        tw.writePod<uint32_t>(static_cast<uint32_t>(g.sequences.size()));
+        for (const ChalSequence &seq : g.sequences) {
+            tw.writeStr(seq.name);
+            tw.writePod<hal_index_t>(seq.startPos);
+            tw.writePod<hal_size_t>(seq.length);
+            tw.writePod<hal_index_t>(seq.topSegStart);
+            tw.writePod<hal_size_t>(seq.numTopSegs);
+            tw.writePod<hal_index_t>(seq.botSegStart);
+            tw.writePod<hal_size_t>(seq.numBotSegs);
+        }
+    }
+
+    std::vector<uint8_t> comp = compressParallelZstd(tw.buf.data(), tw.buf.size(), numThreads, zstdLevel);
+    ManifestTocFileHeader hdr{};
+    std::memcpy(hdr.magic, CHAL_MANIFEST_TOC_MAGIC, 8);
+    hdr.version  = CHAL_MANIFEST_TOC_VERSION;
+    hdr.flags    = 0u;
+    hdr.rawSize  = tw.buf.size();
+    hdr.compSize = comp.size();
+
+    const std::string baseDir = dirnameOfPath(manifestJsonPath);
+    const std::string dstPath = baseDir + "/manifest.toc.zst";
+    const std::string tmpPath = dstPath + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
+
+    int fd = ::open(tmpPath.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) {
+        throw chal_exception("Unable to create " + tmpPath + ": " + std::strerror(errno));
+    }
+    try {
+        pwriteFull(fd, &hdr, sizeof(hdr), 0);
+        if (!comp.empty()) {
+            pwriteFull(fd, comp.data(), comp.size(), sizeof(hdr));
+        }
+    } catch (...) {
+        ::close(fd);
+        ::unlink(tmpPath.c_str());
+        throw;
+    }
+    if (::close(fd) != 0) {
+        ::unlink(tmpPath.c_str());
+        throw chal_exception("Failed closing " + tmpPath + ": " + std::strerror(errno));
+    }
+    if (::rename(tmpPath.c_str(), dstPath.c_str()) != 0) {
+        ::unlink(tmpPath.c_str());
+        throw chal_exception("Failed renaming " + tmpPath + " -> " + dstPath + ": " + std::strerror(errno));
+    }
+}
+
+ChalAlignment ChalAlignment::openFromManifestTocBytes(const std::string &baseDir,
+                                                      const uint8_t *bytes,
+                                                      size_t len,
+                                                      bool loadAll,
+                                                      int numThreads) {
+    if (!bytes || len < sizeof(ManifestTocFileHeader)) {
+        throw chal_exception("Truncated manifest.toc.zst header");
+    }
+    ManifestTocFileHeader hdr{};
+    std::memcpy(&hdr, bytes, sizeof(hdr));
+    if (std::memcmp(hdr.magic, CHAL_MANIFEST_TOC_MAGIC, 8) != 0) {
+        throw chal_exception("Invalid manifest.toc.zst magic");
+    }
+    if (hdr.version != CHAL_MANIFEST_TOC_VERSION) {
+        throw chal_exception("Unsupported manifest.toc.zst version");
+    }
+    if (sizeof(hdr) + hdr.compSize > len) {
+        throw chal_exception("Truncated manifest.toc.zst compressed payload");
+    }
+
+    std::vector<uint8_t> raw(hdr.rawSize);
+    if (hdr.rawSize > 0) {
+        decompressParallelZstd(bytes + sizeof(hdr), static_cast<size_t>(hdr.compSize),
+                               raw.data(), static_cast<size_t>(hdr.rawSize), numThreads);
+    }
+
+    ByteReader tr(raw.data(), raw.size());
+    ChalAlignment aln;
+    aln.filePath = baseDir;
+    aln.isSharded = true;
+    aln.existingTocOffset = 0;
+    aln.fdPool = std::make_shared<ShardFdPool>();
+    aln.rootGenomeIdx = tr.readPod<int32_t>();
+    aln.metaData = tr.readMap();
+
+    const uint32_t nShards = tr.readPod<uint32_t>();
+    std::vector<std::string> fullShardPaths(nShards);
+    for (uint32_t s = 0; s < nShards; ++s) {
+        std::string rel = tr.readStr();
+        if (!rel.empty() && rel[0] == '/') fullShardPaths[s] = std::move(rel);
+        else fullShardPaths[s] = baseDir + "/" + rel;
+    }
+
+    const uint32_t nGen = tr.readPod<uint32_t>();
+    aln.genomes.resize(nGen);
+    aln.genomeNameMap.reserve(nGen * 2 + 1);
+    for (uint32_t i = 0; i < nGen; ++i) {
+        ChalGenome &g = aln.genomes[i];
+        g.name = tr.readStr();
+        g.genomeIdx = tr.readPod<int32_t>();
+        g.parentGenomeIdx = tr.readPod<int32_t>();
+        g.branchLength = tr.readPod<double>();
+        const uint32_t nChild = tr.readPod<uint32_t>();
+        g.childGenomeIdxs.resize(nChild);
+        for (uint32_t c = 0; c < nChild; ++c) {
+            g.childGenomeIdxs[c] = tr.readPod<int32_t>();
+        }
+        g.totalSequenceLength = tr.readPod<uint64_t>();
+        g.numTopSegs = tr.readPod<uint64_t>();
+        g.numBotSegs = tr.readPod<uint64_t>();
+        g.botNumChildren = tr.readPod<uint32_t>();
+        g.metaData = tr.readMap();
+        g.dnaBlob = tr.readPod<BlobLoc>();
+        const int32_t dnaSi = tr.readPod<int32_t>();
+        if (dnaSi >= 0 && static_cast<uint32_t>(dnaSi) < nShards) g.dnaShardPath = fullShardPaths[static_cast<size_t>(dnaSi)];
+        g.topBlob = tr.readPod<BlobLoc>();
+        const int32_t topSi = tr.readPod<int32_t>();
+        if (topSi >= 0 && static_cast<uint32_t>(topSi) < nShards) g.topShardPath = fullShardPaths[static_cast<size_t>(topSi)];
+        g.botBlob = tr.readPod<BlobLoc>();
+        const int32_t botSi = tr.readPod<int32_t>();
+        if (botSi >= 0 && static_cast<uint32_t>(botSi) < nShards) g.botShardPath = fullShardPaths[static_cast<size_t>(botSi)];
+        g.needsParseCrossLink = (tr.readPod<uint8_t>() != 0u);
+
+        const uint32_t nSeq = tr.readPod<uint32_t>();
+        g.sequences.resize(nSeq);
+        for (uint32_t s = 0; s < nSeq; ++s) {
+            ChalSequence &seq = g.sequences[s];
+            seq.name = tr.readStr();
+            seq.startPos = tr.readPod<hal_index_t>();
+            seq.length = tr.readPod<hal_size_t>();
+            seq.topSegStart = tr.readPod<hal_index_t>();
+            seq.numTopSegs = tr.readPod<hal_size_t>();
+            seq.botSegStart = tr.readPod<hal_index_t>();
+            seq.numBotSegs = tr.readPod<hal_size_t>();
+        }
+        aln.genomeNameMap[g.name] = static_cast<int32_t>(i);
+    }
+
+#pragma omp parallel for num_threads(std::max(1, numThreads)) schedule(dynamic, 16) if (nGen >= 32 && numThreads > 1)
+    for (uint32_t i = 0; i < nGen; ++i) {
+        aln.genomes[i].rebuildSequenceIndex();
+    }
+
+    if (loadAll) {
+        aln.loadAllArrays(numThreads);
+    }
+    return aln;
+}
+
 ChalAlignment ChalAlignment::open(const std::string &inPath, bool loadAll, int numThreads) {
+    std::string tocPath, baseDir;
+    if (resolveManifestTocPath(inPath, tocPath, baseDir)) {
+        int fd = ::open(tocPath.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            struct stat st{};
+            if (::fstat(fd, &st) == 0 && st.st_size >= static_cast<off_t>(sizeof(ManifestTocFileHeader))) {
+                std::vector<uint8_t> bytes(static_cast<size_t>(st.st_size));
+                try {
+                    preadFull(fd, bytes.data(), bytes.size(), 0);
+                } catch (...) {
+                    ::close(fd);
+                    throw;
+                }
+                ::close(fd);
+                return openFromManifestTocBytes(baseDir, bytes.data(), bytes.size(), loadAll, numThreads);
+            }
+            ::close(fd);
+        }
+    }
     std::string manifestPath;
     if (resolveShardedManifestPath(inPath, manifestPath)) {
         return openShardedChalManifest(inPath, manifestPath, loadAll, numThreads);
@@ -1612,6 +2070,10 @@ AlignmentFileFormat detectAlignmentFormat(const std::string &path) {
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) {
         return AlignmentFileFormat::MISSING;
+    }
+    std::string tocPath, baseDir;
+    if (ChalAlignment::resolveManifestTocPath(path, tocPath, baseDir)) {
+        return AlignmentFileFormat::CHAL;
     }
     std::string mf;
     if (resolveShardedManifestPath(path, mf)) {

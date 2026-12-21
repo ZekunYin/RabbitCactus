@@ -25,6 +25,8 @@ using hal_offset_t = uint64_t;
 static constexpr hal_index_t NULL_INDEX = -1;
 static constexpr char CHAL_MAGIC[8] = {'C', 'H', 'A', 'L', '0', '0', '0', '1'};
 static constexpr uint32_t CHAL_VERSION = 1;
+static constexpr char CHAL_MANIFEST_TOC_MAGIC[8] = {'C', 'H', 'M', 'F', 'T', '0', '0', '1'};
+static constexpr uint32_t CHAL_MANIFEST_TOC_VERSION = 1;
 static constexpr const char *HAL_COMPAT_VERSION = "2.2";
 
 // ZSTD parallel block size (4 MiB uncompressed per independent block)
@@ -280,6 +282,8 @@ struct NewickNode {
 
 std::unique_ptr<NewickNode> parseNewick(const std::string &newickStr);
 
+struct ShardFdPool;
+
 struct ChalAlignment {
     std::string filePath;
     bool isSharded = false;
@@ -288,6 +292,7 @@ struct ChalAlignment {
     std::unordered_map<std::string, int32_t> genomeNameMap;
     std::map<std::string, std::string> metaData;
     uint64_t existingTocOffset = 0; // used when appending in-place
+    std::shared_ptr<ShardFdPool> fdPool; // Phase 2.2: bounded LRU open-fd pool (<512 fds) for sharded B10K reads
 
     int32_t getGenomeIdx(const std::string &name) const {
         auto it = genomeNameMap.find(name);
@@ -321,6 +326,20 @@ struct ChalAlignment {
     // Save: if updateInPlace is true and file already exists as CHAL0001, appends only dirty blobs at existingTocOffset!
     void save(const std::string &outPath, bool updateInPlace, int numThreads = 1, int zstdLevel = 3);
     static ChalAlignment open(const std::string &inPath, bool loadAll = false, int numThreads = 1);
+
+    // Phase 2.1: Unified compressed binary TOC (`manifest.toc.zst`) for 10,000-shard B10K archives
+    // Eliminates 10,000,000 Lustre open() calls by letting Rank 0 read ONCE and MPI_Bcast raw bytes!
+    static void buildShardedManifestToc(const std::string &manifestJsonPath, int numThreads = 1, int zstdLevel = 3);
+    static bool resolveManifestTocPath(const std::string &inPath, std::string &outTocPath, std::string &outBaseDir);
+    static ChalAlignment openFromManifestTocBytes(const std::string &baseDir,
+                                                  const uint8_t *bytes,
+                                                  size_t len,
+                                                  bool loadAll = false,
+                                                  int numThreads = 1);
+
+    // Phase 2.2 diagnostics: total shard open() syscalls & peak simultaneous open fds in bounded LRU pool
+    size_t shardFdTotalOpens() const;
+    size_t shardFdPeakOpen() const;
 };
 
 // Cross-link topBottomParse and botTopParse on genome g in parallel (exact match to HAL updateParseInfo/fixParseInfo)

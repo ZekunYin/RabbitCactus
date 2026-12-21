@@ -4,22 +4,27 @@
 #include "../engine/rc_mpi_transport.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <numeric>
 #include <omp.h>
+#include <queue>
 #include <span>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 using namespace chal;
 using namespace rc_engine;
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -85,6 +90,87 @@ static bool endsWith(const std::string &s, const std::string &suf) {
     return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
 }
 
+static std::string sanitizeChromFilename(const std::string &seqName) {
+    std::string out;
+    out.reserve(seqName.size());
+    for (unsigned char c : seqName) {
+        if (std::isalnum(c) || c == '.' || c == '_' || c == '-') out.push_back(static_cast<char>(c));
+        else out.push_back('_');
+    }
+    if (out.empty()) out = "seq";
+    return out;
+}
+
+static void writeFileAtomicLocal(const fs::path &dst, const std::vector<uint8_t> &buf, const std::vector<uint8_t> &suffix, int rank) {
+    fs::path tmp = dst;
+    tmp += ".tmp.r" + std::to_string(rank);
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) throw chal_exception("Cannot open output MAF for writing: " + tmp.string());
+    if (!buf.empty()) ofs.write(reinterpret_cast<const char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    if (!suffix.empty()) ofs.write(reinterpret_cast<const char *>(suffix.data()), static_cast<std::streamsize>(suffix.size()));
+    ofs.flush();
+    if (!ofs) throw chal_exception("Short write on output MAF: " + tmp.string());
+    ofs.close();
+    fs::rename(tmp, dst);
+}
+
+static void writeOrderedOnComm(MPI_Comm comm,
+                               const std::string &path,
+                               const std::vector<uint8_t> &localChunk,
+                               const std::vector<uint8_t> &lastRankSuffix) {
+    int r = 0, sz = 1;
+    MPI_Comm_rank(comm, &r);
+    MPI_Comm_size(comm, &sz);
+    if (sz == 1) {
+        writeFileAtomicLocal(fs::path(path), localChunk, lastRankSuffix, r);
+        return;
+    }
+
+    const uint64_t myLen = static_cast<uint64_t>(localChunk.size()) +
+                           ((r == sz - 1) ? static_cast<uint64_t>(lastRankSuffix.size()) : 0ULL);
+    uint64_t myOff = 0ULL;
+    MPI_Exscan(&myLen, &myOff, 1, MPI_UINT64_T, MPI_SUM, comm);
+    if (r == 0) myOff = 0ULL;
+
+    uint64_t totalSize = myOff + myLen;
+    MPI_Bcast(&totalSize, 1, MPI_UINT64_T, sz - 1, comm);
+
+    MPI_File fh = MPI_FILE_NULL;
+    int rc = MPI_File_open(comm, path.c_str(), MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL, &fh);
+    if (rc != MPI_SUCCESS) throw chal_exception("MPI_File_open failed on " + path);
+    MPI_File_set_size(fh, static_cast<MPI_Offset>(totalSize));
+
+    std::vector<uint8_t> payload;
+    const uint8_t *ptr = localChunk.data();
+    size_t rem = localChunk.size();
+    if (r == sz - 1 && !lastRankSuffix.empty()) {
+        payload.reserve(localChunk.size() + lastRankSuffix.size());
+        payload.insert(payload.end(), localChunk.begin(), localChunk.end());
+        payload.insert(payload.end(), lastRankSuffix.begin(), lastRankSuffix.end());
+        ptr = payload.data();
+        rem = payload.size();
+    }
+
+    constexpr size_t kMaxChunk = 512ULL << 20;
+    MPI_Offset curOff = static_cast<MPI_Offset>(myOff);
+    size_t pos = 0;
+    while (pos < rem) {
+        int n = static_cast<int>(std::min<size_t>(kMaxChunk, rem - pos));
+        MPI_File_write_at(fh, curOff, ptr + pos, n, MPI_BYTE, MPI_STATUS_IGNORE);
+        curOff += n;
+        pos += static_cast<size_t>(n);
+    }
+    MPI_File_sync(fh);
+    MPI_File_close(&fh);
+}
+
+struct ChromGroup {
+    std::string seqName;
+    int64_t     totalBp = 0;
+    size_t      chunkBeg = 0;
+    size_t      chunkEnd = 0;
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -93,15 +179,21 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
             if (mpi.rank() == 0) {
-                std::cerr << "rabbit-cactus-hal2maf-mpi [<jobStore>] <halFile> <outputMAF> --refGenome <name> [options]\n"
-                          << "Distributed MPI + OpenMP CHAL0001 -> taffy norm/sort -> parallel BGZF -> MPI_File_write_at_all.\n";
+                std::cerr << "rabbit-cactus-hal2maf-mpi [<jobStore>] <halFile> [<outputMAF>] --refGenome <name> [options]\n"
+                          << "Distributed MPI + OpenMP CHAL0001 -> taffy norm/sort -> parallel BGZF -> MPI_File_write_at_all.\n"
+                          << "Phase 2 B10K options:\n"
+                          << "  --subtree <anc>          Clade root alias for --rootGenome (fast subset extraction)\n"
+                          << "  --targetGenomes <csv>    Comma-separated subset of target genomes\n"
+                          << "  --perChromOutDir <dir>   Write parallel per-reference-chromosome <seq>.maf.gz files + maf_manifest.tsv\n"
+                          << "  --shardByRefSeq          Treat <outputMAF> as per-chromosome output directory\n"
+                          << "  --uncompressed           Write plain .maf instead of .maf.gz in per-chromosome mode\n";
             }
             return 0;
         }
     }
 
     std::vector<std::string> posArgs;
-    std::string refGenome, rootGenome, targetGenomes, bedRangesPath, logFilePath;
+    std::string refGenome, rootGenome, targetGenomes, bedRangesPath, logFilePath, perChromOutDir;
     std::string outType       = "norm";
     std::vector<std::string> refSequences;
     std::vector<int64_t> starts, lengths;
@@ -112,6 +204,8 @@ int main(int argc, char **argv) {
     bool    filterGapDupes    = false;
     bool    onlyOrthologs     = false;
     bool    noAncestors       = false;
+    bool    shardByRefSeq     = false;
+    bool    uncompressedChrom = false;
     int64_t batchCount        = 0;
     int64_t batchSize         = 0;
     int     maxCores          = 0;
@@ -125,8 +219,11 @@ int main(int argc, char **argv) {
             };
 
             if (arg == "--refGenome")                    refGenome = nextVal();
-            else if (arg == "--rootGenome")              rootGenome = nextVal();
+            else if (arg == "--rootGenome" || arg == "--subtree") rootGenome = nextVal();
             else if (arg == "--targetGenomes")           targetGenomes = nextVal();
+            else if (arg == "--perChromOutDir")          { perChromOutDir = nextVal(); shardByRefSeq = true; }
+            else if (arg == "--shardByRefSeq")           shardByRefSeq = true;
+            else if (arg == "--uncompressed")            uncompressedChrom = true;
             else if (arg == "--refSequence") {
                 while (i + 1 < argc && argv[i + 1][0] != '-') refSequences.push_back(argv[++i]);
             } else if (arg == "--start") {
@@ -159,22 +256,56 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (posArgs.size() < 2) {
+        std::string halPath, outputMaf;
+        if (!perChromOutDir.empty() && posArgs.size() == 1) {
+            halPath   = posArgs[0];
+            outputMaf = perChromOutDir;
+        } else if (posArgs.size() >= 2) {
+            halPath   = (posArgs.size() == 2) ? posArgs[0] : posArgs[1];
+            outputMaf = (posArgs.size() == 2) ? posArgs[1] : posArgs[2];
+            if (perChromOutDir.empty() && shardByRefSeq) perChromOutDir = outputMaf;
+        } else {
             if (mpi.rank() == 0) std::cerr << "Error: requires [<jobStore>] <halFile> <outputMAF>\n";
             return 1;
         }
-        const std::string &halPath   = (posArgs.size() == 2) ? posArgs[0] : posArgs[1];
-        const std::string &outputMaf = (posArgs.size() == 2) ? posArgs[1] : posArgs[2];
 
         const int nodeCores = (maxCores > 0)
             ? maxCores
             : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
         const int threadsPerRank = std::max(1, nodeCores / std::max(1, mpi.node_local_size()));
 
-        /* Share raw .chal bytes once per physical node via MPI_Win_allocate_shared, or open directly!
-         * Note: ChalAlignment::open already uses parallel ZSTD decompression into compact arrays (~4 MB on pilot2),
-         * and each rank only needs threadsPerRank OpenMP threads! */
-        ChalAlignment aln = ChalAlignment::open(halPath, /*loadAll=*/false, threadsPerRank);
+        /* Phase 2.1: Rank 0 reads `manifest.toc.zst` ONCE and MPI_Bcasts compressed metadata to all W ranks!
+         * Eliminates 10,000,000 Lustre open() calls on 1,000-node B10K sharded archives! */
+        int hasManifestToc = 0;
+        std::string tocPath, tocBaseDir;
+        std::vector<uint8_t> tocBytes;
+        if (mpi.rank() == 0) {
+            if (ChalAlignment::resolveManifestTocPath(halPath, tocPath, tocBaseDir)) {
+                std::ifstream ifs(tocPath, std::ios::binary | std::ios::ate);
+                if (ifs) {
+                    const std::streamsize sz = ifs.tellg();
+                    if (sz > 0) {
+                        tocBytes.resize(static_cast<size_t>(sz));
+                        ifs.seekg(0, std::ios::beg);
+                        if (ifs.read(reinterpret_cast<char *>(tocBytes.data()), sz)) {
+                            hasManifestToc = 1;
+                        }
+                    }
+                }
+            }
+        }
+        MPI_Bcast(&hasManifestToc, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
+        ChalAlignment aln;
+        if (hasManifestToc) {
+            mpi.bcast_string(0, tocBaseDir);
+            mpi.bcast_bytes(0, tocBytes);
+            aln = ChalAlignment::openFromManifestTocBytes(tocBaseDir, tocBytes.data(), tocBytes.size(),
+                                                          /*loadAll=*/false, threadsPerRank);
+            std::vector<uint8_t>().swap(tocBytes);
+        } else {
+            aln = ChalAlignment::open(halPath, /*loadAll=*/false, threadsPerRank);
+        }
         if (refGenome.empty()) {
             refGenome = aln.genomes[static_cast<size_t>(aln.rootGenomeIdx)].name;
         }
@@ -255,19 +386,25 @@ int main(int argc, char **argv) {
         baseMafOpts.noAncestors    = noAncestors;
         baseMafOpts.numThreads     = threadsPerRank;
 
-        const bool isGzip = endsWith(outputMaf, ".gz");
-        std::vector<uint8_t> myFlatPayload;
+        /* Shared chunk-range exporter lambda (reused cleanly for both monolithic & per-chromosome modes!) */
+        auto exportChunkSlice = [&](ChalMafBatchExporter &batchExporter,
+                                    size_t sliceBeg,
+                                    size_t sliceEnd,
+                                    size_t headerBaseCi,
+                                    int64_t sliceEffBatchSize,
+                                    bool gzipOut,
+                                    std::vector<uint8_t> &outFlat) {
+            outFlat.clear();
+            const size_t cnt = (sliceEnd > sliceBeg) ? (sliceEnd - sliceBeg) : 0u;
+            if (cnt == 0) return;
 
-        if (myCount > 0) {
-            ChalMafBatchExporter batchExporter(aln, baseMafOpts, threadsPerRank);
-            std::vector<std::vector<uint8_t>> localParts(myCount);
-
+            std::vector<std::vector<uint8_t>> localParts(cnt);
             const size_t waveSize = batchExporter.isStreamingMode()
                 ? std::max<size_t>(1, static_cast<size_t>(threadsPerRank) * 2)
-                : std::max<size_t>(1, myCount);
+                : std::max<size_t>(1, cnt);
 
-            for (size_t wBase = 0; wBase < myCount; wBase += waveSize) {
-                const size_t wEnd = std::min(myCount, wBase + waveSize);
+            for (size_t wBase = 0; wBase < cnt; wBase += waveSize) {
+                const size_t wEnd = std::min(cnt, wBase + waveSize);
                 #pragma omp parallel num_threads(threadsPerRank)
                 {
                     std::vector<char> rawMaf;
@@ -275,7 +412,8 @@ int main(int argc, char **argv) {
 
                     #pragma omp for schedule(dynamic, 1)
                     for (size_t loc = wBase; loc < wEnd; ++loc) {
-                        const size_t ci = cBegin + loc;
+                        const size_t ci = sliceBeg + loc;
+                        const size_t relCi = ci - headerBaseCi;
                         const ChunkRange &cr = chunks[ci];
                         batchExporter.exportChunkToBuffer(cr.seqName, cr.start,
                                                           static_cast<hal_size_t>(cr.end - cr.start),
@@ -283,7 +421,7 @@ int main(int argc, char **argv) {
                         if (outType == "raw") {
                             const char *p   = rawMaf.data();
                             const char *end = p + rawMaf.size();
-                            if (ci > 0) {
+                            if (relCi > 0) {
                                 while (p < end) {
                                     const char *nl = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
                                     const char *next = nl ? (nl + 1) : end;
@@ -292,7 +430,7 @@ int main(int argc, char **argv) {
                                 }
                             }
                             size_t rem = static_cast<size_t>(end - p);
-                            if (isGzip) {
+                            if (gzipOut) {
                                 compressBgzfBlocks(p, rem, 6, localParts[loc]);
                             } else {
                                 localParts[loc].assign(reinterpret_cast<const uint8_t *>(p),
@@ -304,11 +442,11 @@ int main(int argc, char **argv) {
                             normOpts.maxGapLength          = maxGapLen;
                             normOpts.fractionSharedRows    = fracSharedRows;
                             normOpts.filterGapCausingDupes = filterGapDupes;
-                            normOpts.emitHeader            = ((static_cast<int64_t>(ci) % effBatchSize) == 0);
+                            normOpts.emitHeader            = ((static_cast<int64_t>(relCi) % sliceEffBatchSize) == 0);
 
                             normalizeAndSortMafChunkInMemory(aln, rawMaf.data(), rawMaf.size(),
                                                              genomeList, normOpts, normMaf);
-                            if (isGzip) {
+                            if (gzipOut) {
                                 compressBgzfBlocks(normMaf.data(), normMaf.size(), 6, localParts[loc]);
                             } else {
                                 localParts[loc].assign(reinterpret_cast<const uint8_t *>(normMaf.data()),
@@ -324,11 +462,148 @@ int main(int argc, char **argv) {
 
             size_t sumBytes = 0;
             for (const auto &v : localParts) sumBytes += v.size();
-            myFlatPayload.reserve(sumBytes);
+            outFlat.reserve(sumBytes);
             for (auto &v : localParts) {
-                myFlatPayload.insert(myFlatPayload.end(), v.begin(), v.end());
+                outFlat.insert(outFlat.end(), v.begin(), v.end());
                 v.clear();
             }
+        };
+
+        if (shardByRefSeq) {
+            /* Phase 2.2: Parallel Per-Reference-Chromosome Sharded `.maf.gz` Export! */
+            const bool gzipChrom = !uncompressedChrom;
+            if (R == 0) fs::create_directories(perChromOutDir);
+            mpi.barrier();
+
+            std::vector<ChromGroup> chroms;
+            for (size_t i = 0; i < nChunks; ++i) {
+                if (chroms.empty() || chroms.back().seqName != chunks[i].seqName) {
+                    chroms.push_back(ChromGroup{chunks[i].seqName, chunks[i].end - chunks[i].start, i, i + 1});
+                } else {
+                    chroms.back().totalBp += (chunks[i].end - chunks[i].start);
+                    chroms.back().chunkEnd = i + 1;
+                }
+            }
+
+            const std::string ext = gzipChrom ? ".maf.gz" : ".maf";
+            std::vector<uint8_t> eofBlk;
+            if (gzipChrom) appendBgzfEofBlock(eofBlk);
+
+            if (!chroms.empty()) {
+                ChalMafBatchExporter batchExporter(aln, baseMafOpts, threadsPerRank);
+
+                if (static_cast<int>(chroms.size()) >= W) {
+                    /* Case A (B10K/Bird typical): LPT whole-chromosome assignment -> ZERO cross-rank I/O contention! */
+                    std::vector<size_t> order(chroms.size());
+                    std::iota(order.begin(), order.end(), 0u);
+                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                        return chroms[a].totalBp > chroms[b].totalBp;
+                    });
+                    std::vector<int64_t> rankLoad(static_cast<size_t>(W), 0);
+                    std::vector<size_t> myChroms;
+                    for (size_t ci : order) {
+                        int bestR = 0;
+                        for (int r = 1; r < W; ++r) {
+                            if (rankLoad[static_cast<size_t>(r)] < rankLoad[static_cast<size_t>(bestR)]) bestR = r;
+                        }
+                        rankLoad[static_cast<size_t>(bestR)] += chroms[ci].totalBp;
+                        if (bestR == R) myChroms.push_back(ci);
+                    }
+                    std::vector<uint8_t> flat;
+                    for (size_t ci : myChroms) {
+                        const auto &cg = chroms[ci];
+                        const int64_t cCnt = static_cast<int64_t>(cg.chunkEnd - cg.chunkBeg);
+                        const int64_t cEffBs = (batchSize > 0)
+                            ? batchSize
+                            : std::max<int64_t>(1, (cCnt + numBatches - 1) / numBatches);
+                        exportChunkSlice(batchExporter, cg.chunkBeg, cg.chunkEnd, cg.chunkBeg, cEffBs, gzipChrom, flat);
+                        fs::path outP = fs::path(perChromOutDir) / (sanitizeChromFilename(cg.seqName) + ext);
+                        writeFileAtomicLocal(outP, flat, eofBlk, R);
+                    }
+                } else {
+                    /* Case B (fewer chromosomes than ranks): split MPI_COMM_WORLD proportionally across chromosomes! */
+                    const size_t nC = chroms.size();
+                    std::vector<int> ranksForC(nC, 1);
+                    int remRanks = W - static_cast<int>(nC);
+                    while (remRanks > 0) {
+                        size_t bestC = 0;
+                        double bestRatio = -1.0;
+                        for (size_t c = 0; c < nC; ++c) {
+                            double r = static_cast<double>(chroms[c].totalBp) / static_cast<double>(ranksForC[c]);
+                            if (r > bestRatio) { bestRatio = r; bestC = c; }
+                        }
+                        ++ranksForC[bestC];
+                        --remRanks;
+                    }
+                    int myColor = 0, acc = 0;
+                    for (size_t c = 0; c < nC; ++c) {
+                        if (R >= acc && R < acc + ranksForC[c]) { myColor = static_cast<int>(c); break; }
+                        acc += ranksForC[c];
+                    }
+                    MPI_Comm chromComm = MPI_COMM_NULL;
+                    MPI_Comm_split(MPI_COMM_WORLD, myColor, R, &chromComm);
+                    int subR = 0, subW = 1;
+                    MPI_Comm_rank(chromComm, &subR);
+                    MPI_Comm_size(chromComm, &subW);
+
+                    const auto &cg = chroms[static_cast<size_t>(myColor)];
+                    const size_t cn = cg.chunkEnd - cg.chunkBeg;
+                    std::vector<int64_t> cPref(cn + 1, 0);
+                    for (size_t k = 0; k < cn; ++k) {
+                        cPref[k + 1] = cPref[k] + (chunks[cg.chunkBeg + k].end - chunks[cg.chunkBeg + k].start);
+                    }
+                    auto subSplit = [&](int r) -> size_t {
+                        if (r <= 0) return 0;
+                        if (r >= subW) return cn;
+                        int64_t tgt = (cPref[cn] * r) / subW;
+                        return static_cast<size_t>(std::distance(cPref.begin(), std::lower_bound(cPref.begin(), cPref.end(), tgt)));
+                    };
+                    const size_t sBeg = cg.chunkBeg + subSplit(subR);
+                    const size_t sEnd = cg.chunkBeg + subSplit(subR + 1);
+                    const int64_t cEffBs = (batchSize > 0)
+                        ? batchSize
+                        : std::max<int64_t>(1, (static_cast<int64_t>(cn) + numBatches - 1) / numBatches);
+                    std::vector<uint8_t> flat;
+                    exportChunkSlice(batchExporter, sBeg, sEnd, cg.chunkBeg, cEffBs, gzipChrom, flat);
+                    fs::path outP = fs::path(perChromOutDir) / (sanitizeChromFilename(cg.seqName) + ext);
+                    writeOrderedOnComm(chromComm, outP.string(), flat, eofBlk);
+                    MPI_Comm_free(&chromComm);
+                }
+            }
+
+            mpi.barrier();
+            if (R == 0) {
+                fs::path mfPath = fs::path(perChromOutDir) / "maf_manifest.tsv";
+                std::ostringstream oss;
+                oss << "seq_name\tlength\tchunks\tfile\n";
+                for (const auto &cg : chroms) {
+                    oss << cg.seqName << "\t" << cg.totalBp << "\t" << (cg.chunkEnd - cg.chunkBeg)
+                        << "\t" << (sanitizeChromFilename(cg.seqName) + ext) << "\n";
+                }
+                std::string s = oss.str();
+                std::vector<uint8_t> vb(s.begin(), s.end());
+                writeFileAtomicLocal(mfPath, vb, {}, 0);
+            }
+            mpi.barrier();
+
+            if (R == 0 && !logFilePath.empty()) {
+                std::ofstream lf(logFilePath, std::ios::out | std::ios::app);
+                lf << "[rabbit-cactus-hal2maf-mpi] Exported " << chroms.size() << " chromosomes (" << nChunks
+                   << " chunks) across " << W << " MPI ranks x " << threadsPerRank
+                   << " threads to " << perChromOutDir
+                   << " (manifestTocBcast=" << hasManifestToc
+                   << ", r0_shardFdOpens=" << aln.shardFdTotalOpens()
+                   << ", r0_shardFdPeak=" << aln.shardFdPeakOpen() << ")\n";
+            }
+            return 0;
+        }
+
+        const bool isGzip = endsWith(outputMaf, ".gz");
+        std::vector<uint8_t> myFlatPayload;
+
+        if (myCount > 0) {
+            ChalMafBatchExporter batchExporter(aln, baseMafOpts, threadsPerRank);
+            exportChunkSlice(batchExporter, cBegin, cEnd, 0u, effBatchSize, isGzip, myFlatPayload);
         }
 
         std::vector<uint8_t> eofBlk;
@@ -343,7 +618,10 @@ int main(int argc, char **argv) {
         if (mpi.rank() == 0 && !logFilePath.empty()) {
             std::ofstream lf(logFilePath, std::ios::out | std::ios::app);
             lf << "[rabbit-cactus-hal2maf-mpi] Exported " << nChunks << " chunks across "
-               << mpi.world_size() << " MPI ranks x " << threadsPerRank << " threads to " << outputMaf << "\n";
+               << mpi.world_size() << " MPI ranks x " << threadsPerRank << " threads to " << outputMaf
+               << " (manifestTocBcast=" << hasManifestToc
+               << ", r0_shardFdOpens=" << aln.shardFdTotalOpens()
+               << ", r0_shardFdPeak=" << aln.shardFdPeakOpen() << ")\n";
         }
         return 0;
     } catch (const std::exception &e) {

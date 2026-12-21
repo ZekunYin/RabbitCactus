@@ -11,6 +11,9 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <mutex>
 #include <omp.h>
 #include <sstream>
@@ -68,14 +71,17 @@ struct MafContext {
     std::vector<std::vector<uint32_t>> genomeSeqToSortKey; // [gIdx][seqIdx] -> sortKey
     hal_index_t effectiveMaxBlockLen = 1000;
 
-    // On-demand / streaming shard state (activated automatically for large B10K sharded trees or RC_CHAL_STREAM_SHARDS=1)
+    // On-demand / streaming shard state (Phase 2.2: true bounded LRU cache < 32 GiB!)
     bool streamingShards = false;
     uint64_t dnaCacheBudgetBytes = 8ULL << 30;
     uint64_t segCacheBudgetBytes = 24ULL << 30;
     mutable std::atomic<uint64_t> loadedDnaBytes{0};
     mutable std::atomic<uint64_t> loadedSegBytes{0};
+    mutable std::atomic<uint64_t> accessTick{1};
     mutable std::unique_ptr<std::atomic<uint8_t>[]> segState;
     mutable std::unique_ptr<std::atomic<uint8_t>[]> dnaState;
+    mutable std::unique_ptr<std::atomic<uint64_t>[]> segLastTick;
+    mutable std::unique_ptr<std::atomic<uint64_t>[]> dnaLastTick;
     mutable std::mutex segLocks[64];
     mutable std::mutex dnaLocks[64];
 
@@ -86,6 +92,9 @@ struct MafContext {
     inline void ensureGenomeSegs(int32_t gIdx) const {
         const size_t idx = static_cast<size_t>(gIdx);
         if (__builtin_expect(segState[idx].load(std::memory_order_acquire) == 2, 1)) {
+            if (streamingShards) {
+                segLastTick[idx].store(accessTick.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+            }
             return;
         }
         std::lock_guard<std::mutex> lk(segLocks[idx & 63u]);
@@ -94,6 +103,7 @@ struct MafContext {
             aln.loadGenomeBot(gIdx, 1);
             const ChalGenome &g = aln.genomes[idx];
             loadedSegBytes.fetch_add(g.topBlob.rawSize + g.botBlob.rawSize, std::memory_order_relaxed);
+            segLastTick[idx].store(accessTick.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
             segState[idx].store(2, std::memory_order_release);
         }
     }
@@ -101,6 +111,9 @@ struct MafContext {
     inline void ensureGenomeDna(int32_t gIdx, int numThreads = 1) const {
         const size_t idx = static_cast<size_t>(gIdx);
         if (__builtin_expect(dnaState[idx].load(std::memory_order_acquire) == 2, 1)) {
+            if (streamingShards) {
+                dnaLastTick[idx].store(accessTick.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+            }
             return;
         }
         std::lock_guard<std::mutex> lk(dnaLocks[idx & 63u]);
@@ -108,54 +121,86 @@ struct MafContext {
             aln.loadGenomeDna(gIdx, numThreads);
             const ChalGenome &g = aln.genomes[idx];
             loadedDnaBytes.fetch_add(g.dnaPacked.size(), std::memory_order_relaxed);
+            dnaLastTick[idx].store(accessTick.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
             dnaState[idx].store(2, std::memory_order_release);
         }
     }
 
     // Must ONLY be called at synchronized chunk/wave boundaries when zero worker threads are traversing `aln`!
+    // Phase 2.2: True LRU eviction down to 75% watermark so hot clade shards stay warm while RAM stays < 32 GiB!
     void evictStreamingCachesIfNeeded() {
         if (!streamingShards) {
             return;
         }
         const size_t nGen = aln.genomes.size();
+        bool evictedAny = false;
+
         if (loadedDnaBytes.load(std::memory_order_relaxed) > dnaCacheBudgetBytes) {
+            const uint64_t target = (dnaCacheBudgetBytes * 3ULL) / 4ULL;
+            std::vector<std::pair<uint64_t, size_t>> loaded;
             for (size_t i = 0; i < nGen; ++i) {
                 if (static_cast<int32_t>(i) == refGenomeIdx) continue;
                 if (dnaState[i].load(std::memory_order_relaxed) == 2) {
-                    ChalGenome &g = aln.genomes[i];
-                    const uint64_t sz = g.dnaPacked.size();
-                    std::vector<uint8_t>().swap(g.dnaPacked);
-                    g.dnaLoaded = false;
-                    dnaState[i].store(0, std::memory_order_relaxed);
-                    uint64_t cur = loadedDnaBytes.load(std::memory_order_relaxed);
-                    loadedDnaBytes.store((cur >= sz) ? (cur - sz) : 0ULL, std::memory_order_relaxed);
+                    loaded.emplace_back(dnaLastTick[i].load(std::memory_order_relaxed), i);
                 }
             }
+            std::sort(loaded.begin(), loaded.end());
+            uint64_t cur = loadedDnaBytes.load(std::memory_order_relaxed);
+            for (const auto &pr : loaded) {
+                if (cur <= target && cur <= dnaCacheBudgetBytes) break;
+                ChalGenome &g = aln.genomes[pr.second];
+                const uint64_t sz = g.dnaPacked.size();
+                std::vector<uint8_t>().swap(g.dnaPacked);
+                std::vector<char>().swap(g.dnaAscii);
+                g.dnaLoaded = false;
+                dnaState[pr.second].store(0, std::memory_order_relaxed);
+                cur = (cur >= sz) ? (cur - sz) : 0ULL;
+                evictedAny = true;
+            }
+            loadedDnaBytes.store(cur, std::memory_order_relaxed);
         }
+
         if (loadedSegBytes.load(std::memory_order_relaxed) > segCacheBudgetBytes) {
+            const uint64_t target = (segCacheBudgetBytes * 3ULL) / 4ULL;
+            std::vector<std::pair<uint64_t, size_t>> loaded;
             for (size_t i = 0; i < nGen; ++i) {
                 if (static_cast<int32_t>(i) == refGenomeIdx) continue;
                 if (segState[i].load(std::memory_order_relaxed) == 2) {
-                    ChalGenome &g = aln.genomes[i];
-                    const uint64_t sz = g.topBlob.rawSize + g.botBlob.rawSize;
-                    std::vector<hal_index_t>().swap(g.topStart);
-                    std::vector<hal_index_t>().swap(g.topBottomParse);
-                    std::vector<hal_index_t>().swap(g.topNextParalogy);
-                    std::vector<hal_index_t>().swap(g.topParent);
-                    std::vector<uint8_t>().swap(g.topParentRev);
-                    std::vector<hal_index_t>().swap(g.botStart);
-                    std::vector<hal_index_t>().swap(g.botTopParse);
-                    std::vector<hal_index_t>().swap(g.botChildIdx);
-                    std::vector<uint8_t>().swap(g.botChildRev);
-                    g.topLoaded = false;
-                    g.botLoaded = false;
-                    g.needsParseCrossLink = (g.numTopSegs > 0 && g.numBotSegs > 0);
-                    segState[i].store(0, std::memory_order_relaxed);
-                    uint64_t cur = loadedSegBytes.load(std::memory_order_relaxed);
-                    loadedSegBytes.store((cur >= sz) ? (cur - sz) : 0ULL, std::memory_order_relaxed);
+                    loaded.emplace_back(segLastTick[i].load(std::memory_order_relaxed), i);
                 }
             }
+            std::sort(loaded.begin(), loaded.end());
+            uint64_t cur = loadedSegBytes.load(std::memory_order_relaxed);
+            for (const auto &pr : loaded) {
+                if (cur <= target && cur <= segCacheBudgetBytes) break;
+                ChalGenome &g = aln.genomes[pr.second];
+                const uint64_t sz = g.topBlob.rawSize + g.botBlob.rawSize;
+                std::vector<hal_index_t>().swap(g.topStart);
+                std::vector<hal_index_t>().swap(g.topBottomParse);
+                std::vector<hal_index_t>().swap(g.topNextParalogy);
+                std::vector<hal_index_t>().swap(g.topParent);
+                std::vector<uint8_t>().swap(g.topParentRev);
+                std::vector<hal_index_t>().swap(g.botStart);
+                std::vector<hal_index_t>().swap(g.botTopParse);
+                std::vector<hal_index_t>().swap(g.botChildIdx);
+                std::vector<uint8_t>().swap(g.botChildRev);
+                g.topLoaded = false;
+                g.botLoaded = false;
+                g.needsParseCrossLink = (g.numTopSegs > 0 && g.numBotSegs > 0);
+                segState[pr.second].store(0, std::memory_order_relaxed);
+                cur = (cur >= sz) ? (cur - sz) : 0ULL;
+                evictedAny = true;
+            }
+            loadedSegBytes.store(cur, std::memory_order_relaxed);
         }
+
+#if defined(__GLIBC__)
+        if (evictedAny) {
+            (void)::malloc_trim(0);
+        }
+#else
+        (void)evictedAny;
+#endif
     }
 
     void init() {
@@ -224,11 +269,15 @@ struct MafContext {
 
         segState = std::make_unique<std::atomic<uint8_t>[]>(nGen);
         dnaState = std::make_unique<std::atomic<uint8_t>[]>(nGen);
+        segLastTick = std::make_unique<std::atomic<uint64_t>[]>(nGen);
+        dnaLastTick = std::make_unique<std::atomic<uint64_t>[]>(nGen);
         uint64_t estEmitDnaBytes = 0;
         uint64_t estScopeSegBytes = 0;
         for (size_t i = 0; i < nGen; ++i) {
             segState[i].store(0, std::memory_order_relaxed);
             dnaState[i].store(0, std::memory_order_relaxed);
+            segLastTick[i].store(0, std::memory_order_relaxed);
+            dnaLastTick[i].store(0, std::memory_order_relaxed);
             if (emitMask[i] || opts.printTree) {
                 estEmitDnaBytes += aln.genomes[i].totalSequenceLength;
             }
@@ -243,9 +292,13 @@ struct MafContext {
             uint64_t cap = std::strtoull(capEnv, nullptr, 10);
             dnaCacheBudgetBytes = cap;
             segCacheBudgetBytes = cap;
+        } else if (const char *gibEnv = std::getenv("RC_MAF_CACHE_GIB"); gibEnv && gibEnv[0] != '\0') {
+            uint64_t tot = std::max<uint64_t>(1ULL, std::strtoull(gibEnv, nullptr, 10)) << 30;
+            dnaCacheBudgetBytes = std::max<uint64_t>(256ULL << 20, tot / 4ULL);
+            segCacheBudgetBytes = tot - dnaCacheBudgetBytes;
         }
         streamingShards = forceStream ||
-                          (aln.isSharded && (estEmitDnaBytes > (16ULL << 30) || estScopeSegBytes > (32ULL << 30))) ||
+                          (aln.isSharded && (estEmitDnaBytes > dnaCacheBudgetBytes || estScopeSegBytes > segCacheBudgetBytes)) ||
                           (estEmitDnaBytes > (32ULL << 30));
 
         if (streamingShards) {
