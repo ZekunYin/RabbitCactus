@@ -170,6 +170,12 @@ def main():
             ("np4_brokerCore_oomGuard", 4,
              {"RC_MPI_BROKER_DEDICATED_CORE": "1", "RC_MPI_MAX_CONS_PER_NODE": "1", "RC_MPI_FORCE_L2": "1"},
              []),
+            ("np2_numaLocalCaf_elastic", 2,
+             {"RC_MPI_CAF_NUMA_LOCAL": "force", "RC_MPI_FORCE_L1": "1"},
+             []),
+            ("np2_numaLocalCaf_barExpand", 2,
+             {"RC_MPI_CAF_NUMA_LOCAL": "force", "RC_MPI_DIST_BAR": "1", "RC_MPI_FORCE_L2": "1"},
+             []),
         ]
         print("  [2/5] Verifying L1, L2, adaptive, Zygote dualSub=2, --dedicatedCoord, OOM guard, & Dist-BAR v2...", flush=True)
         for label, np, extra, extra_cli in cases:
@@ -196,6 +202,10 @@ def main():
                 assert "distBarGrants=" in log_text and "distBarGrants=0" not in log_text, f"Expected Dist-BAR v2 grants in {log_text}"
             if label == "np4_brokerCore_oomGuard":
                 assert "brokerCpu=-1" not in log_text, f"Expected dedicated brokerCpu>=0 in {log_text}"
+            if label in ("np2_numaLocalCaf_elastic", "np2_numaLocalCaf_barExpand"):
+                assert "cafNumaLocal=1(" in log_text, f"Expected cafNumaLocal=1 in {log_text}"
+            if label == "np2_numaLocalCaf_barExpand":
+                assert "distBarGrants=" in log_text and "distBarGrants=0" not in log_text, f"Expected Dist-BAR expand in {log_text}"
             summary = [ln for ln in log_text.splitlines() if "v10-B10K" in ln]
             print(f"        [OK] {label}: exact SHA-256! {summary[-1] if summary else ''}", flush=True)
 

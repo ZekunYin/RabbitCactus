@@ -459,9 +459,30 @@ struct MpiRankCpuTopology {
     int              nodePhysCores = 1; /* Physical cores available on this node (capped by --maxCores) */
     int              brokerCpu     = -1; /* Phase 1.1: Dedicated physical core for Rank 0 MpiCommBroker (-1 = shared) */
     /* Disjoint sub-worker groups strictly within NUMA boundaries (zero cross-UPI TargetIndex lookups!) */
-    std::vector<std::vector<int>> subSmtCpus;       /* Active CPUs for sub-worker s */
-    std::vector<int>              subNumaGroup;     /* Dense NUMA group index [0..numaGroupSmtCpus.size()-1] */
-    std::vector<std::vector<int>> numaGroupSmtCpus; /* Full active CPUs of each NUMA group */
+    std::vector<std::vector<int>> subSmtCpus;        /* Active CPUs for sub-worker s */
+    std::vector<int>              subNumaGroup;      /* Dense NUMA group index [0..numaGroupSmtCpus.size()-1] */
+    std::vector<std::vector<int>> numaGroupSmtCpus;  /* Full active CPUs of each NUMA group */
+    std::vector<std::vector<int>> numaGroupPhysCpus; /* Physical CPUs of each owned NUMA domain (for NUMA-local CAF!) */
+
+    bool hasMultiNumaCaf() const noexcept {
+        if (const char *e = std::getenv("RC_MPI_CAF_NUMA_LOCAL"); e && e[0] != '\0') {
+            if (std::strcmp(e, "force") == 0) return physCpus.size() >= 2u;
+            if (std::atoi(e) == 0) return false;
+        }
+        return numaGroupPhysCpus.size() >= 2u && numaGroupPhysCpus[0].size() >= 4u;
+    }
+
+    std::vector<int> cafPinCpus() const {
+        if (numaGroupPhysCpus.size() >= 2u && numaGroupPhysCpus[0].size() >= 4u) {
+            return numaGroupPhysCpus[0];
+        }
+        if (const char *e = std::getenv("RC_MPI_CAF_NUMA_LOCAL");
+            e && std::strcmp(e, "force") == 0 && physCpus.size() >= 2u) {
+            return std::vector<int>(physCpus.begin(),
+                                    physCpus.begin() + static_cast<ptrdiff_t>(physCpus.size() / 2u));
+        }
+        return physCpus;
+    }
 };
 
 static bool isSmtOptInMpi(const char *specificEnv) {
@@ -654,6 +675,15 @@ static MpiRankCpuTopology discoverRankTopology(int nodeLocalRank, int nodeLocalS
         if (!kv.second.empty()) numaLists.push_back(std::move(kv.second));
     }
     const size_t nNumaOwn = numaLists.size();
+    topo.numaGroupPhysCpus.reserve(nNumaOwn);
+    for (size_t g = 0; g < nNumaOwn; ++g) {
+        std::vector<int> gPhys;
+        gPhys.reserve(numaLists[g].size());
+        for (const auto &ac : numaLists[g]) {
+            gPhys.push_back(ac.siblings[0]);
+        }
+        if (!gPhys.empty()) topo.numaGroupPhysCpus.push_back(std::move(gPhys));
+    }
 
     std::vector<int> perNumaSplits(nNumaOwn, 1);
     bool enableCompanions = false;
@@ -2077,13 +2107,17 @@ private:
     std::string       fatalErr_;
 };
 
-/* Run `rabbit-consolidated` in Dist-BAR coordinator mode via Pre-MPI Zygote + MpiCommBroker! */
+/* Run `rabbit-consolidated` in Dist-BAR coordinator mode via Pre-MPI Zygote + MpiCommBroker!
+ * On multi-NUMA ranks (e.g. nc-e 1 rank/node = 2x24C), pins CAF strictly to 1 NUMA domain so
+ * PinchGraph/Cactus pages stay local (zero cross-UPI pointer chasing), then expands to full
+ * rank physical/SMT CPUs at the BAR handshake right before extendFlowers + Dist-BAR + Ref + c2h! */
 static std::string runOwnerConsolidatedDistBarZygote(const std::vector<std::string> &consCmd,
                                                      const std::string &cwd,
                                                      const std::string &cfgXml,
                                                      uint32_t ancIdx,
                                                      const std::vector<int> &teamRanks,
-                                                     const std::vector<int> &pinCpus,
+                                                     const MpiRankCpuTopology &topo,
+                                                     int maxConsCores,
                                                      MpiCommBroker &broker,
                                                      const std::function<void()> &onEarlyRef) {
     const uint64_t chCfg  = (static_cast<uint64_t>(ancIdx) << 8) | 1ULL;
@@ -2098,12 +2132,21 @@ static std::string runOwnerConsolidatedDistBarZygote(const std::vector<std::stri
     int parentToCoord[2] = {-1, -1};
     int errPipe[2]       = {-1, -1};
     int refPipe[2]       = {-1, -1};
+    int notifyPipe[2]    = {-1, -1};
+    int ackPipe[2]       = {-1, -1};
     if (::pipe2(coordToParent, O_CLOEXEC) != 0 || ::pipe2(parentToCoord, O_CLOEXEC) != 0 ||
         ::pipe2(errPipe, O_CLOEXEC) != 0) {
         throw std::runtime_error("pipe2 failed in Dist-BAR coordinator");
     }
     bool useRefPipe = static_cast<bool>(onEarlyRef);
     if (useRefPipe && ::pipe2(refPipe, O_CLOEXEC) != 0) useRefPipe = false;
+
+    const bool numaLocalCaf = topo.hasMultiNumaCaf();
+    const std::vector<int> launchPin = numaLocalCaf ? topo.cafPinCpus() : topo.physCpus;
+    bool useBarExpand = numaLocalCaf;
+    if (useBarExpand && (::pipe2(notifyPipe, O_CLOEXEC) != 0 || ::pipe2(ackPipe, O_CLOEXEC) != 0)) {
+        useBarExpand = false;
+    }
 
     std::vector<std::pair<std::string, std::string>> env = {
         {"RC_BAR_TEAM_SIZE", std::to_string(teamRanks.size())}
@@ -2112,15 +2155,20 @@ static std::string runOwnerConsolidatedDistBarZygote(const std::vector<std::stri
         {"RC_BAR_COORD_OUT_FD", coordToParent[1]},
         {"RC_BAR_COORD_IN_FD",  parentToCoord[0]}
     };
+    if (useBarExpand) {
+        passFds.emplace_back("RC_CONS_BAR_NOTIFY_FD", notifyPipe[1]);
+        passFds.emplace_back("RC_CONS_BAR_ACK_FD",    ackPipe[0]);
+    }
     if (useRefPipe) passFds.emplace_back("RC_CONS_REF_READY_FD", refPipe[1]);
 
     ZygoteAsyncChild child = ZygoteClient::spawnAsync(
-        consCmd, cwd, env, pinCpus, -1, -1, errPipe[1], passFds);
+        consCmd, cwd, env, launchPin, -1, -1, errPipe[1], passFds);
 
     ::close(coordToParent[1]);
     ::close(parentToCoord[0]);
     ::close(errPipe[1]);
-    if (useRefPipe) ::close(refPipe[1]);
+    if (useBarExpand) { ::close(notifyPipe[1]); ::close(ackPipe[0]); }
+    if (useRefPipe)   ::close(refPipe[1]);
 
     std::string errBytes;
     std::thread errThread([fd = errPipe[0], &errBytes]() {
@@ -2133,6 +2181,33 @@ static std::string runOwnerConsolidatedDistBarZygote(const std::vector<std::stri
         }
         ::close(fd);
     });
+
+    std::thread barWaiter;
+    if (useBarExpand) {
+        barWaiter = std::thread([&]() {
+            uint8_t tag = 0;
+            if (readPipeExactMpi(notifyPipe[0], &tag, 1) && tag == static_cast<uint8_t>('B')) {
+                const bool allowSmtBar = isSmtOptInMpi("RC_BAR_SMT");
+                const bool useSmtBar   = allowSmtBar &&
+                                         (topo.hwSmtCpus.size() > topo.physCpus.size()) &&
+                                         (topo.hwSmtCpus.size() <= 256u);
+                RcConsBarGrantWire grant{};
+                const int physGrant = std::max(1, std::min(maxConsCores, topo.numPhys));
+                const int barGrant  = useSmtBar ? std::min<int>(256, static_cast<int>(topo.hwSmtCpus.size())) : physGrant;
+                grant.granted_threads = barGrant;
+                const auto &barCpus   = useSmtBar ? topo.hwSmtCpus : topo.physCpus;
+                grant.num_cpus        = std::min<int>(256, static_cast<int>(barCpus.size()));
+                for (int i = 0; i < grant.num_cpus; ++i) grant.cpus[i] = barCpus[static_cast<size_t>(i)];
+
+                grant.post_threads  = physGrant;
+                grant.post_num_cpus = std::min<int>(256, static_cast<int>(topo.physCpus.size()));
+                for (int i = 0; i < grant.post_num_cpus; ++i) grant.post_cpus[i] = topo.physCpus[static_cast<size_t>(i)];
+                (void)writePipeExactMpi(ackPipe[1], &grant, sizeof(grant));
+            }
+            ::close(notifyPipe[0]);
+            ::close(ackPipe[1]);
+        });
+    }
 
     std::thread refWatcher;
     if (useRefPipe) {
@@ -2276,6 +2351,7 @@ static std::string runOwnerConsolidatedDistBarZygote(const std::vector<std::stri
     ::close(coordToParent[0]);
     ::close(parentToCoord[1]);
     errThread.join();
+    if (barWaiter.joinable()) barWaiter.join();
     if (refWatcher.joinable()) refWatcher.join();
 
     int rc = child.waitExit();
@@ -2388,7 +2464,10 @@ static std::string runElasticConsolidatedZygote(const std::vector<std::string> &
     int errPipe[2]    = {-1, -1};
 
     if (::pipe2(errPipe, O_CLOEXEC) != 0) throw std::runtime_error("pipe2(errPipe) failed");
-    const bool useHandshake = overlapWithAlign && (topo.numPhys >= 4);
+    const bool numaLocalCaf = topo.hasMultiNumaCaf();
+    const std::vector<int> cafPin = numaLocalCaf ? topo.cafPinCpus() : topo.physCpus;
+    const int cafCap = std::max(1, std::min(maxConsCores, static_cast<int>(cafPin.size())));
+    const bool useHandshake = (overlapWithAlign && (topo.numPhys >= 4)) || numaLocalCaf;
     if (useHandshake) {
         if (::pipe2(notifyPipe, O_CLOEXEC) != 0 || ::pipe2(ackPipe, O_CLOEXEC) != 0) {
             ::close(errPipe[0]); ::close(errPipe[1]);
@@ -2407,8 +2486,9 @@ static std::string runElasticConsolidatedZygote(const std::vector<std::string> &
             if (mp != MAP_FAILED) {
                 leasePtr = static_cast<RcConsLiveLeaseWire *>(mp);
                 *leasePtr = RcConsLiveLeaseWire{};
-                const int initT = std::max(1, std::min(8, topo.numPhys));
-                writeLiveLease(leasePtr, initT, {}, std::min(maxConsCores, topo.numPhys), topo.physCpus);
+                const int initT = overlapWithAlign ? std::max(1, std::min(8, cafCap)) : cafCap;
+                writeLiveLease(leasePtr, initT, numaLocalCaf ? cafPin : std::vector<int>{},
+                               std::min(maxConsCores, topo.numPhys), topo.physCpus);
             } else {
                 ::close(leaseFd);
                 leaseFd = -1;
@@ -2424,9 +2504,8 @@ static std::string runElasticConsolidatedZygote(const std::vector<std::string> &
     }
     if (useRefPipe) passFds.emplace_back("RC_CONS_REF_READY_FD", refPipe[1]);
 
-    const std::vector<int> &launchPin = topo.physCpus;
     ZygoteAsyncChild child = ZygoteClient::spawnAsync(
-        consCmd, cwd, {}, launchPin, -1, -1, errPipe[1], passFds);
+        consCmd, cwd, {}, cafPin, -1, -1, errPipe[1], passFds);
 
     ::close(errPipe[1]);
     if (useHandshake) { ::close(notifyPipe[1]); ::close(ackPipe[0]); }
@@ -3349,9 +3428,13 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
 
         const bool useDistBar   = (barTeam.size() >= 2u);
         const bool needRefDown  = (staticConsumerCount[sp.eventName] > 0);
+        const bool numaLocalCaf = topo.hasMultiNumaCaf();
+        const int  cafLocalCap  = numaLocalCaf
+                                      ? std::max(1, std::min(rankConsCap, static_cast<int>(topo.cafPinCpus().size())))
+                                      : rankConsCap;
         const int  initThreads  = useDistBar
-                                      ? rankConsCap
-                                      : ((topo.numPhys >= 4) ? std::max(1, std::min(8, topo.numPhys)) : rankConsCap);
+                                      ? cafLocalCap
+                                      : ((topo.numPhys >= 4) ? std::max(1, std::min(8, cafLocalCap)) : cafLocalCap);
 
         std::vector<std::string> consCmd = {
             bins.consolidatedBin,
@@ -3406,7 +3489,7 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             alignEngine.waitUntilAlignIdleForBar();
             try {
                 consErrBytes = runOwnerConsolidatedDistBarZygote(
-                    consCmd, ancDir.string(), cfgXml, ancIdx, barTeam, topo.physCpus, broker, earlyCb);
+                    consCmd, ancDir.string(), cfgXml, ancIdx, barTeam, topo, rankConsCap, broker, earlyCb);
             } catch (...) {
                 alignEngine.setBarPause(false);
                 throw;
@@ -3463,11 +3546,14 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
     };
 
     if (R == 0) {
+        const bool r0NumaCaf = topo.hasMultiNumaCaf();
+        const size_t r0CafCpus = r0NumaCaf ? topo.cafPinCpus().size() : topo.physCpus.size();
         logMsg("[rabbit-cactus-mpi v10-B10K] Init " + std::to_string(W) + " ranks (" +
                std::to_string(mpi.num_nodes()) + " nodes): r0 phys=" + std::to_string(topo.numPhys) +
                "C, lastzT=" + std::to_string(topo.numSmt) + "T, companions=" +
                std::to_string(alignEngine.numSubWorkers()) + " across " +
-               std::to_string(alignEngine.numNumaGroups()) + " NUMA group(s), nodeMem=" +
+               std::to_string(alignEngine.numNumaGroups()) + " NUMA group(s), cafNumaLocal=" +
+               (r0NumaCaf ? "1" : "0") + "(" + std::to_string(r0CafCpus) + "C), nodeMem=" +
                std::to_string(nodeMemGiB) + "GiB, dedicatedCoord=" + (dedicatedCoord ? "1" : "0") +
                ", brokerCpu=" + std::to_string(topo.brokerCpu) +
                ", maxBarHelpers=" + std::to_string(maxBarHelpers) +
