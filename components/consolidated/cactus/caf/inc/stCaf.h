@@ -156,6 +156,11 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
         bool attachEndsInFlower, int64_t minLengthForChromosome, double proportionOfUnalignedBasesForNewChromosome,
         bool breakChainsAtReverseTandems, int64_t maximumMedianSpacingBetweenLinkedEnds);
 
+stCafComponentGraphs *stCaf_buildComponentCactusGraphsFiltered(Flower *flower, stPinchThreadSet *threadSet,
+        bool attachEndsInFlower, int64_t minLengthForChromosome, double proportionOfUnalignedBasesForNewChromosome,
+        bool breakChainsAtReverseTandems, int64_t maximumMedianSpacingBetweenLinkedEnds,
+        const uint8_t *dirtyThreads, int64_t dirtyThreadsLen);
+
 void stCaf_destructComponentCactusGraphs(stCafComponentGraphs *cg);
 
 ///////////////////////////////////////////////////////////////////////////

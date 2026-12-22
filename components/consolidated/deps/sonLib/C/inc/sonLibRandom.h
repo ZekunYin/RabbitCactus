@@ -51,6 +51,12 @@ int64_t st_randomInt64(int64_t min, int64_t max);
 double st_random(void);
 
 /*
+ * O(1) exact advance of the thread-local splitmix64 generator by n draws
+ * (mathematically identical to calling st_random() n times).
+ */
+void st_randomSkip(int64_t n);
+
+/*
  * Returns a random value from a list.
  */
 void *st_randomChoice(stList *list);

@@ -321,7 +321,7 @@ void B10kDagCoordinator::enqueuePairMicroBatches(uint32_t ancIdx,
         const uint32_t effW    = std::max<uint32_t>(1u, (W + effAncs - 1u) / effAncs);
         const uint32_t desiredTotalBatches = std::max<uint32_t>(effW * 3u, numChunksA);
         const uint32_t batchesPerA = std::max<uint32_t>(1u, (desiredTotalBatches + numChunksA - 1u) / numChunksA);
-        const uint32_t qCap = (effAncs >= 16u && effW <= 2u) ? 8u : 4u;
+        const uint32_t qCap = (effAncs >= 16u && effW <= 2u) ? 8u : ((numChunksA >= effW) ? 6u : 4u);
         qPerBatch = std::max<uint32_t>(1u, (numChunksB + batchesPerA - 1u) / batchesPerA);
         qPerBatch = std::min<uint32_t>(qPerBatch, qCap);
     }
@@ -332,9 +332,12 @@ void B10kDagCoordinator::enqueuePairMicroBatches(uint32_t ancIdx,
     for (uint32_t ia = 0; ia < numChunksA; ++ia) {
         const uint64_t tKey = targetChunkKey(tgtEvId, ia);
         auto &wdq = warmBatches_[tKey];
-        const bool wasUnclaimed = wdq.empty() && (targetInFlightCount_[tKey] == 0u) &&
-                                  (targetWarmOwner_.find(tKey) == targetWarmOwner_.end());
+        const bool isUnowned = (targetInFlightCount_[tKey] == 0u) &&
+                               (targetWarmOwner_.find(tKey) == targetWarmOwner_.end());
+        const bool prependHighPri = !wdq.empty() && (nd.distToRoot > batches_[wdq.front()].distToRoot);
         bool pushedHead = false;
+        std::vector<uint32_t> newBids;
+        if (prependHighPri) newBids.reserve((numChunksB + qPerBatch - 1u) / qPerBatch);
         for (uint32_t ib = 0; ib < numChunksB; ib += qPerBatch) {
             const uint32_t qEnd = std::min<uint32_t>(numChunksB, ib + qPerBatch);
             const uint32_t bid  = static_cast<uint32_t>(batches_.size());
@@ -343,13 +346,22 @@ void B10kDagCoordinator::enqueuePairMicroBatches(uint32_t ancIdx,
                 tgtEvId, qryEvId, nd.distToRoot, nd.treeHeight, false, false
             });
             batchHeap_.push(bid);
-            wdq.push_back(bid);
-            if (wasUnclaimed && !pushedHead) {
+            if (prependHighPri) {
+                newBids.push_back(bid);
+            } else {
+                wdq.push_back(bid);
+            }
+            if (isUnowned && !pushedHead) {
                 unclaimedTargetHeap_.push(bid);
                 pushedHead = true;
             }
             ++pendingBatchCount_;
             ++stats_.totalMicroBatches;
+        }
+        if (prependHighPri) {
+            for (auto rit = newBids.rbegin(); rit != newBids.rend(); ++rit) {
+                wdq.push_front(*rit);
+            }
         }
     }
 
@@ -695,12 +707,12 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         return true;
     }
 
-    /* 2. High-priority fast pair post-processing (`trimIngroups` unlocking ogStage+1 / Cons!) */
+    /* 2. High-priority fast pair post-processing (`trimIngroups` unlocking ogStage+1 / Cons!)
+     *    P3: Keep warm TargetIndex ownership across fast trim tasks (trim does not evict LASTZ cache!). */
     if (!trimQueue_.empty()) {
         const TrimTask &frontTt = trimQueue_.front();
         const uint32_t trimDist = (frontTt.ancIdx < ancs_.size()) ? ancs_[frontTt.ancIdx].distToRoot : 0u;
         if (shouldDeferAlignForBarPreempt(trimDist)) return false;
-        releasePrevWarmTarget(rank, UINT64_MAX);
         TrimTask tt = trimQueue_.front();
         trimQueue_.pop_front();
         rs.alignBusy       = true;
@@ -719,13 +731,13 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         return true;
     }
 
-    /* 3. Unmasking (only when --remask / unmaskAction != "none") */
+    /* 3. Unmasking (only when --remask / unmaskAction != "none")
+     *    P3: Keep warm TargetIndex ownership across unmask tasks too. */
     if (!unmaskQueue_.empty()) {
         const uint32_t umDist = (unmaskQueue_.front().first < ancs_.size())
                                     ? ancs_[unmaskQueue_.front().first].distToRoot
                                     : 0u;
         if (shouldDeferAlignForBarPreempt(umDist)) return false;
-        releasePrevWarmTarget(rank, UINT64_MAX);
         auto [ai, igSlot] = unmaskQueue_.front();
         unmaskQueue_.pop_front();
         rs.alignBusy       = true;
@@ -765,10 +777,22 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
             if (itW != warmBatches_.end()) {
                 auto &dq = itW->second;
                 while (!dq.empty() && batches_[dq.front()].dispatched) dq.pop_front();
-                if (!dq.empty() && batches_[dq.front()].distToRoot >= topDist) {
-                    chosenBid = dq.front();
-                    dq.pop_front();
-                    ++stats_.warmTargetHits;
+                if (!dq.empty()) {
+                    if (batches_[dq.front()].distToRoot >= topDist) {
+                        chosenBid = dq.front();
+                        dq.pop_front();
+                        ++stats_.warmTargetHits;
+                    } else {
+                        /* Scan for any same/higher-priority batch sharing this rank's warm TargetIndex! */
+                        for (auto it = dq.begin(); it != dq.end(); ++it) {
+                            if (!batches_[*it].dispatched && batches_[*it].distToRoot >= topDist) {
+                                chosenBid = *it;
+                                dq.erase(it);
+                                ++stats_.warmTargetHits;
+                                break;
+                            }
+                        }
+                    }
                 }
                 if (dq.empty()) warmBatches_.erase(itW);
             }
@@ -795,10 +819,50 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
                 break;
             }
         }
+        bool wasTailSteal = false;
         if (chosenBid == UINT32_MAX) {
-            /* Tail work-stealing: all TargetChunks at topDist have an active/warm owner; steal top! */
-            chosenBid = batchHeap_.top();
-            batchHeap_.pop();
+            /* P3 Balanced Tail Work-Stealing: spread steals across owned TargetChunks at topDist
+             * with the largest (remaining / (1 + inFlight)) ratio instead of piling all stealers
+             * onto the single top targetChunk! */
+            wasTailSteal = true;
+            if (targetWarmOwner_.size() <= 64u) {
+                uint64_t bestKey = 0;
+                double   bestScore = -1.0;
+                for (const auto &kv : targetWarmOwner_) {
+                    auto itW = warmBatches_.find(kv.first);
+                    if (itW == warmBatches_.end()) continue;
+                    auto &dq = itW->second;
+                    while (!dq.empty() && batches_[dq.front()].dispatched) dq.pop_front();
+                    while (!dq.empty() && batches_[dq.back()].dispatched) dq.pop_back();
+                    if (dq.empty()) continue;
+                    uint32_t remHi = 0u;
+                    for (uint32_t b : dq) {
+                        if (!batches_[b].dispatched && batches_[b].distToRoot >= topDist) ++remHi;
+                    }
+                    if (remHi == 0u) continue;
+                    const uint32_t inf = targetInFlightCount_.count(kv.first) ? targetInFlightCount_[kv.first] : 0u;
+                    const double sc = static_cast<double>(remHi) / static_cast<double>(1u + inf);
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        bestKey   = kv.first;
+                    }
+                }
+                if (bestScore > 0.0) {
+                    auto &dq = warmBatches_[bestKey];
+                    for (auto rit = dq.rbegin(); rit != dq.rend(); ++rit) {
+                        if (!batches_[*rit].dispatched && batches_[*rit].distToRoot >= topDist) {
+                            chosenBid = *rit;
+                            dq.erase(std::next(rit).base());
+                            break;
+                        }
+                    }
+                    if (dq.empty()) warmBatches_.erase(bestKey);
+                }
+            }
+            if (chosenBid == UINT32_MAX) {
+                chosenBid = batchHeap_.top();
+                batchHeap_.pop();
+            }
         }
 
         auto &bi = batches_[chosenBid];
@@ -806,9 +870,14 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         if (pendingBatchCount_ > 0) --pendingBatchCount_;
         const uint64_t chosenTKey = targetChunkKey(bi.tgtEvId, bi.chunkA);
         releasePrevWarmTarget(rank, chosenTKey);
-        ++targetInFlightCount_[chosenTKey];
+        const uint32_t prevInf = targetInFlightCount_[chosenTKey];
+        targetInFlightCount_[chosenTKey] = prevInf + 1u;
         if (!rs.consBusy) {
-            targetWarmOwner_[chosenTKey] = rank;
+            /* Do not clobber an active warm owner when tail-stealing! */
+            auto itOw = targetWarmOwner_.find(chosenTKey);
+            if (!wasTailSteal || itOw == targetWarmOwner_.end() || prevInf == 0u) {
+                targetWarmOwner_[chosenTKey] = rank;
+            }
         }
         rs.alignBusy       = true;
         rs.alignDistToRoot = bi.distToRoot;

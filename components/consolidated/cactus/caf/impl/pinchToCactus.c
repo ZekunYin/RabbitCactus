@@ -679,6 +679,15 @@ void stCaf_destructCactusGraph(stCactusGraph *cactusGraph, stPinchThreadSet *thr
 stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchThreadSet *threadSet,
         bool attachEndsInFlower, int64_t minLengthForChromosome, double proportionOfUnalignedBasesForNewChromosome,
         bool breakChainsAtReverseTandems, int64_t maximumMedianSpacingBetweenLinkedEnds) {
+    return stCaf_buildComponentCactusGraphsFiltered(flower, threadSet, attachEndsInFlower,
+            minLengthForChromosome, proportionOfUnalignedBasesForNewChromosome,
+            breakChainsAtReverseTandems, maximumMedianSpacingBetweenLinkedEnds, NULL, 0);
+}
+
+stCafComponentGraphs *stCaf_buildComponentCactusGraphsFiltered(Flower *flower, stPinchThreadSet *threadSet,
+        bool attachEndsInFlower, int64_t minLengthForChromosome, double proportionOfUnalignedBasesForNewChromosome,
+        bool breakChainsAtReverseTandems, int64_t maximumMedianSpacingBetweenLinkedEnds,
+        const uint8_t *dirtyThreads, int64_t dirtyThreadsLen) {
 #if !defined(_OPENMP)
     return NULL;
 #else
@@ -714,6 +723,24 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
     stCaf_attachUnattachedThreadComponents(flower, threadSet, globalDead, attachEndsInFlower,
             minLengthForChromosome, proportionOfUnalignedBasesForNewChromosome);
 
+    /* P2 Dirty-Component Incremental Skip: when dirtyThreads is provided (e.g. recoverable iter >= 1),
+     * ONLY thread components containing at least one thread touched by a deleted block can have changed. */
+    uint8_t *dirtyComp = NULL;
+    int64_t nDirtyComps = nComps;
+    if (dirtyThreads != NULL && dirtyThreadsLen >= nThreads) {
+        dirtyComp = st_calloc((size_t)nComps, sizeof(uint8_t));
+        nDirtyComps = 0;
+        for (int64_t ti = 0; ti < nThreads; ti++) {
+            if (dirtyThreads[ti]) {
+                int64_t tc = rootToComp[stPinchThreadSet_findThreadComponentRoot(parent, ti)];
+                if (!dirtyComp[tc]) {
+                    dirtyComp[tc] = 1;
+                    nDirtyComps++;
+                }
+            }
+        }
+    }
+
     int64_t numAdj = stPinchAdjacencyComponents_getNumber(adjacencyComponents);
     int64_t *adjCount = st_calloc((size_t)nComps, sizeof(int64_t));
     int64_t *adjCompTc = st_malloc((size_t)(numAdj > 0 ? numAdj : 1) * sizeof(int64_t));
@@ -725,7 +752,8 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
             continue;
         }
         int64_t ti = stPinchThread_getIndex(stPinchSegment_getThread(stPinchBlock_getFirst(stPinchEnd_getBlock(c->ends[0]))));
-        adjCompTc[i] = rootToComp[stPinchThreadSet_findThreadComponentRoot(parent, ti)];
+        int64_t tc = rootToComp[stPinchThreadSet_findThreadComponentRoot(parent, ti)];
+        adjCompTc[i] = (dirtyComp != NULL && !dirtyComp[tc]) ? -1 : tc;
     }
     for (int64_t i = 0; i < numAdj; i++) {
         int64_t tc = adjCompTc[i];
@@ -755,8 +783,12 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
         stPinchEnd *e = globalDead->ends[j];
         int64_t ti = stPinchThread_getIndex(stPinchSegment_getThread(stPinchBlock_getFirst(stPinchEnd_getBlock(e))));
         int64_t tc = rootToComp[stPinchThreadSet_findThreadComponentRoot(parent, ti)];
-        deadEndTc[j] = tc;
-        deadCount[tc]++;
+        if (dirtyComp != NULL && !dirtyComp[tc]) {
+            deadEndTc[j] = -1;
+        } else {
+            deadEndTc[j] = tc;
+            deadCount[tc]++;
+        }
     }
 
     stCafComponentGraphs *cg = st_malloc(sizeof(stCafComponentGraphs));
@@ -773,6 +805,7 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
     }
     for (int64_t j = 0; j < globalDead->length; j++) {
         int64_t tc = deadEndTc[j];
+        if (tc < 0) continue;
         stPinchEnd *e = globalDead->ends[j];
         stPinchComponent *ld = &cg->deadEnds[tc];
         ld->ends[ld->length++] = e;
@@ -792,6 +825,7 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
     const int64_t giantCompAdjThresh = 65536;
     #pragma omp parallel for schedule(dynamic, 16)
     for (int64_t tc = 0; tc < nComps; tc++) {
+        if (dirtyComp != NULL && !dirtyComp[tc]) continue;
         int64_t aStart = adjOffsets[tc], aEnd = adjOffsets[tc + 1];
         if (aEnd - aStart >= giantCompAdjThresh) continue;
         stPinchComponent *ld = &cg->deadEnds[tc];
@@ -826,6 +860,7 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
         cg->startNodes[tc] = startNode;
     }
     for (int64_t tc = 0; tc < nComps; tc++) {
+        if (dirtyComp != NULL && !dirtyComp[tc]) continue;
         int64_t aStart = adjOffsets[tc], aEnd = adjOffsets[tc + 1];
         if (aEnd - aStart < giantCompAdjThresh) continue;
         stPinchComponent *ld = &cg->deadEnds[tc];
@@ -865,13 +900,18 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
     if (breakChainsAtReverseTandems) {
         stPinchThreadSet_clearEndData(threadSet);
         for (int64_t tc = 0; tc < nComps; tc++) {
+            if (cg->graphs[tc] == NULL) continue;
             stCaf_parallelPrememoTandems(cg->graphs[tc]);
         }
-        #pragma omp parallel for schedule(dynamic, 16)
-        for (int64_t tc = 0; tc < nComps; tc++) {
+        #pragma omp parallel
+        {
             stPinchSortedSegmentsCache *cache = stPinchSortedSegmentsCache_construct();
-            cg->startNodes[tc] = stCactusGraph_breakChainsByEndsNotInChains(
-                cg->graphs[tc], cg->startNodes[tc], stCaf_mergeNodeObjects, stCaf_reversalAtEndMT, cache);
+            #pragma omp for schedule(dynamic, 16)
+            for (int64_t tc = 0; tc < nComps; tc++) {
+                if (cg->graphs[tc] == NULL) continue;
+                cg->startNodes[tc] = stCactusGraph_breakChainsByEndsNotInChains(
+                    cg->graphs[tc], cg->startNodes[tc], stCaf_mergeNodeObjects, stCaf_reversalAtEndMT, cache);
+            }
             stPinchSortedSegmentsCache_destruct(cache);
         }
     }
@@ -881,22 +921,28 @@ stCafComponentGraphs *stCaf_buildComponentCactusGraphs(Flower *flower, stPinchTh
     if (maximumMedianSpacingBetweenLinkedEnds < INT64_MAX) {
         stPinchThreadSet_clearEndData(threadSet);
         for (int64_t tc = 0; tc < nComps; tc++) {
+            if (cg->graphs[tc] == NULL) continue;
             stCaf_parallelPrememoMedian(cg->graphs[tc], maximumMedianSpacingBetweenLinkedEnds);
         }
-        #pragma omp parallel for schedule(dynamic, 16)
-        for (int64_t tc = 0; tc < nComps; tc++) {
+        #pragma omp parallel
+        {
             MedianBreakArgs args = { maximumMedianSpacingBetweenLinkedEnds, stPinchSortedSegmentsCache_construct() };
-            cg->startNodes[tc] = stCactusGraph_breakChainsByEndsNotInChains(
-                cg->graphs[tc], cg->startNodes[tc], stCaf_mergeNodeObjects, stCaf_breakAtTooGreatEnoughMedianSeparation, &args);
+            #pragma omp for schedule(dynamic, 16)
+            for (int64_t tc = 0; tc < nComps; tc++) {
+                if (cg->graphs[tc] == NULL) continue;
+                cg->startNodes[tc] = stCactusGraph_breakChainsByEndsNotInChains(
+                    cg->graphs[tc], cg->startNodes[tc], stCaf_mergeNodeObjects, stCaf_breakAtTooGreatEnoughMedianSeparation, &args);
+            }
             stPinchSortedSegmentsCache_destruct(args.cache);
         }
     }
     double tMedian = stCaf_now() - t0;
     if (getenv("RC_CONS_TIMING") != NULL && flower_getName(flower) == 0) {
-        st_logInfo("caf-timing: comp-graphs nComps=%" PRIi64 " attachEnds %.3fs adj %.3fs setup %.3fs build+collapse+bridges %.3fs tandems %.3fs median %.3fs\n",
-                   nComps, tAttachEnds, tAdj, tSetup, tCollapse, tTandems, tMedian);
+        st_logInfo("caf-timing: comp-graphs nComps=%" PRIi64 " dirty=%" PRIi64 " attachEnds %.3fs adj %.3fs setup %.3fs build+collapse+bridges %.3fs tandems %.3fs median %.3fs\n",
+                   nComps, nDirtyComps, tAttachEnds, tAdj, tSetup, tCollapse, tTandems, tMedian);
     }
 
+    free(dirtyComp);
     free(adjOffsets);
     free(compAdj);
     return cg;

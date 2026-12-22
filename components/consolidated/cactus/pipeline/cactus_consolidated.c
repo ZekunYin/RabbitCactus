@@ -864,10 +864,11 @@ int main(int argc, char *argv[]) {
         tPhase = stCaf_now();
         for(int64_t i=0; i<stList_length(flowerLayers); i++) {
             stList *flowers = stList_get(flowerLayers, i);
+            int64_t nFlowers = stList_length(flowers);
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic)
+#pragma omp parallel for schedule(dynamic) if(nFlowers > 1)
 #endif
-            for(int64_t j=0; j<stList_length(flowers); j++) {
+            for(int64_t j=0; j<nFlowers; j++) {
                 topDown(stList_get(flowers, j), referenceEventName);
             }
         }

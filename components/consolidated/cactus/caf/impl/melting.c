@@ -882,11 +882,14 @@ static int64_t totalAlignedBases(stList *blocks) {
 
 int64_t stCaf_meltRecoverableChains(Flower *flower, stPinchThreadSet *threadSet, bool breakChainsAtReverseTandems, int64_t maximumMedianSpacingBetweenLinkedEnds, bool (*recoverabilityFilter)(stCactusEdgeEnd *, Flower *), int64_t maxNumIterations, int64_t maxRecoverableChainLength) {
     int64_t iteration = 0, totalBlocksDestroyed = 0;
+    const int64_t nThreads = stPinchThreadSet_getSize(threadSet);
+    uint8_t *dirtyThreads = NULL;
     while (maxNumIterations-- > 0) {
         stCaf_refreshLiveLease();
         double t = stCaf_now();
-        stCafComponentGraphs *cg = stCaf_buildComponentCactusGraphs(flower, threadSet, 0, 0,
-                                                                      0.0, breakChainsAtReverseTandems, maximumMedianSpacingBetweenLinkedEnds);
+        stCafComponentGraphs *cg = stCaf_buildComponentCactusGraphsFiltered(flower, threadSet, 0, 0,
+                                                                      0.0, breakChainsAtReverseTandems, maximumMedianSpacingBetweenLinkedEnds,
+                                                                      dirtyThreads, nThreads);
         stCactusNode *startCactusNode = NULL;
         stPinchComponent *deadEndComponent = NULL;
         stCactusGraph *cactusGraph = NULL;
@@ -906,6 +909,7 @@ int64_t stCaf_meltRecoverableChains(Flower *flower, stPinchThreadSet *threadSet,
             #pragma omp parallel for schedule(dynamic, 1)
 #endif
             for (int64_t tc = 0; tc < cg->nComps; tc++) {
+                if (cg->graphs[tc] == NULL) continue;
                 stList *rc = getRecoverableChains(cg->graphs[tc], cg->startNodes[tc], &cg->deadEnds[tc],
                                                   flower, recoverabilityFilter, threadSet, false);
                 stList *del = stList_construct();
@@ -919,6 +923,7 @@ int64_t stCaf_meltRecoverableChains(Flower *flower, stPinchThreadSet *threadSet,
                 perCompBlocks[tc] = del;
             }
             for (int64_t tc = 0; tc < cg->nComps; tc++) {
+                if (perCompBlocks[tc] == NULL) continue;
                 stList_appendAll(blocksToDelete, perCompBlocks[tc]);
                 stList_destruct(perCompBlocks[tc]);
             }
@@ -938,6 +943,27 @@ int64_t stCaf_meltRecoverableChains(Flower *flower, stPinchThreadSet *threadSet,
         int64_t numRecoverableBlocks = stList_length(blocksToDelete);
         st_logInfo("Destroying %" PRIi64 " recoverable blocks\n", numRecoverableBlocks);
         st_logInfo("The blocks covered %" PRIi64 " columns for a total of %" PRIi64 " aligned bases\n", numColumns(blocksToDelete), totalAlignedBases(blocksToDelete));
+
+        /* Mark threads incident to deleted blocks so next iteration skips 100% untouched components! */
+        if (cg != NULL && numRecoverableBlocks > 0 && maxNumIterations > 0 && nThreads > 0) {
+            if (dirtyThreads == NULL) {
+                dirtyThreads = st_calloc((size_t)nThreads, sizeof(uint8_t));
+            } else {
+                memset(dirtyThreads, 0, (size_t)nThreads);
+            }
+            for (int64_t bi = 0; bi < numRecoverableBlocks; bi++) {
+                stPinchBlock *blk = stList_get(blocksToDelete, bi);
+                stPinchBlockIt bit = stPinchBlock_getSegmentIterator(blk);
+                stPinchSegment *seg;
+                while ((seg = stPinchBlockIt_getNext(&bit)) != NULL) {
+                    int64_t ti = stPinchThread_getIndex(stPinchSegment_getThread(seg));
+                    if (ti >= 0 && ti < nThreads) {
+                        dirtyThreads[ti] = 1;
+                    }
+                }
+            }
+        }
+
         stList_destruct(blocksToDelete);
 
         if (cg != NULL) {
@@ -955,6 +981,7 @@ int64_t stCaf_meltRecoverableChains(Flower *flower, stPinchThreadSet *threadSet,
             break;
         }
     }
+    free(dirtyThreads);
     return totalBlocksDestroyed;
 }
 

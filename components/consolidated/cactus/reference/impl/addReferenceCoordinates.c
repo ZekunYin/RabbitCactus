@@ -158,10 +158,94 @@ static void setAdjacencyLengthsAndRecoverNewCapsAndBrokenAdjacencies(Cap *cap, s
     }
 }
 
+typedef struct {
+    Cap *childCap;
+    Cap *adjacentChildCap;
+    int64_t adjacencyLength;
+} RecoveredBrokenItem;
+
+typedef struct {
+    RecoveredBrokenItem *items;
+    int64_t count;
+    int64_t cap;
+} RecoveredBrokenVec;
+
 static void recoverBrokenAdjacencies(Flower *flower, stList *recoveredCaps, Name referenceEventName) {
     /*
      * Find reference intervals that are book-ended by stubs created in a child flower.
+     * P2 Optimization: when called on a large flower (e.g. Layer-0 root flower with millions of
+     * child nestedFlowers), scan all nestedFlowers read-only in parallel across OpenMP threads,
+     * then apply the tiny set of mutations sequentially in exact group+end order (100% bit-exact!).
      */
+    int64_t numGroups = flower_getGroupNumber(flower);
+#if defined(_OPENMP)
+    if (!omp_in_parallel() && omp_get_max_threads() > 1 && numGroups >= 64) {
+        Flower **nestedFlowers = st_malloc((size_t) numGroups * sizeof(Flower *));
+        int64_t nNested = 0;
+        Flower_GroupIterator *groupIt = flower_getGroupIterator(flower);
+        Group *group;
+        while ((group = flower_getNextGroup(groupIt)) != NULL) {
+            Flower *nf = group_getNestedFlower(group);
+            if (nf != NULL) {
+                nestedFlowers[nNested++] = nf;
+            }
+        }
+        flower_destructGroupIterator(groupIt);
+
+        if (nNested >= 64) {
+            RecoveredBrokenVec *vecs = st_calloc((size_t) nNested, sizeof(RecoveredBrokenVec));
+            #pragma omp parallel for schedule(dynamic, 64)
+            for (int64_t gi = 0; gi < nNested; gi++) {
+                Flower *nestedFlower = nestedFlowers[gi];
+                Flower_EndIterator *endIt = flower_getEndIterator(nestedFlower);
+                End *childEnd;
+                while ((childEnd = flower_getNextEnd(endIt)) != NULL) {
+                    if (!end_isAttached(childEnd) && end_isStubEnd(childEnd) &&
+                        flower_getEnd(flower, end_getName(childEnd)) == NULL) {
+                        Cap *childCap = getCapForReferenceEvent(childEnd, referenceEventName);
+                        assert(childCap != NULL);
+                        childCap = cap_getStrand(childCap) ? childCap : cap_getReverse(childCap);
+                        if (!cap_getSide(childCap)) {
+                            Cap *adjacentChildCap = NULL;
+                            int64_t adjacencyLength = traceThreadLength(childCap, &adjacentChildCap);
+                            assert(adjacentChildCap != NULL);
+                            assert(!end_isAttached(cap_getEnd(adjacentChildCap)));
+                            RecoveredBrokenVec *v = &vecs[gi];
+                            if (v->count == v->cap) {
+                                v->cap = v->cap == 0 ? 4 : v->cap * 2;
+                                v->items = st_realloc(v->items, (size_t) v->cap * sizeof(RecoveredBrokenItem));
+                            }
+                            v->items[v->count].childCap = childCap;
+                            v->items[v->count].adjacentChildCap = adjacentChildCap;
+                            v->items[v->count].adjacencyLength = adjacencyLength;
+                            v->count++;
+                        }
+                    }
+                }
+                flower_destructEndIterator(endIt);
+            }
+
+            for (int64_t gi = 0; gi < nNested; gi++) {
+                RecoveredBrokenVec *v = &vecs[gi];
+                for (int64_t k = 0; k < v->count; k++) {
+                    Cap *childCap = v->items[k].childCap;
+                    if (flower_getEnd(flower, end_getName(cap_getEnd(childCap))) != NULL) continue;
+                    Cap *cap = copyCapToParent(childCap, recoveredCaps);
+                    assert(!cap_getSide(cap));
+                    Cap *adjacentCap = copyCapToParent(v->items[k].adjacentChildCap, recoveredCaps);
+                    cap_makeAdjacent(cap, adjacentCap);
+                    setAdjacencyLength(cap, adjacentCap, v->items[k].adjacencyLength);
+                }
+                free(v->items);
+            }
+            free(vecs);
+            free(nestedFlowers);
+            return;
+        }
+        free(nestedFlowers);
+    }
+#endif
+    (void) numGroups;
     Flower_GroupIterator *groupIt = flower_getGroupIterator(flower);
     Group *group;
     while((group = flower_getNextGroup(groupIt)) != NULL) {
@@ -639,11 +723,65 @@ void bottomUpNoDb(Flower *flower, RecordHolder *rh, Name referenceEventName,
     stList_destruct(caps);
 }
 
+static void topDownOneGroup(Group *group, Name referenceEventName) {
+    Flower *nestedFlower = group_getNestedFlower(group);
+    Group_EndIterator *endIt = group_getEndIterator(group);
+    End *end;
+    while ((end = group_getNextEnd(endIt)) != NULL) {
+        Cap *cap = getCapForReferenceEvent(end, referenceEventName);
+        if (cap != NULL) {
+            cap = cap_getStrand(cap) ? cap : cap_getReverse(cap);
+            if (!cap_getSide(cap)) {
+                assert(cap_getCoordinate(cap) != INT64_MAX);
+                Sequence *sequence = cap_getSequence(cap);
+                assert(sequence != NULL);
+                Cap *nestedCap = flower_getCap(nestedFlower, cap_getName(cap));
+                assert(nestedCap != NULL);
+                nestedCap = cap_getStrand(nestedCap) ? nestedCap : cap_getReverse(nestedCap);
+                assert(cap_getStrand(nestedCap));
+                assert(!cap_getSide(nestedCap));
+                int64_t endCoordinate = setCoordinates(nestedFlower, sequence,
+                                                       nestedCap, cap_getCoordinate(cap));
+                (void) endCoordinate;
+                assert(endCoordinate == cap_getCoordinate(cap_getAdjacency(cap)));
+                assert(endCoordinate
+                       == cap_getCoordinate(
+                           flower_getCap(nestedFlower, cap_getName(cap_getAdjacency(cap)))));
+            }
+        }
+    }
+    group_destructEndIterator(endIt);
+}
+
 void topDown(Flower *flower, Name referenceEventName) {
     /*
      * Run on each flower, top down. Sets the coordinates of each reference cap to the correct
      * sequence, and sets the bases of the reference sequence to be consensus bases.
+     * P2 Optimization: when invoked on a single giant flower (e.g. Layer-0 root flower),
+     * every non-leaf Group owns a 100% disjoint nestedFlower, so dispatch across all OpenMP threads!
      */
+    int64_t numGroups = flower_getGroupNumber(flower);
+#if defined(_OPENMP)
+    if (!omp_in_parallel() && omp_get_max_threads() > 1 && numGroups >= 64) {
+        Group **nonLeafGroups = st_malloc((size_t) numGroups * sizeof(Group *));
+        int64_t nNonLeaf = 0;
+        Flower_GroupIterator *gIt = flower_getGroupIterator(flower);
+        Group *group;
+        while ((group = flower_getNextGroup(gIt)) != NULL) {
+            if (!group_isLeaf(group)) {
+                nonLeafGroups[nNonLeaf++] = group;
+            }
+        }
+        flower_destructGroupIterator(gIt);
+        #pragma omp parallel for schedule(dynamic, 64) if(nNonLeaf >= 64)
+        for (int64_t gi = 0; gi < nNonLeaf; gi++) {
+            topDownOneGroup(nonLeafGroups[gi], referenceEventName);
+        }
+        free(nonLeafGroups);
+        return;
+    }
+#endif
+    (void) numGroups;
     Flower_EndIterator *endIt = flower_getEndIterator(flower);
     End *end;
     while ((end = flower_getNextEnd(endIt)) != NULL) {

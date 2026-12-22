@@ -921,18 +921,24 @@ static void insertNode(int64_t n, refAdjList *aL, refAdjList *dAL, refOrdering *
 
 /*
  * Structure for recording segments connected to segments in the reference but not actually in the reference.
+ * P2 Optimization: dense direct-indexed slot array + flat binary max-heap replacing both stSortedSet RB-trees
+ * (`byNode` + `byWeight`) and eliminating per-node calloc/free and per-pop insertPoint malloc/free while
+ * preserving the EXACT same total order (`weight` DESC, `node` ID DESC) as `refEdge_cmpByWeight`.
  */
 
-typedef struct _connectedNodeEdge {
-    refEdge rE;
+typedef struct {
+    double weight;
     double maxWeight;
     double weightOfEdgesInGraph;
     double inconsistentAdjacencyWeight;
-} ConnectedNodeEdge;
+    int32_t heapPos; /* -1 if not currently in heap */
+} ConnectedNodeSlot;
 
 struct _connectedNodes {
-    stSortedSet *byWeight;
-    stSortedSet *byNode;
+    ConnectedNodeSlot *slots; /* 1-indexed [1..maxNode] */
+    int64_t *heap;            /* binary max-heap of node IDs */
+    int64_t maxNode;
+    int64_t heapSize;
     refAdjList *aL;
     refOrdering *ref;
     int64_t misses;
@@ -940,46 +946,95 @@ struct _connectedNodes {
 
 typedef struct _connectedNodes connectedNodes;
 
-static ConnectedNodeEdge *connectedNodeEdge_construct(refEdge *e, connectedNodes *cN) {
-    ConnectedNodeEdge *cNE = st_calloc(1, sizeof(ConnectedNodeEdge));
-    cNE->rE = *e;
-    cNE->maxWeight = refAdjList_getWeightOfIncidentEdges(cN->aL, refEdge_to(e)) + refAdjList_getWeightOfIncidentEdges(
-            cN->aL, -refEdge_to(e));
-    return cNE;
+static inline bool cN_greater(const ConnectedNodeSlot *slots, int64_t nodeA, int64_t nodeB) {
+    double wa = slots[nodeA].weight;
+    double wb = slots[nodeB].weight;
+    return (wa != wb) ? (wa > wb) : (nodeA > nodeB);
 }
 
-static long double connectedNodeEdge_calculateWeight(ConnectedNodeEdge *cNE) {
-    assert(cNE->weightOfEdgesInGraph == 0.0 || cNE->inconsistentAdjacencyWeight / cNE->weightOfEdgesInGraph <= 1.001);
-    assert(cNE->weightOfEdgesInGraph / cNE->maxWeight <= 1.0001);
-    long double i = (cNE->weightOfEdgesInGraph - cNE->inconsistentAdjacencyWeight) / cNE->maxWeight;
-    return i;
+static inline void cN_siftUp(connectedNodes *cN, int64_t idx) {
+    int64_t *heap = cN->heap;
+    ConnectedNodeSlot *slots = cN->slots;
+    int64_t node = heap[idx];
+    while (idx > 0) {
+        int64_t parent = (idx - 1) >> 1;
+        int64_t pNode = heap[parent];
+        if (!cN_greater(slots, node, pNode)) break;
+        heap[idx] = pNode;
+        slots[pNode].heapPos = (int32_t)idx;
+        idx = parent;
+    }
+    heap[idx] = node;
+    slots[node].heapPos = (int32_t)idx;
+}
+
+static inline void cN_siftDown(connectedNodes *cN, int64_t idx) {
+    int64_t *heap = cN->heap;
+    ConnectedNodeSlot *slots = cN->slots;
+    const int64_t sz = cN->heapSize;
+    int64_t node = heap[idx];
+    for (;;) {
+        int64_t left = (idx << 1) + 1;
+        if (left >= sz) break;
+        int64_t best = left;
+        int64_t right = left + 1;
+        if (right < sz && cN_greater(slots, heap[right], heap[left])) {
+            best = right;
+        }
+        int64_t bNode = heap[best];
+        if (!cN_greater(slots, bNode, node)) break;
+        heap[idx] = bNode;
+        slots[bNode].heapPos = (int32_t)idx;
+        idx = best;
+    }
+    heap[idx] = node;
+    slots[node].heapPos = (int32_t)idx;
+}
+
+static inline double connectedNodeSlot_calculateWeight(const ConnectedNodeSlot *s) {
+    assert(s->weightOfEdgesInGraph == 0.0 || s->inconsistentAdjacencyWeight / s->weightOfEdgesInGraph <= 1.001);
+    assert(s->weightOfEdgesInGraph / s->maxWeight <= 1.0001);
+    long double i = (s->weightOfEdgesInGraph - s->inconsistentAdjacencyWeight) / s->maxWeight;
+    return (double)i;
 }
 
 static void connectedNodes_addNode(connectedNodes *cN, int64_t n) {
     /*
      * Adds nodes not in reference to set of connected nodes.
      */
-    refAdjListIt it = adjList_getEdgeIt(cN->aL, n);
-    refEdge e = refAdjListIt_getNext(&it);
-    while (refEdge_to(&e) != INT64_MAX) {
-        if (!reference_inGraph(cN->ref, llabs(refEdge_to(&e)))) {
-            e = refEdge_construct(llabs(refEdge_to(&e)), refEdge_weight(&e));
-            ConnectedNodeEdge *e2 = stSortedSet_search(cN->byNode, &e);
-            if (e2 == NULL) {
-                e2 = connectedNodeEdge_construct(&e, cN);
-                stSortedSet_insert(cN->byNode, e2);
+    const RefEdgeVec *v = &cN->aL->vecs[convertN(cN->aL, n)];
+    const uint32_t len = v->len;
+    const refEdge *edges = v->data;
+    ConnectedNodeSlot *slots = cN->slots;
+    for (uint32_t i = 0; i < len; i++) {
+        int64_t target = llabs(edges[i].to);
+        if (!reference_inGraph(cN->ref, target)) {
+            ConnectedNodeSlot *s = &slots[target];
+            if (s->heapPos < 0) {
+                s->maxWeight = refAdjList_getWeightOfIncidentEdges(cN->aL, target) +
+                               refAdjList_getWeightOfIncidentEdges(cN->aL, -target);
+                s->weightOfEdgesInGraph = edges[i].weight;
+                s->inconsistentAdjacencyWeight = 0.0;
+                assert((s->weightOfEdgesInGraph / s->maxWeight) <= 1.00001);
+                s->weight = connectedNodeSlot_calculateWeight(s);
+                int64_t pos = cN->heapSize++;
+                cN->heap[pos] = target;
+                s->heapPos = (int32_t)pos;
+                cN_siftUp(cN, pos);
             } else {
-                assert(stSortedSet_search(cN->byWeight, e2) == e2);
-                stSortedSet_remove(cN->byWeight, e2);
+                double oldW = s->weight;
+                s->weightOfEdgesInGraph += edges[i].weight;
+                assert((s->weightOfEdgesInGraph / s->maxWeight) <= 1.00001);
+                s->weight = connectedNodeSlot_calculateWeight(s);
+                int64_t pos = (int64_t)s->heapPos;
+                if (s->weight > oldW) {
+                    cN_siftUp(cN, pos);
+                } else if (s->weight < oldW) {
+                    cN_siftDown(cN, pos);
+                }
             }
-            e2->weightOfEdgesInGraph += refEdge_weight(&e);
-            assert((e2->weightOfEdgesInGraph / e2->maxWeight) <= 1.00001);
-            ((refEdge *) e2)->weight = connectedNodeEdge_calculateWeight(e2);
-            stSortedSet_insert(cN->byWeight, e2);
         }
-        e = refAdjListIt_getNext(&it);
     }
-    refAdjListIt_destruct(&it);
 }
 
 static connectedNodes *connectedNodes_construct(refAdjList *aL, refOrdering *ref) {
@@ -987,8 +1042,14 @@ static connectedNodes *connectedNodes_construct(refAdjList *aL, refOrdering *ref
      * Builds the set of nodes connected to nodes in the reference but not currently in the reference.
      */
     connectedNodes *cN = st_malloc(sizeof(connectedNodes));
-    cN->byWeight = stSortedSet_construct3((int(*)(const void *, const void *)) refEdge_cmpByWeight, free);
-    cN->byNode = stSortedSet_construct3((int(*)(const void *, const void *)) refEdge_cmpByNode, NULL);
+    int64_t maxNode = refAdjList_getNodeNumber(aL);
+    cN->maxNode = maxNode;
+    cN->heapSize = 0;
+    cN->slots = st_malloc((size_t)(maxNode + 1) * sizeof(ConnectedNodeSlot));
+    for (int64_t i = 0; i <= maxNode; i++) {
+        cN->slots[i].heapPos = -1;
+    }
+    cN->heap = st_malloc((size_t)(maxNode > 0 ? maxNode : 1) * sizeof(int64_t));
     cN->aL = aL;
     cN->ref = ref;
     cN->misses = 0;
@@ -1008,37 +1069,46 @@ static connectedNodes *connectedNodes_construct(refAdjList *aL, refOrdering *ref
 }
 
 static void connectedNodes_destruct(connectedNodes *cN) {
-    stSortedSet_destruct(cN->byNode);
-    stSortedSet_destruct(cN->byWeight);
+    free(cN->slots);
+    free(cN->heap);
     free(cN);
 }
 
-static bool connectedNodes_empty(connectedNodes *cN) {
-    return stSortedSet_size(cN->byNode) == 0;
+static inline bool connectedNodes_empty(connectedNodes *cN) {
+    return cN->heapSize == 0;
 }
 
-static insertPoint *connectedNodes_popBestInsert(connectedNodes *cN, refAdjList *aL, refAdjList *dAL, refOrdering *ref, double wiggle) {
+static void connectedNodes_popBestInsertFlat(connectedNodes *cN, refAdjList *aL, refAdjList *dAL, refOrdering *ref, double wiggle, insertPoint *outBest) {
     assert(wiggle <= 1.0);
     int64_t i = 0;
     while (1) {
-        ConnectedNodeEdge *cNE = stSortedSet_getLast(cN->byWeight);
-        stSortedSet_remove(cN->byWeight, cNE);
-        insertPoint *iP = getABestInsertNode(refEdge_to((refEdge *) cNE), aL, dAL, ref);
-        assert(iP != NULL);
-        cNE->inconsistentAdjacencyWeight = cNE->weightOfEdgesInGraph - insertPoint_score(iP);
-        assert(insertPoint_score(iP) / cNE->weightOfEdgesInGraph <= 1.0001);
-        ((refEdge *) cNE)->weight = connectedNodeEdge_calculateWeight(cNE); // / (iP->equivalentInsertPoints ? 2 : 1); //Division through by the equivalent insert points number means we try to avoid making totally arbitrary ordering decisions about the partial order.
-        if (stSortedSet_size(cN->byWeight) == 0 || refEdge_weight(stSortedSet_getLast(cN->byWeight)) * wiggle
-                <= refEdge_weight((refEdge *) cNE) || i++ >= stSortedSet_size(cN->byWeight)) {
-            stSortedSet_remove(cN->byNode, cNE);
-            free(cNE);
-            return iP;
+        int64_t topNode = cN->heap[0];
+        ConnectedNodeSlot *s = &cN->slots[topNode];
+        /* Pop max temporarily so heap[0] becomes the next-best node (matching stSortedSet_getLast after remove). */
+        int64_t lastNode = cN->heap[--cN->heapSize];
+        s->heapPos = -1;
+        if (cN->heapSize > 0) {
+            cN->heap[0] = lastNode;
+            cN->slots[lastNode].heapPos = 0;
+            cN_siftDown(cN, 0);
         }
-        stSortedSet_insert(cN->byWeight, cNE);
+
+        bool ok = getABestInsertNodeFlat(topNode, aL, dAL, ref, outBest);
+        assert(ok);
+        (void)ok;
+        s->inconsistentAdjacencyWeight = s->weightOfEdgesInGraph - insertPoint_score(outBest);
+        assert(insertPoint_score(outBest) / s->weightOfEdgesInGraph <= 1.0001);
+        s->weight = connectedNodeSlot_calculateWeight(s);
+        if (cN->heapSize == 0 || cN->slots[cN->heap[0]].weight * wiggle <= s->weight || i++ >= cN->heapSize) {
+            return;
+        }
+        /* Reinsert with updated weight */
+        int64_t pos = cN->heapSize++;
+        cN->heap[pos] = topNode;
+        s->heapPos = (int32_t)pos;
+        cN_siftUp(cN, pos);
         cN->misses++;
-        free(iP);
     }
-    return NULL;
 }
 
 /*
@@ -1052,12 +1122,11 @@ void makeReferenceGreedily2(refAdjList *aL, refAdjList *dAL, refOrdering *ref, d
     int64_t i = 0;
     for (int64_t n = 1; n <= refAdjList_getNodeNumber(aL); n++) {
         while (!connectedNodes_empty(cN)) {
-            insertPoint *iP = connectedNodes_popBestInsert(cN, aL, dAL, ref, wiggle);
-            assert(iP != NULL);
-            reference_insertNode2(ref, iP);
-            connectedNodes_addNode(cN, insertPoint_node(iP));
-            connectedNodes_addNode(cN, -insertPoint_node(iP));
-            free(iP);
+            insertPoint best;
+            connectedNodes_popBestInsertFlat(cN, aL, dAL, ref, wiggle, &best);
+            reference_insertNode2(ref, &best);
+            connectedNodes_addNode(cN, insertPoint_node(&best));
+            connectedNodes_addNode(cN, -insertPoint_node(&best));
         }
         if(!reference_inGraph(ref, n)) {
             i++;

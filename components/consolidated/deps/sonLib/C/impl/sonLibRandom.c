@@ -40,6 +40,12 @@ void st_randomSeed(int64_t seed) {
     st_randomState = (uint64_t) seed;
 }
 
+void st_randomSkip(int64_t n) {
+    if (n > 0) {
+        st_randomState += (uint64_t) n * UINT64_C(0x9E3779B97F4A7C15);
+    }
+}
+
 int64_t st_randomInt64(int64_t min, int64_t max) {
     int64_t i;
     if (min < INT32_MIN && max > INT32_MAX) { //Possible overflow condition, deal with by switching to doubles

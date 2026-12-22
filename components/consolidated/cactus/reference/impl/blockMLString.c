@@ -689,8 +689,8 @@ void resolveBlockMLTiesSequential(char *dst, const MlBlockTies *ties) {
     static const char idx2base[4] = { 'A', 'C', 'G', 'T' };
     for (int64_t s = 0; s < ties->numSites; s++) {
         const MlTieSite *site = &ties->sites[s];
-        for (int64_t r = 0; r < site->skipsBefore; r++) {
-            (void)st_random();
+        if (site->skipsBefore > 0) {
+            st_randomSkip(site->skipsBefore);
         }
         int k = 0;
         double m = site->probs[0];
@@ -707,8 +707,8 @@ void resolveBlockMLTiesSequential(char *dst, const MlBlockTies *ties) {
         }
         dst[site->pos] = c;
     }
-    for (int64_t r = 0; r < ties->trailingSkips; r++) {
-        (void)st_random();
+    if (ties->trailingSkips > 0) {
+        st_randomSkip(ties->trailingSkips);
     }
 }
 
