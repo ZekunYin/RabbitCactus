@@ -2346,6 +2346,60 @@ static void cli_ext_shm_try_save_and_map(
     ctx->shm_hit = 0;
 }
 
+/* Pack a freshly built private TargetIndex directly into the pre-touched NUMA-local 2 MiB THP
+ * arena (`g_priv_thp_ptr`) when external /dev/shm sharing is OFF (zero /dev/shm traffic, zero
+ * per-target mmap/munmap page-fault storms, 100% contiguous 2 MiB THP search hot arrays!). */
+static void cli_priv_thp_try_pack_and_map(FastCliEngine *ctx, uint32_t t_len) {
+    if (!g_priv_thp_ptr || g_priv_thp_cap < sizeof(CliShmIdxHdr)) return;
+    uint64_t off = cli_align64_u64(sizeof(CliShmIdxHdr));
+    uint64_t sz_pos   = (uint64_t)(ctx->n_t_seeds + 320u) * sizeof(uint32_t);
+    uint64_t sz_tcls  = ctx->t_cls_ok ? (uint64_t)((t_len >> 1) + 128u) : 0ULL;
+    uint64_t sz_bm    = ctx->use_csr ? (uint64_t)ctx->csr_words * sizeof(uint64_t) : 0ULL;
+    uint64_t sz_rank  = ctx->use_csr ? (uint64_t)ctx->csr_words * sizeof(uint32_t) : 0ULL;
+    uint64_t sz_coff  = ctx->use_csr ? (uint64_t)(ctx->csr_groups + 2u) * sizeof(uint32_t) : 0ULL;
+    uint64_t sz_ryoff = ctx->use_csr ? 0ULL : (uint64_t)(ctx->ry_buckets + 2u) * sizeof(uint32_t);
+    uint64_t sz_ag    = ctx->use_csr ? 0ULL : (uint64_t)(ctx->n_t_seeds + 320u) * sizeof(uint16_t);
+
+    CliShmIdxHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic      = CLI_SHM_MAGIC;
+    hdr.t_len      = t_len;
+    hdr.n_t_seeds  = ctx->n_t_seeds;
+    hdr.use_csr    = (uint32_t)ctx->use_csr;
+    hdr.csr_words  = ctx->csr_words;
+    hdr.csr_groups = ctx->csr_groups;
+    hdr.max_ry_tn  = ctx->max_ry_tn;
+    hdr.ry_buckets = ctx->ry_buckets;
+    hdr.t_cls_ok   = ctx->t_cls_ok;
+    hdr.t_has_sent = ctx->t_has_sent;
+
+    hdr.off_pos = off; off = cli_align64_u64(off + sz_pos);
+    if (sz_tcls)  { hdr.off_tcls  = off; off = cli_align64_u64(off + sz_tcls); }
+    if (sz_bm)    { hdr.off_bm    = off; off = cli_align64_u64(off + sz_bm); }
+    if (sz_rank)  { hdr.off_rank  = off; off = cli_align64_u64(off + sz_rank); }
+    if (sz_coff)  { hdr.off_coff  = off; off = cli_align64_u64(off + sz_coff); }
+    if (sz_ryoff) { hdr.off_ryoff = off; off = cli_align64_u64(off + sz_ryoff); }
+    if (sz_ag)    { hdr.off_ag    = off; off = cli_align64_u64(off + sz_ag); }
+    hdr.total_bytes = off;
+
+    if (hdr.total_bytes > g_priv_thp_cap) return;
+
+    const size_t tot = (size_t)hdr.total_bytes;
+    uint8_t *dst = (uint8_t *)g_priv_thp_ptr;
+    memset(dst + (ctx->n_t_seeds * sizeof(uint32_t)) + hdr.off_pos, 0, 320u * sizeof(uint32_t));
+    memcpy(dst + hdr.off_pos, ctx->pos_arr, (size_t)ctx->n_t_seeds * sizeof(uint32_t));
+    if (sz_tcls)  memcpy(dst + hdr.off_tcls,  ctx->t_cls,    (size_t)sz_tcls);
+    if (sz_bm)    memcpy(dst + hdr.off_bm,    ctx->csr_bm,   (size_t)sz_bm);
+    if (sz_rank)  memcpy(dst + hdr.off_rank,  ctx->csr_rank, (size_t)sz_rank);
+    if (sz_coff)  memcpy(dst + hdr.off_coff,  ctx->csr_off,  (size_t)sz_coff);
+    if (sz_ryoff) memcpy(dst + hdr.off_ryoff, ctx->ry_off,   (size_t)sz_ryoff);
+    if (sz_ag)    memcpy(dst + hdr.off_ag,    ctx->ag_arr,   (size_t)sz_ag);
+    memcpy(dst, &hdr, sizeof(hdr));
+
+    cli_apply_mapped_target(ctx, dst, tot, 1);
+    ctx->shm_hit = 0;
+}
+
 typedef struct {
     FastCliEngine *ctx;
     const u8      *t_v;
@@ -2732,6 +2786,8 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
                                              shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len);
             } else if (use_shm && ctx->n_t_seeds > 0u) {
                 cli_shm_try_save_and_map(ctx, shm_dir, shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len);
+            } else if (g_priv_thp_ptr != NULL && ctx->n_t_seeds > 0u) {
+                cli_priv_thp_try_pack_and_map(ctx, t_len);
             }
             CLI_JOIN_CUDA_WARM();
             if (g_cli_prof_on) g_prof_build_s += cli_now_sec() - _tb0;
@@ -2873,6 +2929,8 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
                                      shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len);
     } else if (use_shm && ctx->n_t_seeds > 0u) {
         cli_shm_try_save_and_map(ctx, shm_dir, shm_klo, shm_khi, shm_s0, shm_s1, shm_s2, t_len);
+    } else if (g_priv_thp_ptr != NULL && ctx->n_t_seeds > 0u) {
+        cli_priv_thp_try_pack_and_map(ctx, t_len);
     }
     CLI_JOIN_CUDA_WARM();
 #undef CLI_JOIN_CUDA_WARM

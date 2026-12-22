@@ -362,7 +362,8 @@ static void runZygoteLastzCompanionLoop(int sockFd,
                                          size_t idxShmCap,
                                          bool needPrivThp,
                                          const std::vector<int> &fullCpus,
-                                         const std::vector<int> &halfCpus) {
+                                         const std::vector<int> &halfCpus,
+                                         const std::vector<int> &nodeCpus) {
     void  *privThpPtr = nullptr;
     size_t privThpCap = 0;
     if (needPrivThp) {
@@ -386,7 +387,10 @@ static void runZygoteLastzCompanionLoop(int sockFd,
 
     auto applyAffinityMode = [&](int mode) {
         if (mode == curAffMode) return;
-        const std::vector<int> &cp = (mode == 1 && !halfCpus.empty()) ? halfCpus : fullCpus;
+        const std::vector<int> &cp =
+            (mode == 2 && !nodeCpus.empty())
+                ? nodeCpus
+                : ((mode == 1 && !halfCpus.empty()) ? halfCpus : fullCpus);
         if (!cp.empty()) {
             rc_lastz_set_pool_affinity(cp.data(), static_cast<int>(cp.size()));
         }
@@ -699,9 +703,10 @@ static void runZygoteServer(int ctrlFd) {
             } else if (cmd == kZygoteCmdLastzWorker) {
                 uint64_t ioShmCap = 0, idxShmCap = 0;
                 uint8_t needPrivThp = 0;
-                std::vector<int> fullCpus, halfCpus;
+                std::vector<int> fullCpus, halfCpus, nodeCpus;
                 bool ok = rd.getU64(ioShmCap) && rd.getU64(idxShmCap) &&
-                          rd.getU8(needPrivThp) && rd.getIntVec(fullCpus) && rd.getIntVec(halfCpus);
+                          rd.getU8(needPrivThp) && rd.getIntVec(fullCpus) && rd.getIntVec(halfCpus) &&
+                          rd.getIntVec(nodeCpus);
 
                 const size_t wantFds = (idxShmCap > 0) ? 4u : 3u;
                 if (!ok || fds.size() < wantFds) {
@@ -751,7 +756,7 @@ static void runZygoteServer(int ctrlFd) {
 
                     runZygoteLastzCompanionLoop(compSockFd, shmBuf, static_cast<size_t>(ioShmCap),
                                                  idxShmPtr, static_cast<size_t>(idxShmCap),
-                                                 needPrivThp != 0, fullCpus, halfCpus);
+                                                 needPrivThp != 0, fullCpus, halfCpus, nodeCpus);
                     ::_exit(0);
                 }
 
@@ -999,6 +1004,7 @@ bool ZygoteClient::spawnLastzCompanionRaw(int compSockFd,
                                           bool needPrivThp,
                                           const std::vector<int> &fullCpus,
                                           const std::vector<int> &halfCpus,
+                                          const std::vector<int> &nodeCpus,
                                           int &outDoneFd) {
     outDoneFd = -1;
     if (g_zygoteCtrlFd < 0) return false;
@@ -1013,6 +1019,7 @@ bool ZygoteClient::spawnLastzCompanionRaw(int compSockFd,
     wr.putU8(needPrivThp ? 1u : 0u);
     wr.putIntVec(fullCpus);
     wr.putIntVec(halfCpus);
+    wr.putIntVec(nodeCpus);
 
     std::vector<int> sendFds = {donePipe[1], compSockFd, ioShmFd};
     if (idxShmCap > 0 && idxShmFd >= 0) sendFds.push_back(idxShmFd);
@@ -1036,7 +1043,8 @@ bool ZygoteLastzCompanion::start(size_t ioShmCap,
                                  size_t idxShmCap,
                                  bool needPrivThp,
                                  const std::vector<int> &fullCpus,
-                                 const std::vector<int> &halfCpus) {
+                                 const std::vector<int> &halfCpus,
+                                 const std::vector<int> &nodeCpus) {
     shutdown();
     int sv[2] = {-1, -1};
     if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return false;
@@ -1057,7 +1065,7 @@ bool ZygoteLastzCompanion::start(size_t ioShmCap,
 
     int doneFd = -1;
     bool ok = ZygoteClient::spawnLastzCompanionRaw(
-        sv[1], ioShmFd, ioShmCap, idxShmFd, idxShmCap, needPrivThp, fullCpus, halfCpus, doneFd);
+        sv[1], ioShmFd, ioShmCap, idxShmFd, idxShmCap, needPrivThp, fullCpus, halfCpus, nodeCpus, doneFd);
     ::close(sv[1]);
     ::close(ioShmFd);
     if (!ok) {

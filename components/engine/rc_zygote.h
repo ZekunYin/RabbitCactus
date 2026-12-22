@@ -85,7 +85,8 @@ public:
                size_t idxShmCap,
                bool needPrivThp,
                const std::vector<int> &fullCpus,
-               const std::vector<int> &halfCpus);
+               const std::vector<int> &halfCpus,
+               const std::vector<int> &nodeCpus = {});
 
     bool isRunning() const noexcept { return sockFd_ >= 0; }
 
@@ -148,6 +149,7 @@ public:
                                        bool needPrivThp,
                                        const std::vector<int> &fullCpus,
                                        const std::vector<int> &halfCpus,
+                                       const std::vector<int> &nodeCpus,
                                        int &outDoneFd);
 };
 

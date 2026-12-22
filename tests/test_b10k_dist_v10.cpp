@@ -523,6 +523,51 @@ int main(int argc, char **argv) {
                   << ", warmHits=" << r8.stats.warmTargetHits << " (" << hitPct8
                   << "%), barGrants=" << r8.stats.distBarGrants << ", maxBarTeam=" << r8.maxBarTeamSeen << "\n";
         assert(hitPct8 >= 45.0 && "Warm target stickiness too low on 10-Bird W=8!");
+
+        /* Test 4b: Strict Critical-Path Guard — a deeper critical-path ancestor (higher distToRoot)
+         * MUST immediately preempt warm-target stickiness & unclaimed targets on shallower clades! */
+        {
+            B10kDagCoordinator c2;
+            B10kCoordConfig cc{};
+            cc.worldSize = 4; cc.forceLevel2 = true; cc.allowLevel1 = false;
+            cc.trimIngroups = false; cc.allowOppDistBar = false;
+            c2.init(plan, leaves, cc);
+            std::vector<uint32_t> gc;
+            /* Complete all 10 leaves instantaneously */
+            for (int r = 0; r < 4; ++r) {
+                RcCtrlMsg p{}; p.type = kCtrlPullWork; p.a = kTrackAlign; p.b = kNoEventId;
+                auto reps = c2.handleMessage(r, p, gc);
+                for (const auto &pr : reps) {
+                    assert(pr.second.type == kCtrlAssignLeaf);
+                    RcCtrlMsg dn{}; dn.type = kCtrlLeafDone; dn.a = pr.second.a; dn.b = 6u;
+                    (void)c2.handleMessage(pr.first, dn, gc);
+                }
+            }
+            /* Drain remaining 6 leaves via rank 0 */
+            for (int k = 0; k < 6; ++k) {
+                RcCtrlMsg p{}; p.type = kCtrlPullWork; p.a = kTrackAlign; p.b = kNoEventId;
+                auto reps = c2.handleMessage(0, p, gc);
+                assert(!reps.empty() && reps[0].second.type == kCtrlAssignLeaf);
+                RcCtrlMsg dn{}; dn.type = kCtrlLeafDone; dn.a = reps[0].second.a; dn.b = 6u;
+                (void)c2.handleMessage(0, dn, gc);
+            }
+            /* Now leaves are all ready. First pull activates the deepest distToRoot ancestor (Anc7, dist=4)!
+             * Pull across all 4 ranks and verify every single dispatched batch belongs to max distToRoot
+             * while deeper critical-path work exists (even if a rank pretends to hold a warm target on a
+             * shallower leaf!). */
+            uint32_t firstAnc = UINT32_MAX;
+            for (int r = 0; r < 4; ++r) {
+                RcCtrlMsg p{}; p.type = kCtrlPullWork; p.a = kTrackAlign;
+                p.b = c2.eventIdOf("galGal6"); /* shallower clade (Anc6/Anc8) warm target */
+                p.c = 0u;
+                auto reps = c2.handleMessage(r, p, gc);
+                assert(!reps.empty() && reps[0].second.type == kCtrlAssignBatch);
+                if (firstAnc == UINT32_MAX) firstAnc = reps[0].second.b;
+                assert(reps[0].second.b == firstAnc &&
+                       "Shallower warm target or unclaimedTarget preempted deepest critical-path ancestor!");
+            }
+            std::cout << "[PASS] Critical-Path Strict Priority Guard (0 shallower-clade warm/unclaimed inversions!)\n";
+        }
     }
 
     std::cout << "=== ALL B10K (10,000 genomes x 1,000 & 10,000 procs) Coordinator Stress Tests PASSED! ===\n";

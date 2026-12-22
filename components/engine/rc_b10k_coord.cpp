@@ -642,10 +642,10 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
     };
 
     /* 4. Existing Level-2 LASTZ micro-batches:
-     *    (a) O(1) warm TargetIndex hit first (sticky across same/adjacent wave ancestors!)
-     *    (b) Else claim a DISTINCT unclaimed/unowned (tgtEv, chunkA) so no two ranks collide
-     *        rebuilding the same 450 MiB TargetIndex or steal a rank's hot target between BatchDone & PullWork!
-     *    (c) Else tail work-steal from batchHeap_ when all TargetChunks are already claimed! */
+     *    (a) O(1) warm TargetIndex hit first — STRICTLY within the same/higher critical-path
+     *        wave (distToRoot >= topDist) so lower-priority ancestors NEVER stall the critical path!
+     *    (b) Else claim a DISTINCT unclaimed/unowned (tgtEv, chunkA) AT topDist priority!
+     *    (c) Else tail work-steal from batchHeap_ when all topDist TargetChunks are already claimed! */
     pruneBatchHeap();
     if (!batchHeap_.empty()) {
         const uint32_t topDist = batches_[batchHeap_.top()].distToRoot;
@@ -656,7 +656,7 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
             if (itW != warmBatches_.end()) {
                 auto &dq = itW->second;
                 while (!dq.empty() && batches_[dq.front()].dispatched) dq.pop_front();
-                if (!dq.empty() && batches_[dq.front()].distToRoot + 2u >= topDist) {
+                if (!dq.empty() && batches_[dq.front()].distToRoot >= topDist) {
                     chosenBid = dq.front();
                     dq.pop_front();
                     ++stats_.warmTargetHits;
@@ -665,11 +665,19 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
             }
         }
         if (chosenBid == UINT32_MAX) {
-            /* Spread cold dispatches across distinct unclaimed/unowned TargetChunks! */
+            /* Spread cold dispatches across distinct unclaimed/unowned TargetChunks strictly at
+             * topDist priority. Because unclaimedTargetHeap_ is ordered by distToRoot DESC first,
+             * stopping without popping once top().distToRoot < topDist preserves lower waves intact! */
             while (!unclaimedTargetHeap_.empty()) {
                 uint32_t cand = unclaimedTargetHeap_.top();
+                if (batches_[cand].dispatched) {
+                    unclaimedTargetHeap_.pop();
+                    continue;
+                }
+                if (batches_[cand].distToRoot < topDist) {
+                    break;
+                }
                 unclaimedTargetHeap_.pop();
-                if (batches_[cand].dispatched) continue;
                 const uint64_t ck = targetChunkKey(batches_[cand].tgtEvId, batches_[cand].chunkA);
                 if (targetInFlightCount_[ck] > 0u) continue;
                 auto itOw = targetWarmOwner_.find(ck);
@@ -679,7 +687,7 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
             }
         }
         if (chosenBid == UINT32_MAX) {
-            /* Tail work-stealing: all TargetChunks have an active/warm owner; steal highest-priority batch! */
+            /* Tail work-stealing: all TargetChunks at topDist have an active/warm owner; steal top! */
             chosenBid = batchHeap_.top();
             batchHeap_.pop();
         }
@@ -690,7 +698,9 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         const uint64_t chosenTKey = targetChunkKey(bi.tgtEvId, bi.chunkA);
         releasePrevWarmTarget(rank, chosenTKey);
         ++targetInFlightCount_[chosenTKey];
-        targetWarmOwner_[chosenTKey] = rank;
+        if (!rs.consBusy) {
+            targetWarmOwner_[chosenTKey] = rank;
+        }
         rs.alignBusy    = true;
         rs.warmTargetEv = bi.tgtEvId;
         rs.warmChunkA   = bi.chunkA;
@@ -835,6 +845,9 @@ bool B10kDagCoordinator::tryDispatchCons(int rank, RcCtrlMsg &outMsg) {
 
     uint32_t ancIdx = consHeap_.top();
     consHeap_.pop();
+    /* Release any warm TargetChunk ownership immediately so idle align ranks do not wait
+     * while this rank runs consolidated/BAR/c2h! */
+    releasePrevWarmTarget(rank, UINT64_MAX);
     auto &nd = ancs_[ancIdx];
     nd.state     = kAncConsRun;
     nd.ownerRank = rank;
@@ -1164,7 +1177,8 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
                     --itInf->second;
                 } else {
                     targetInFlightCount_.erase(itInf);
-                    const bool ownerStillWarm = (rs.warmTargetEv == bi.tgtEvId && rs.warmChunkA == bi.chunkA);
+                    const bool ownerStillWarm = (!rs.consBusy && !rs.barHelperBusy &&
+                                                 rs.warmTargetEv == bi.tgtEvId && rs.warmChunkA == bi.chunkA);
                     if (ownerStillWarm) {
                         /* Keep (tgtEv, chunkA) sticky to srcRank across the 5us BatchDone->PullWork gap! */
                         targetWarmOwner_[doneTKey] = srcRank;

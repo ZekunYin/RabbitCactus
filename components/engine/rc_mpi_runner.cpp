@@ -992,13 +992,28 @@ public:
             constexpr size_t kIoCap  = 64ULL << 20;   /* 64 MiB per companion IO shm */
             constexpr size_t kIdxCap = 1664ULL << 20; /* 1.625 GiB per shared-NUMA TargetIndex arena */
 
-            numaMembers_.assign(nGroups, {});
+            /* Determine TargetIndex sharing/isolation mode across NUMA domains:
+             *   - "isolated" : per-NUMA independent build into NUMA-local pre-touched 2 MiB THP
+             *                  (zero /dev/shm index traffic for 1-companion NUMAs, zero cross-UPI)
+             *   - "replicate": single build by companion 0 into /dev/shm + local THP; remote NUMA
+             *                  companions attach via fast ~20ms memcpy into their own local 2 MiB THP
+             *   - "shared"   : single rank-wide shared /dev/shm index (zero extra builds) */
+            std::string modeStr = "isolated";
+            if (const char *me = std::getenv("RC_MPI_NUMA_INDEX_MODE"); me && me[0] != '\0') {
+                modeStr = me;
+            }
+            const bool rankWideShm = (modeStr == "shared" || modeStr == "replicate");
+            const bool replicateThp = (modeStr == "replicate");
+            rankWideIndex_ = rankWideShm;
+
+            const size_t nIdxGroups = rankWideShm ? 1u : nGroups;
+            numaMembers_.assign(nIdxGroups, {});
             for (size_t s = 0; s < nSub; ++s) {
-                const size_t g = static_cast<size_t>(topo_.subNumaGroup[s]);
-                if (g < nGroups) numaMembers_[g].push_back(s);
+                const size_t g = rankWideShm ? 0u : static_cast<size_t>(topo_.subNumaGroup[s]);
+                if (g < nIdxGroups) numaMembers_[g].push_back(s);
             }
             size_t sharedGroups = 0;
-            for (size_t g = 0; g < nGroups; ++g) {
+            for (size_t g = 0; g < nIdxGroups; ++g) {
                 if (numaMembers_[g].size() >= 2u) ++sharedGroups;
             }
 
@@ -1009,9 +1024,9 @@ public:
             }
             const size_t needShm = sharedGroups * kIdxCap + nSub * kIoCap + (2ULL << 30);
             if (shmFree >= needShm) {
-                numaIdxFds_.assign(nGroups, -1);
+                numaIdxFds_.assign(nIdxGroups, -1);
                 bool fdsOk = true;
-                for (size_t g = 0; g < nGroups; ++g) {
+                for (size_t g = 0; g < nIdxGroups; ++g) {
                     if (numaMembers_[g].size() >= 2u) {
                         std::string tag = "mpi_idx_n" + std::to_string(g);
                         numaIdxFds_[g] = createUnlinkedShmFd(kIdxCap, tag.c_str());
@@ -1023,17 +1038,25 @@ public:
                     companions_.resize(nSub);
                     bool allOk = true;
                     for (size_t s = 0; s < nSub; ++s) {
-                        const size_t g = static_cast<size_t>(topo_.subNumaGroup[s]);
-                        const bool isLeader = (!numaMembers_[g].empty() && numaMembers_[g][0] == s);
-                        const bool groupShared = (numaMembers_[g].size() >= 2u);
-                        const int  idxFd  = groupShared ? numaIdxFds_[g] : -1;
+                        const size_t physG = static_cast<size_t>(topo_.subNumaGroup[s]);
+                        const size_t idxG  = rankWideShm ? 0u : physG;
+                        const bool isLeader = (!numaMembers_[idxG].empty() && numaMembers_[idxG][0] == s);
+                        const bool groupShared = (numaMembers_[idxG].size() >= 2u);
+                        const int  idxFd  = groupShared ? numaIdxFds_[idxG] : -1;
                         const size_t idxC = groupShared ? kIdxCap : 0u;
-                        /* Every NUMA leader pre-touches a NUMA-local 2 MiB THP arena (for private or non-THP shmem)! */
-                        const bool needPrivThp = isLeader && (!groupShared || !kernelShmemThp);
+                        /* Only multi-companion shared-NUMA groups on non-THP /dev/shm (or explicit
+                         * "replicate" mode) need a separate pre-touched private THP copy arena;
+                         * single-companion NUMA groups already allocate native NUMA-local 2 MiB THP
+                         * directly via cli_alloc64() with zero extra memcpy and -3.25 GiB/node RAM! */
+                        const bool needPrivThp = replicateThp
+                                                     ? true
+                                                     : (isLeader && groupShared && !kernelShmemThp);
 
                         companions_[s] = std::make_unique<ZygoteLastzCompanion>();
                         if (!companions_[s]->start(kIoCap, idxFd, idxC, needPrivThp,
-                                                   topo_.numaGroupSmtCpus[g], topo_.subSmtCpus[s])) {
+                                                   topo_.numaGroupSmtCpus[physG],
+                                                   topo_.subSmtCpus[s],
+                                                   topo_.smtCpus)) {
                             allOk = false;
                             break;
                         }
@@ -1139,7 +1162,7 @@ public:
                 cachedTargetKey_ = targetKey;
             }
 
-            /* 1. Prepare NUMA-local TargetIndex in parallel across all active NUMA groups (ZERO cross-UPI!) */
+            /* 1. Prepare TargetIndex across active index groups (parallel per-NUMA or rank-wide shared) */
             std::vector<size_t> groupsToBuild;
             for (size_t g = 0; g < nGroups; ++g) {
                 bool needGroup = false;
@@ -1160,24 +1183,32 @@ public:
                     const size_t leader = mems[0];
                     const bool groupShared = (mems.size() >= 2u);
                     if (!subReady_[leader]) {
-                        const int buildT = std::max(1, static_cast<int>(topo_.numaGroupSmtCpus[g].size()));
+                        const size_t physG = static_cast<size_t>(topo_.subNumaGroup[leader]);
+                        const bool useAllNodeBuild = (rankWideIndex_ || (groupsToBuild.size() == 1u && !usePar));
+                        const int buildT = useAllNodeBuild
+                                               ? std::max(1, topo_.numSmt)
+                                               : std::max(1, static_cast<int>(topo_.numaGroupSmtCpus[physG].size()));
+                        const int buildAff = useAllNodeBuild ? 2 : 0;
                         const int pubMode = groupShared ? RC_LASTZ_EXT_SHM_PUBLISH : RC_LASTZ_EXT_SHM_OFF;
                         int rcL = companions_[leader]->setTarget(
                             targetKey, fullLzArgs, targetChunkFa.data(), targetChunkFa.size(),
-                            buildT, pubMode, /*affinityMode=full local NUMA*/ 0);
+                            buildT, pubMode, buildAff);
                         if (rcL != 0) {
                             std::lock_guard<std::mutex> elk(bErrMtx);
                             if (bFirstErr.empty()) {
-                                bFirstErr = "Zygote NUMA[" + std::to_string(g) + "] leader setTarget failed on " + targetKey;
+                                bFirstErr = "Zygote idxGroup[" + std::to_string(g) + "] leader setTarget failed on " + targetKey;
                             }
                             return;
                         }
                         subReady_[leader] = true;
                     }
                     if (groupShared) {
+                        std::vector<size_t> toAttach;
                         for (size_t k = 1; k < mems.size(); ++k) {
                             const size_t s = mems[k];
-                            if (s >= activeSubs || subReady_[s]) continue;
+                            if (s < activeSubs && !subReady_[s]) toAttach.push_back(s);
+                        }
+                        auto doAttach = [&](size_t s) {
                             const int attT = std::max(1, static_cast<int>(topo_.subSmtCpus[s].size()));
                             int rcs = companions_[s]->setTarget(
                                 targetKey, fullLzArgs, targetChunkFa.data(), targetChunkFa.size(),
@@ -1185,11 +1216,20 @@ public:
                             if (rcs != 0) {
                                 std::lock_guard<std::mutex> elk(bErrMtx);
                                 if (bFirstErr.empty()) {
-                                    bFirstErr = "Zygote NUMA[" + std::to_string(g) + "] attach failed on " + targetKey;
+                                    bFirstErr = "Zygote idxGroup[" + std::to_string(g) + "] attach failed on " + targetKey;
                                 }
                                 return;
                             }
                             subReady_[s] = true;
+                        };
+                        if (toAttach.size() == 1u) {
+                            doAttach(toAttach[0]);
+                        } else if (toAttach.size() > 1u) {
+                            std::vector<std::thread> aThreads;
+                            aThreads.reserve(toAttach.size() - 1u);
+                            for (size_t i = 1; i < toAttach.size(); ++i) aThreads.emplace_back(doAttach, toAttach[i]);
+                            doAttach(toAttach[0]);
+                            for (auto &th : aThreads) th.join();
                         }
                     }
                 };
@@ -1213,19 +1253,18 @@ public:
                 }
             }
 
-            /* 2. Run query chunks dynamically across active NUMA-local companions! */
+            /* 2. Run query chunks dynamically across active companions (qCount==1 uses full node cores!) */
             std::atomic<uint32_t> nextIdx{0u};
             std::mutex errMtx;
             std::string firstErr;
 
             auto runSub = [&](size_t subIdx) {
-                const size_t g = static_cast<size_t>(topo_.subNumaGroup[subIdx]);
-                const bool useFullNuma = (!usePar);
-                const int lzT = useFullNuma
-                                    ? std::max(1, static_cast<int>(topo_.numaGroupSmtCpus[g].size()))
+                const bool useFullNode = (!usePar);
+                const int lzT = useFullNode
+                                    ? std::max(1, topo_.numSmt)
                                     : std::max(1, static_cast<int>(topo_.subSmtCpus[subIdx].size()));
                 const int pfT = std::max(1, std::min(18, lzT));
-                const int affMode = useFullNuma ? 0 : 1;
+                const int affMode = useFullNode ? 2 : 1;
                 std::vector<uint8_t> dynBuf;
 
                 for (;;) {
@@ -1346,6 +1385,7 @@ private:
     MpiRankCpuTopology topo_;
     int                alignMode_     = RC_PAFFY_NO_ALIGN;
     bool               useCompanions_ = false;
+    bool               rankWideIndex_ = false;
     std::vector<int>   numaIdxFds_;
     std::vector<std::vector<size_t>> numaMembers_;
     std::vector<bool>  subReady_;
