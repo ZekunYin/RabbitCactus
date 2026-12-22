@@ -2961,6 +2961,65 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
                     coord->markResumedAncestor(ai, ancRefChunks[ai], 0);
                 }
             }
+            /* Phase 3.2: Skip already-GC'd leaves whose consumers are ALL resumed so B10K resume
+             * does not needlessly re-preprocess thousands of already-retired leaf genomes! */
+            for (uint32_t li = 0; li < orderedLeaves.size(); ++li) {
+                if (!coord->isEventReady(li) && coord->remainingConsumersOf(li) == 0 && !opts.validateHal) {
+                    coord->markResumedLeaf(li, 1u);
+                }
+            }
+            /* Phase 3.2: Purge stale partial crash artifacts from SIGKILL/node-failure runs:
+             *  (a) Any `.tmp.` files in seqs/, c2h/, ckpt/, paf/, effectiveShardDir/, or outputHalPath;
+             *  (b) Partial paf/<anc>/ shards, uncommitted earlyRef seqs/<anc>.fa, partial c2h/shard
+             *      files belonging to NON-resumable ancestors. Resumable ancestors remain untouched. */
+            auto purgeStaleTmp = [](const fs::path &dir, bool recursive) {
+                std::error_code ec;
+                if (!fs::exists(dir, ec)) return;
+                auto checkEntry = [&](const fs::directory_entry &de) {
+                    std::error_code iec;
+                    if (!de.is_regular_file(iec)) return;
+                    const std::string fn = de.path().filename().string();
+                    if (fn.find(".tmp.") != std::string::npos) {
+                        fs::remove(de.path(), iec);
+                    }
+                };
+                if (recursive) {
+                    for (const auto &de : fs::recursive_directory_iterator(dir, ec)) checkEntry(de);
+                } else {
+                    for (const auto &de : fs::directory_iterator(dir, ec)) checkEntry(de);
+                }
+            };
+            purgeStaleTmp(sharedWorkRoot / "seqs", true);
+            purgeStaleTmp(sharedWorkRoot / "c2h",  true);
+            purgeStaleTmp(sharedWorkRoot / "ckpt", true);
+            purgeStaleTmp(sharedWorkRoot / "paf",  true);
+            if (!effectiveShardDir.empty()) purgeStaleTmp(fs::path(effectiveShardDir), true);
+            if (wantMonolithicHal && !opts.outputHalPath.empty()) {
+                std::error_code ec;
+                fs::path outHalP(opts.outputHalPath);
+                if (outHalP.has_parent_path() && fs::exists(outHalP.parent_path(), ec)) {
+                    const std::string prefix = outHalP.filename().string() + ".tmp.";
+                    for (const auto &de : fs::directory_iterator(outHalP.parent_path(), ec)) {
+                        std::error_code iec;
+                        if (de.is_regular_file(iec) &&
+                            de.path().filename().string().rfind(prefix, 0) == 0) {
+                            fs::remove(de.path(), iec);
+                        }
+                    }
+                }
+            }
+            for (uint32_t ai = 0; ai < nAnc; ++ai) {
+                if (ancResumable[ai]) continue;
+                const auto &sp = plan.subproblemsPostOrder[ai];
+                std::error_code ec;
+                fs::remove_all(pafAncDirOf(sp.eventName), ec);
+                fs::remove(seqPathOf(sp.eventName), ec);
+                fs::remove(seqMetaPathOf(sp.eventName), ec);
+                fs::remove(c2hPathOf(sp.eventName), ec);
+                fs::remove(c2hFaPathOf(sp.eventName), ec);
+                fs::remove(ckptPathOf(sp.eventName), ec);
+                if (!effectiveShardDir.empty()) fs::remove(shardFullPathOf(sp.eventName), ec);
+            }
         }
     }
 
@@ -3990,7 +4049,12 @@ EngineRunStats executeMpiProgressiveWorkflow(MpiTransport &mpi,
             if (outHal.has_parent_path()) fs::create_directories(outHal.parent_path());
             finalAln.metaData["CACTUS_COMMIT"] = "94b1d5b6";
             finalAln.metaData["CACTUS_CONFIG"] = base64Encode(serializeXml(*config.root));
-            finalAln.save(opts.outputHalPath, false, effNodeCores, 3);
+            /* Phase 3.2: Atomic monolithic HAL commit (tmp -> rename) so SIGKILL mid-export never
+             * leaves a truncated output HAL on shared storage. */
+            fs::path outHalTmp = outHal;
+            outHalTmp += ".tmp.r0." + std::to_string(static_cast<unsigned long>(::getpid()));
+            finalAln.save(outHalTmp.string(), false, effNodeCores, 3);
+            fs::rename(outHalTmp, outHal);
 
             if (opts.validateHal) {
                 std::unordered_map<std::string, std::string> leafFaPaths;

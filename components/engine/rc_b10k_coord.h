@@ -210,6 +210,9 @@ public:
     }
     bool isFullyComplete() const noexcept { return completedAncestors_ >= nAnc_; }
     bool hasFatalError() const noexcept { return fatalError_; }
+    bool isEventReady(uint32_t evId) const noexcept {
+        return evId < eventReady_.size() && eventReady_[evId] != 0u;
+    }
     uint32_t numLeaves() const noexcept { return nLeaves_; }
     uint32_t numAncestors() const noexcept { return nAnc_; }
     uint32_t eventIdOf(const std::string &name) const;
