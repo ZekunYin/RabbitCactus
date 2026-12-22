@@ -91,14 +91,25 @@ static void stCactusGraph_unlinkNode(stCactusGraph *graph, stCactusNode *node) {
 
 stCactusNode *stCactusNode_construct(stCactusGraph *graph, void *nodeObject) {
     if (graph->nodeChunkUsed == graph->nodeChunkCapacity || stList_length(graph->nodeChunks) == 0) {
-        int64_t cap = stList_length(graph->nodeChunks) == 0 && graph->nodeChunkCapacity > ST_CACTUS_CHUNK_SIZE
-                ? graph->nodeChunkCapacity : ST_CACTUS_CHUNK_SIZE;
-        stList_append(graph->nodeChunks, st_calloc((size_t)cap, sizeof(stCactusNode)));
+        int64_t cap;
+        if (stList_length(graph->nodeChunks) == 0) {
+            cap = graph->nodeChunkCapacity >= 4 ? graph->nodeChunkCapacity : 4;
+        } else {
+            cap = graph->nodeChunkCapacity * 2;
+            if (cap < 16) cap = 16;
+            if (cap > ST_CACTUS_CHUNK_SIZE) cap = ST_CACTUS_CHUNK_SIZE;
+        }
+        stList_append(graph->nodeChunks, st_malloc((size_t)cap * sizeof(stCactusNode)));
         graph->nodeChunkCapacity = cap;
         graph->nodeChunkUsed = 0;
     }
     stCactusNode *node = &((stCactusNode *) stList_peek(graph->nodeChunks))[graph->nodeChunkUsed++];
+    node->head = NULL;
+    node->tail = NULL;
     node->nodeObject = nodeObject;
+    node->onChainEdgeEnd = NULL;
+    node->index = 0;
+    node->mark = 0;
     stCactusGraph_appendNode(graph, node);
     return node;
 }
@@ -184,7 +195,9 @@ static void stCactusNode_mergeNodes(stCactusGraph *graph, stCactusNode *node1, s
 
 static void connectUpEdgeEnd(stCactusEdgeEnd *edgeEnd, stCactusNode *node, void *endObject) {
     edgeEnd->node = node;
+    edgeEnd->nEdgeEnd = NULL;
     edgeEnd->endObject = endObject;
+    edgeEnd->linkAndFlags = 0;
     if (node->head == NULL) {
         node->head = edgeEnd;
     } else {
@@ -195,10 +208,16 @@ static void connectUpEdgeEnd(stCactusEdgeEnd *edgeEnd, stCactusNode *node, void 
 
 static stCactusEdgeEnd *stCactusGraph_allocateEdgeEndPair(stCactusGraph *graph) {
     if (graph->edgeEndChunkUsed + 2 > graph->edgeEndChunkCapacity || stList_length(graph->edgeEndChunks) == 0) {
-        int64_t cap = stList_length(graph->edgeEndChunks) == 0 && graph->edgeEndChunkCapacity > ST_CACTUS_CHUNK_SIZE
-                ? graph->edgeEndChunkCapacity : ST_CACTUS_CHUNK_SIZE;
+        int64_t cap;
+        if (stList_length(graph->edgeEndChunks) == 0) {
+            cap = graph->edgeEndChunkCapacity >= 4 ? graph->edgeEndChunkCapacity : 4;
+        } else {
+            cap = graph->edgeEndChunkCapacity * 2;
+            if (cap < 16) cap = 16;
+            if (cap > ST_CACTUS_CHUNK_SIZE) cap = ST_CACTUS_CHUNK_SIZE;
+        }
         if (cap & 1) cap++;
-        void *raw = st_calloc(1, (size_t)cap * sizeof(stCactusEdgeEnd) + 64);
+        void *raw = st_malloc((size_t)cap * sizeof(stCactusEdgeEnd) + 64);
         stCactusEdgeEnd *aligned = (stCactusEdgeEnd *)(((uintptr_t)raw + (uintptr_t)63) & ~(uintptr_t)63);
         stList_append(graph->edgeEndRawChunks, raw);
         stList_append(graph->edgeEndChunks, aligned);
@@ -296,8 +315,8 @@ stCactusGraph *stCactusGraph_constructWithCapacity(void(*destructNodeObjectFn)(v
     cactusGraph->nodeChunks = stList_construct3(0, free);
     cactusGraph->edgeEndRawChunks = stList_construct3(0, free);
     cactusGraph->edgeEndChunks = stList_construct3(0, NULL);
-    cactusGraph->nodeChunkCapacity = nodeCapacity > ST_CACTUS_CHUNK_SIZE ? nodeCapacity : ST_CACTUS_CHUNK_SIZE;
-    int64_t eeCap = edgeEndCapacity > ST_CACTUS_CHUNK_SIZE ? edgeEndCapacity : ST_CACTUS_CHUNK_SIZE;
+    cactusGraph->nodeChunkCapacity = nodeCapacity >= 4 ? nodeCapacity : 4;
+    int64_t eeCap = edgeEndCapacity >= 4 ? edgeEndCapacity : 4;
     if (eeCap & 1) eeCap++;
     cactusGraph->edgeEndChunkCapacity = eeCap;
     cactusGraph->destructNodeObjectFn = destructNodeObjectFn;

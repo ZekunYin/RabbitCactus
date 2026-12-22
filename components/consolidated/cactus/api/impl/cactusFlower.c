@@ -592,6 +592,66 @@ static int sort_ends(const void *a, const void *b) {
     return cactusMisc_nameCompare(end_getName((End*)a), end_getName((End*)b));
 }
 
+static void mergeSortedCapsIntoList(stList *dst, stSortedSet *addSet) {
+    int64_t n2 = stSortedSet_size(addSet);
+    if (n2 == 0) return;
+    int64_t n1 = stList_length(dst);
+    Cap **add = st_malloc((size_t) n2 * sizeof(Cap *));
+    stSortedSetIterator *it = stSortedSet_getIterator(addSet);
+    int64_t idx = 0;
+    Cap *cap;
+    while ((cap = stSortedSet_getNext(it)) != NULL) {
+        add[idx++] = cap;
+    }
+    stSortedSet_destructIterator(it);
+    assert(idx == n2);
+    if (n1 == 0 || cactusMisc_nameCompare(cap_getName((Cap *) stList_get(dst, n1 - 1)), cap_getName(add[0])) < 0) {
+        for (int64_t k = 0; k < n2; k++) stList_append(dst, add[k]);
+        free(add);
+        return;
+    }
+    for (int64_t k = 0; k < n2; k++) stList_append(dst, NULL);
+    int64_t i = n1 - 1, j = n2 - 1, w = n1 + n2 - 1;
+    while (j >= 0) {
+        if (i >= 0 && cactusMisc_nameCompare(cap_getName((Cap *) stList_get(dst, i)), cap_getName(add[j])) > 0) {
+            stList_set(dst, w--, stList_get(dst, i--));
+        } else {
+            stList_set(dst, w--, add[j--]);
+        }
+    }
+    free(add);
+}
+
+static void mergeSortedEndsIntoList(stList *dst, stSortedSet *addSet) {
+    int64_t n2 = stSortedSet_size(addSet);
+    if (n2 == 0) return;
+    int64_t n1 = stList_length(dst);
+    End **add = st_malloc((size_t) n2 * sizeof(End *));
+    stSortedSetIterator *it = stSortedSet_getIterator(addSet);
+    int64_t idx = 0;
+    End *end;
+    while ((end = stSortedSet_getNext(it)) != NULL) {
+        add[idx++] = end;
+    }
+    stSortedSet_destructIterator(it);
+    assert(idx == n2);
+    if (n1 == 0 || cactusMisc_nameCompare(end_getName((End *) stList_get(dst, n1 - 1)), end_getName(add[0])) < 0) {
+        for (int64_t k = 0; k < n2; k++) stList_append(dst, add[k]);
+        free(add);
+        return;
+    }
+    for (int64_t k = 0; k < n2; k++) stList_append(dst, NULL);
+    int64_t i = n1 - 1, j = n2 - 1, w = n1 + n2 - 1;
+    while (j >= 0) {
+        if (i >= 0 && cactusMisc_nameCompare(end_getName((End *) stList_get(dst, i)), end_getName(add[j])) > 0) {
+            stList_set(dst, w--, stList_get(dst, i--));
+        } else {
+            stList_set(dst, w--, add[j--]);
+        }
+    }
+    free(add);
+}
+
 void flower_setFastCapsAndEnds(Flower *flower, bool b) {
     if (b == true) {
         assert(flower->caps2 == NULL);
@@ -600,31 +660,15 @@ void flower_setFastCapsAndEnds(Flower *flower, bool b) {
         flower->ends2 = stSortedSet_construct3(flower_constructEndsP, NULL);
     } else {
         assert(flower->caps2 != NULL);
-        // merge caps and caps2 into caps
-        stSortedSetIterator *it = stSortedSet_getIterator(flower->caps2);
-        Cap *cap;
-        while ((cap = stSortedSet_getNext(it)) != NULL) {
-            stList_append(flower->caps, cap);
-        }
-        stSortedSet_destructIterator(it);
+        /* Both flower->caps and flower->caps2 are strictly sorted by Name: O(n1+n2) merge (or O(n2) monotonic append)! */
+        mergeSortedCapsIntoList(flower->caps, flower->caps2);
         stSortedSet_destruct(flower->caps2);
         flower->caps2 = NULL;
-        // todo: faster possible in theory since both lists sorted
-        stList_sort(flower->caps, sort_caps);
 
         assert(flower->ends2 != NULL);
-        // merge ends and ends2 into ends
-        it = stSortedSet_getIterator(flower->ends2);
-        End *end;
-        while ((end = stSortedSet_getNext(it)) != NULL) {
-            stList_append(flower->ends, end);
-        }
-        stSortedSet_destructIterator(it);
+        mergeSortedEndsIntoList(flower->ends, flower->ends2);
         stSortedSet_destruct(flower->ends2);
         flower->ends2 = NULL;
-
-        // todo: faster possible in theory since both lists sorted
-        stList_sort(flower->ends, sort_ends);
     }
 }
 

@@ -7,7 +7,9 @@
 
 #include "stReferenceProblem2.h"
 #include "sonLib.h"
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 
 /*
@@ -47,27 +49,78 @@ static int refEdge_cmpByReferencePosition(refEdge *e1, refEdge *e2, refOrdering 
     return reference_cmp(ref, refEdge_to(e1), refEdge_to(e2));
 }
 
+typedef struct {
+    refEdge  *data;     /* Contiguous edges (to, weight) */
+    int32_t  *ht;       /* Flat open-addressing hash table (index in data[], -1=empty) when len > 32 */
+    uint32_t  len;
+    uint32_t  cap;
+    uint32_t  htMask;   /* (htSize - 1) if ht != NULL, else 0 */
+} RefEdgeVec;
+
 struct _refAdjList {
-    stHash **edgeHashes;
-    int64_t nodeNumber;
+    RefEdgeVec *vecs;
+    int64_t     nodeNumber;
 };
+
+static inline uint32_t refEdgeVec_hash(int64_t k) {
+    uint64_t x = (uint64_t) k * 11400714819323198485ULL;
+    return (uint32_t) (x ^ (x >> 32));
+}
+
+static inline int32_t refEdgeVec_find(const RefEdgeVec *v, int64_t to) {
+    if (v->ht == NULL) {
+        const refEdge *d = v->data;
+        const uint32_t n = v->len;
+        for (uint32_t i = 0; i < n; i++) {
+            if (d[i].to == to) return (int32_t) i;
+        }
+        return -1;
+    }
+    const uint32_t mask = v->htMask;
+    uint32_t slot = refEdgeVec_hash(to) & mask;
+    const int32_t *ht = v->ht;
+    const refEdge *d = v->data;
+    for (;;) {
+        int32_t idx = ht[slot];
+        if (idx < 0) return -1;
+        if (d[idx].to == to) return idx;
+        slot = (slot + 1u) & mask;
+    }
+}
+
+static void refEdgeVec_rebuildHt(RefEdgeVec *v) {
+    uint32_t htSize = 64u;
+    const uint32_t minNeed = (v->cap > v->len ? v->cap : v->len) * 2u;
+    while (htSize < minNeed) htSize <<= 1;
+    int32_t *ht = (int32_t *) st_malloc((size_t) htSize * sizeof(int32_t));
+    memset(ht, 0xFF, (size_t) htSize * sizeof(int32_t));
+    const uint32_t mask = htSize - 1u;
+    const refEdge *d = v->data;
+    const uint32_t n = v->len;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t slot = refEdgeVec_hash(d[i].to) & mask;
+        while (ht[slot] >= 0) slot = (slot + 1u) & mask;
+        ht[slot] = (int32_t) i;
+    }
+    free(v->ht);
+    v->ht = ht;
+    v->htMask = mask;
+}
 
 refAdjList *refAdjList_construct(int64_t nodeNumber) {
     refAdjList *aL = st_malloc(sizeof(refAdjList));
     aL->nodeNumber = nodeNumber;
-    aL->edgeHashes = st_malloc(sizeof(stHash *) * nodeNumber * 2);
-    for (int64_t i = 0; i < 2 * nodeNumber; i++) {
-        aL->edgeHashes[i] = stHash_construct3((uint64_t(*)(const void *)) stIntTuple_hashKey,
-                (int(*)(const void *, const void *)) stIntTuple_equalsFn, (void(*)(void *)) stIntTuple_destruct, free);
-    }
+    aL->vecs = st_calloc((size_t) (nodeNumber * 2), sizeof(RefEdgeVec));
     return aL;
 }
 
 void refAdjList_destruct(refAdjList *aL) {
-    for (int64_t i = 0; i < 2 * aL->nodeNumber; i++) {
-        stHash_destruct(aL->edgeHashes[i]);
+    const int64_t total = 2 * aL->nodeNumber;
+    for (int64_t i = 0; i < total; i++) {
+        free(aL->vecs[i].data);
+        free(aL->vecs[i].ht);
     }
-    free(aL->edgeHashes);
+    free(aL->vecs);
     free(aL);
 }
 
@@ -75,13 +128,14 @@ int64_t refAdjList_getNodeNumber(refAdjList *aL) {
     return aL->nodeNumber;
 }
 
-static void checkN(int64_t n, int64_t nodeNumber) {
+static inline void checkN(int64_t n, int64_t nodeNumber) {
     assert(n <= nodeNumber);
     assert(n != 0);
     assert(n >= -nodeNumber);
+    (void) nodeNumber;
 }
 
-static int64_t convertN(refAdjList *aL, int64_t n) {
+static inline int64_t convertN(refAdjList *aL, int64_t n) {
     checkN(n, aL->nodeNumber);
     int64_t i = (n < 0 ? -n : n + aL->nodeNumber) - 1;
     assert(i >= 0);
@@ -91,24 +145,35 @@ static int64_t convertN(refAdjList *aL, int64_t n) {
 
 double refAdjList_getWeight(refAdjList *aL, int64_t n1, int64_t n2) {
     checkN(n2, aL->nodeNumber);
-    stIntTuple *i = stIntTuple_construct1(n2);
-    double *weight = stHash_search(aL->edgeHashes[convertN(aL, n1)], i);
-    stIntTuple_destruct(i);
-    return weight == NULL ? 0.0 : weight[0];
+    const RefEdgeVec *v = &aL->vecs[convertN(aL, n1)];
+    int32_t idx = refEdgeVec_find(v, n2);
+    return idx < 0 ? 0.0 : v->data[idx].weight;
 }
 
 static void refAdjList_setWeightP(refAdjList *aL, int64_t n1, int64_t n2, double weight, bool addToWeight) {
-    stHash *edges = aL->edgeHashes[convertN(aL, n1)];
+    RefEdgeVec *v = &aL->vecs[convertN(aL, n1)];
     checkN(n2, aL->nodeNumber);
-    stIntTuple *i = stIntTuple_construct1(n2);
-    double *w = stHash_search(edges, i);
-    if (w == NULL) {
-        w = st_malloc(sizeof(double));
-        stHash_insert(edges, i, w);
-        w[0] = weight;
-    } else {
-        stIntTuple_destruct(i);
-        w[0] = addToWeight ? w[0] + weight : weight;
+    int32_t idx = refEdgeVec_find(v, n2);
+    if (idx >= 0) {
+        v->data[idx].weight = addToWeight ? (v->data[idx].weight + weight) : weight;
+        return;
+    }
+    if (v->len == v->cap) {
+        uint32_t newCap = v->cap ? (v->cap * 2u) : 4u;
+        v->data = (refEdge *) st_realloc(v->data, (size_t) newCap * sizeof(refEdge));
+        v->cap = newCap;
+    }
+    uint32_t newIdx = v->len++;
+    v->data[newIdx].to = n2;
+    v->data[newIdx].weight = weight;
+    if (v->len > 32u) {
+        if (v->ht == NULL || (v->len * 2u) > (v->htMask + 1u)) {
+            refEdgeVec_rebuildHt(v);
+        } else {
+            uint32_t slot = refEdgeVec_hash(n2) & v->htMask;
+            while (v->ht[slot] >= 0) slot = (slot + 1u) & v->htMask;
+            v->ht[slot] = (int32_t) newIdx;
+        }
     }
 }
 
@@ -123,38 +188,36 @@ void refAdjList_addToWeight(refAdjList *aL, int64_t n1, int64_t n2, double weigh
 }
 
 refAdjListIt adjList_getEdgeIt(refAdjList *aL, int64_t node) {
+    const RefEdgeVec *v = &aL->vecs[convertN(aL, node)];
     refAdjListIt it;
-    it.hash = aL->edgeHashes[convertN(aL, node)];
-    it.it = stHash_getIterator(it.hash);
+    it.edges = v->data;
+    it.idx = 0u;
+    it.len = v->len;
     return it;
 }
 
 refEdge refAdjListIt_getNext(refAdjListIt *it) {
-    refEdge e;
-    stIntTuple *i = stHash_getNext(it->it);
-    if (i == NULL) {
-        e.to = INT64_MAX;
-        e.weight = INT64_MAX;
-    } else {
-        e.to = stIntTuple_get(i, 0);
-        e.weight = *(double *) stHash_search(it->hash, i);
+    if (it->idx < it->len) {
+        return it->edges[it->idx++];
     }
+    refEdge e;
+    e.to = INT64_MAX;
+    e.weight = INT64_MAX;
     return e;
 }
 
 void refAdjListIt_destruct(refAdjListIt *it) {
-    stHash_destructIterator(it->it);
+    (void) it;
 }
 
 long double refAdjList_getWeightOfIncidentEdges(refAdjList *aL, int64_t n) {
     long double score = 0.0;
-    refAdjListIt it = adjList_getEdgeIt(aL, n);
-    refEdge e = refAdjListIt_getNext(&it);
-    while (refEdge_to(&e) != INT64_MAX) {
-        score += (refEdge_to(&e) == n ? 2 : 1) * refEdge_weight(&e); //Doubles weight of self edges.
-        e = refAdjListIt_getNext(&it);
+    const RefEdgeVec *v = &aL->vecs[convertN(aL, n)];
+    const refEdge *d = v->data;
+    const uint32_t len = v->len;
+    for (uint32_t k = 0; k < len; k++) {
+        score += (d[k].to == n ? 2 : 1) * d[k].weight; //Doubles weight of self edges.
     }
-    refAdjListIt_destruct(&it);
     return score;
 }
 
@@ -168,15 +231,7 @@ long double refAdjList_getMaxPossibleScore(refAdjList *aL) {
 }
 
 int64_t refAdjList_getNumberOfIncidentEdges(refAdjList *aL, int64_t n) {
-    int64_t numberOfWeights = 0;
-    refAdjListIt it = adjList_getEdgeIt(aL, n);
-    refEdge e = refAdjListIt_getNext(&it);
-    while (refEdge_to(&e) != INT64_MAX) {
-        numberOfWeights++;
-        e = refAdjListIt_getNext(&it);
-    }
-    refAdjListIt_destruct(&it);
-    return numberOfWeights;
+    return (int64_t) aL->vecs[convertN(aL, n)].len;
 }
 
 int64_t refAdjList_getNumberOfWeights(refAdjList *aL) {
@@ -544,171 +599,322 @@ int64_t reference_getMaximumNode(refOrdering *ref) {
 }
 
 /*
- * Reference algorithm
+ * Reference algorithm (Mode 1A byte-exact flat zero-malloc fast path)
  */
 
-static stList *getRelevantEdges(refAdjList *aL, refOrdering *ref, int64_t n) {
-    stList *edges = stList_construct3(0, free);
-    refAdjListIt it = adjList_getEdgeIt(aL, n);
-    refEdge e = refAdjListIt_getNext(&it);
-    while (refEdge_to(&e) != INT64_MAX) {
-        //Check if edge is in graph
-        if (reference_inGraph(ref, refEdge_to(&e))) {
-            //Is in graph, so add it to list
-            stList_append(edges, refEdge_copy(&e));
-        }
-        e = refAdjListIt_getNext(&it);
-    }
-    refAdjListIt_destruct(&it);
-    //Now do sorting to determine ordering
-    stList_sort2(edges, (int(*)(const void *, const void *, void *)) refEdge_cmpByReferencePosition, ref);
-    return edges;
+typedef struct {
+    referenceTerm *first;
+    int64_t        index;
+    referenceTerm *term;
+    int64_t        to;
+    double         weight;
+} FlatRelEdge;
+
+typedef struct {
+    referenceTerm *first;
+    int64_t        index;
+    referenceTerm *term;
+    int64_t        adjNode;
+    double         edgeWeight;
+    long double    score;
+    bool           previous;
+    bool           equivalentInsertPoints;
+} FlatInsertPoint;
+
+static inline bool flatRelEdgeLess(const FlatRelEdge *a, const FlatRelEdge *b) {
+    if (a->first != b->first) return a->first < b->first;
+    return a->index < b->index;
 }
 
-static stList *getInsertPointsPrevious(int64_t n, stList *edges, refOrdering *ref) {
-    stList *insertPoints = stList_construct();
-    long double f = 0.0;
-    int64_t intervalName = INT64_MAX;
-    for (int64_t i = 0; i < stList_length(edges); i++) {
-        refEdge *e = stList_get(edges, i);
-        if (reference_getFirst(ref, refEdge_to(e)) != intervalName) { //Reset placement
-            f = 0.0;
-            intervalName = reference_getFirst(ref, refEdge_to(e));
-        }
-        if (!reference_getOrientation(ref, refEdge_to(e)) && reference_getNext(ref, refEdge_to(e)) != INT64_MAX) {
-            f += refEdge_weight(e);
-            assert(reference_getNext(ref, refEdge_to(e)) != INT64_MAX);
-            stList_append(insertPoints, insertPoint_construct(n, refEdge_to(e), 1, f, reference_getNext(ref, reference_getNext(ref, refEdge_to(e))) == INT64_MAX ? 0 : 1));
-        }
-    }
-    stList_sort2(insertPoints, (int(*)(const void *, const void *, void *))insertPoint_cmp, ref);
-    return insertPoints;
-}
-
-static stList *getInsertPointsNext(int64_t n, stList *edges, refOrdering *ref) {
-    stList *insertPoints = stList_construct();
-    long double f = 0.0;
-    int64_t intervalName = INT64_MAX;
-    for (int64_t i = stList_length(edges) - 1; i >= 0; i--) {
-        refEdge *e = stList_get(edges, i);
-        if (reference_getFirst(ref, refEdge_to(e)) != intervalName) { //Reset placement
-            f = 0.0;
-            intervalName = reference_getFirst(ref, refEdge_to(e));
-        }
-        if (reference_getOrientation(ref, refEdge_to(e)) && reference_getPrevious(ref, refEdge_to(e)) != INT64_MAX) {
-            f += refEdge_weight(e);
-            assert(reference_getPrevious(ref, refEdge_to(e)) != INT64_MAX);
-            stList_append(insertPoints, insertPoint_construct(n, refEdge_to(e), 0, f, reference_getPrevious(ref, reference_getPrevious(ref, refEdge_to(e))) == INT64_MAX ? 0 : 1));
-        }
-    }
-    stList_sort2(insertPoints, (int(*)(const void *, const void *, void *))insertPoint_cmp, ref);
-    return insertPoints;
-}
-
-static void getInsertionPoints(int64_t n, stList *previousEdges, stList *nextEdges, refOrdering *ref, refAdjList *aL, refAdjList *dAL,
-        stList *insertPoints) {
-    stList *previousInsertPoints = getInsertPointsPrevious(n, previousEdges, ref);
-    stList_appendAll(insertPoints, previousInsertPoints);
-    stList *nextInsertPoints = getInsertPointsNext(n, nextEdges, ref);
-    stList_appendAll(insertPoints, nextInsertPoints);
-    stListIterator *previousInsertPointsIterator = stList_getIterator(previousInsertPoints);
-    stListIterator *nextInsertPointsIterator = stList_getIterator(nextInsertPoints);
-    insertPoint *iPP = stList_getNext(previousInsertPointsIterator);
-    insertPoint *iPN = stList_getNext(nextInsertPointsIterator);
-    while (iPP != NULL && iPN != NULL) {
-        int64_t i = reference_cmp(ref, insertPoint_adjNode(iPP), insertPoint_adjNode(iPN));
-        if (i < 0) {
-            while(1) {
-                insertPoint *iPPN = stList_getNext(previousInsertPointsIterator);
-                if(iPPN != NULL && reference_cmp(ref, insertPoint_adjNode(iPPN), insertPoint_adjNode(iPN)) < 0) {
-                    iPP = iPPN;
-                    continue;
-                }
-                if (reference_getFirst(ref, insertPoint_adjNode(iPP)) == reference_getFirst(ref, insertPoint_adjNode(iPN))) {
-                    bool equivalentInsertPoints = llabs(reference_getNext(ref, insertPoint_adjNode(iPP))) == llabs(insertPoint_adjNode(iPN)) ? 0 : 1; //I don't think the absolute values are necessary
-                    double nWL = refAdjList_getWeight(aL, insertPoint_adjNode(iPP), n); //new weight left
-                    double nWR =  refAdjList_getWeight(aL, -n, insertPoint_adjNode(iPN)); //new weight right
-                    // FIXME: joel disabled 10/14/16, they fail the
-                    // simulated genome tests
-                    /* assert(nWL > 0); */
-                    /* assert(nWR > 0); */
-                    bool left = nWL > nWR;
-                    if(equivalentInsertPoints) {
-                        assert(reference_getNext(ref, insertPoint_adjNode(iPP)) != INT64_MAX);
-                        assert(reference_getPrevious(ref, insertPoint_adjNode(iPN)) != INT64_MAX);
-                        double eWL = refAdjList_getWeight(dAL, insertPoint_adjNode(iPP), reference_getNext(ref, insertPoint_adjNode(iPP))); //existing weight left
-                        double eWR = refAdjList_getWeight(dAL, -reference_getPrevious(ref, insertPoint_adjNode(iPN)), insertPoint_adjNode(iPN)); //existing weight right
-                        if(eWL == 0) {
-                            left = eWR > 0 || nWL > nWR;
-                        }
-                        else {
-                            left = !(nWR == 0 || nWR > nWL);
-                        }
-                    }
-                    if (left) {
-                        stList_append(
-                                insertPoints,
-                                insertPoint_construct(n, insertPoint_adjNode(iPP), 1,
-                                        insertPoint_score(iPP) + insertPoint_score(iPN), equivalentInsertPoints));
-                    } else {
-                        stList_append(
-                                insertPoints,
-                                insertPoint_construct(n, insertPoint_adjNode(iPN), 0,
-                                        insertPoint_score(iPP) + insertPoint_score(iPN), equivalentInsertPoints));
-                    }
-                }
-                iPP = iPPN;
-                iPN = stList_getNext(nextInsertPointsIterator);
-                break;
+static void sortFlatRelEdges(FlatRelEdge *arr, size_t n) {
+    if (n <= 1) return;
+    if (n <= 24) {
+        for (size_t i = 1; i < n; i++) {
+            FlatRelEdge key = arr[i];
+            size_t j = i;
+            while (j > 0 && flatRelEdgeLess(&key, &arr[j - 1])) {
+                arr[j] = arr[j - 1];
+                j--;
             }
-        } else {
-            iPN = stList_getNext(nextInsertPointsIterator);
+            arr[j] = key;
+        }
+        return;
+    }
+    /* Iterative quicksort with median-of-3 pivot + insertion sort cutoff (zero heap allocation!) */
+    size_t loStack[64], hiStack[64];
+    int sp = 0;
+    loStack[0] = 0;
+    hiStack[0] = n;
+    while (sp >= 0) {
+        size_t lo = loStack[sp];
+        size_t hi = hiStack[sp];
+        sp--;
+        while (hi - lo > 24) {
+            size_t mid = lo + ((hi - lo) >> 1);
+            size_t last = hi - 1;
+            if (flatRelEdgeLess(&arr[mid], &arr[lo]))   { FlatRelEdge t = arr[lo];   arr[lo]   = arr[mid];  arr[mid]  = t; }
+            if (flatRelEdgeLess(&arr[last], &arr[lo]))  { FlatRelEdge t = arr[lo];   arr[lo]   = arr[last]; arr[last] = t; }
+            if (flatRelEdgeLess(&arr[last], &arr[mid])) { FlatRelEdge t = arr[mid];  arr[mid]  = arr[last]; arr[last] = t; }
+            FlatRelEdge pivot = arr[mid];
+            /* Move pivot to hi-2 */
+            arr[mid] = arr[hi - 2];
+            arr[hi - 2] = pivot;
+            size_t i = lo;
+            size_t j = hi - 2;
+            for (;;) {
+                while (flatRelEdgeLess(&arr[++i], &pivot)) {}
+                while (j > lo && flatRelEdgeLess(&pivot, &arr[--j])) {}
+                if (i >= j) break;
+                FlatRelEdge t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+            }
+            arr[hi - 2] = arr[i];
+            arr[i] = pivot;
+            size_t leftLen = i - lo;
+            size_t rightLen = hi - (i + 1);
+            /* Push larger partition first so stack depth <= log2(n) */
+            if (leftLen > rightLen) {
+                if (leftLen > 1) { sp++; loStack[sp] = lo; hiStack[sp] = i; }
+                lo = i + 1;
+            } else {
+                if (rightLen > 1) { sp++; loStack[sp] = i + 1; hiStack[sp] = hi; }
+                hi = i;
+            }
+        }
+        for (size_t i = lo + 1; i < hi; i++) {
+            FlatRelEdge key = arr[i];
+            size_t j = i;
+            while (j > lo && flatRelEdgeLess(&key, &arr[j - 1])) {
+                arr[j] = arr[j - 1];
+                j--;
+            }
+            arr[j] = key;
         }
     }
-    stList_destructIterator(previousInsertPointsIterator);
-    stList_destructIterator(nextInsertPointsIterator);
-    stList_destruct(previousInsertPoints);
-    stList_destruct(nextInsertPoints);
+}
+
+static size_t collectRelevantEdgesFlat(refAdjList *aL, refOrdering *ref, int64_t n,
+                                       FlatRelEdge *stackBuf, size_t stackCap,
+                                       FlatRelEdge **outPtr, bool *outHeap) {
+    const RefEdgeVec *v = &aL->vecs[convertN(aL, n)];
+    const uint32_t deg = v->len;
+    if (deg == 0) {
+        *outPtr = stackBuf;
+        *outHeap = false;
+        return 0;
+    }
+    FlatRelEdge *buf = stackBuf;
+    bool heap = false;
+    if (deg > stackCap) {
+        buf = (FlatRelEdge *) st_malloc((size_t) deg * sizeof(FlatRelEdge));
+        heap = true;
+    }
+    const refEdge *d = v->data;
+    const int64_t refNodeNum = ref->nodeNumber;
+    referenceTerm * const *nodes = ref->nodesInGraph;
+    size_t cnt = 0;
+    for (uint32_t k = 0; k < deg; k++) {
+        int64_t to = d[k].to;
+        int64_t absTo = llabs(to);
+        if (absTo <= refNodeNum) {
+            referenceTerm *rT = nodes[absTo - 1];
+            if (rT != NULL) {
+                buf[cnt].first  = rT->first;
+                buf[cnt].index  = rT->index;
+                buf[cnt].term   = rT;
+                buf[cnt].to     = to;
+                buf[cnt].weight = d[k].weight;
+                cnt++;
+            }
+        }
+    }
+    if (cnt > 1) sortFlatRelEdges(buf, cnt);
+    *outPtr = buf;
+    *outHeap = heap;
+    return cnt;
+}
+
+static inline void considerBestIP(bool *hasBest, insertPoint *best,
+                                  int64_t node, int64_t adjNode, bool previous,
+                                  long double score, bool equivalentInsertPoints) {
+    if (!(*hasBest) || score > best->score || (score == best->score && !equivalentInsertPoints)) {
+        *hasBest = true;
+        best->node = node;
+        best->adjNode = adjNode;
+        best->previous = previous;
+        best->score = score;
+        best->equivalentInsertPoints = equivalentInsertPoints;
+    }
+}
+
+static void evalInsertionPointsHalf(int64_t n,
+                                    const FlatRelEdge *prevEdges, size_t nPrev,
+                                    const FlatRelEdge *nextEdges, size_t nNext,
+                                    refAdjList *dAL,
+                                    FlatInsertPoint *prevIPs, FlatInsertPoint *nextIPs,
+                                    bool *hasBest, insertPoint *best) {
+    /* 1. Previous insert points (already in strictly ascending (first, index) order — zero sort!) */
+    long double f = 0.0L;
+    referenceTerm *intervalFirst = NULL;
+    size_t nPrevIP = 0;
+    for (size_t i = 0; i < nPrev; i++) {
+        const FlatRelEdge *e = &prevEdges[i];
+        if (e->first != intervalFirst) {
+            f = 0.0L;
+            intervalFirst = e->first;
+        }
+        referenceTerm *rT = e->term;
+        if (rT->node != e->to && rT->nTerm != NULL) {
+            f += e->weight;
+            bool eqIP = (rT->nTerm->nTerm != NULL);
+            prevIPs[nPrevIP].first = e->first;
+            prevIPs[nPrevIP].index = e->index;
+            prevIPs[nPrevIP].term = rT;
+            prevIPs[nPrevIP].adjNode = e->to;
+            prevIPs[nPrevIP].edgeWeight = e->weight;
+            prevIPs[nPrevIP].score = f;
+            prevIPs[nPrevIP].previous = true;
+            prevIPs[nPrevIP].equivalentInsertPoints = eqIP;
+            nPrevIP++;
+            considerBestIP(hasBest, best, n, e->to, true, f, eqIP);
+        }
+    }
+
+    /* 2. Next insert points (walk backward, reverse in-place -> exact ascending order — zero sort!) */
+    f = 0.0L;
+    intervalFirst = NULL;
+    size_t nNextIP = 0;
+    for (size_t i = nNext; i-- > 0;) {
+        const FlatRelEdge *e = &nextEdges[i];
+        if (e->first != intervalFirst) {
+            f = 0.0L;
+            intervalFirst = e->first;
+        }
+        referenceTerm *rT = e->term;
+        if (rT->node == e->to && rT->pTerm != NULL) {
+            f += e->weight;
+            bool eqIP = (rT->pTerm->pTerm != NULL);
+            nextIPs[nNextIP].first = e->first;
+            nextIPs[nNextIP].index = e->index;
+            nextIPs[nNextIP].term = rT;
+            nextIPs[nNextIP].adjNode = e->to;
+            nextIPs[nNextIP].edgeWeight = e->weight;
+            nextIPs[nNextIP].score = f;
+            nextIPs[nNextIP].previous = false;
+            nextIPs[nNextIP].equivalentInsertPoints = eqIP;
+            nNextIP++;
+        }
+    }
+    for (size_t l = 0, r = nNextIP; l + 1 < r; l++, r--) {
+        FlatInsertPoint tmp = nextIPs[l];
+        nextIPs[l] = nextIPs[r - 1];
+        nextIPs[r - 1] = tmp;
+    }
+    for (size_t i = 0; i < nNextIP; i++) {
+        considerBestIP(hasBest, best, n, nextIPs[i].adjNode, false,
+                       nextIPs[i].score, nextIPs[i].equivalentInsertPoints);
+    }
+
+    /* 3. Two-pointer merge of ascending prevIPs & nextIPs (exact match to original lines 618-667) */
+    size_t pi = 0, ni = 0;
+    while (pi < nPrevIP && ni < nNextIP) {
+        const FlatInsertPoint *iPP = &prevIPs[pi];
+        const FlatInsertPoint *iPN = &nextIPs[ni];
+        int cmp = (iPP->first != iPN->first)
+                      ? (iPP->first > iPN->first ? 1 : -1)
+                      : (iPP->index > iPN->index ? 1 : (iPP->index < iPN->index ? -1 : 0));
+        if (cmp < 0) {
+            while (pi + 1 < nPrevIP) {
+                const FlatInsertPoint *iPPN = &prevIPs[pi + 1];
+                int c2 = (iPPN->first != iPN->first)
+                             ? (iPPN->first > iPN->first ? 1 : -1)
+                             : (iPPN->index > iPN->index ? 1 : (iPPN->index < iPN->index ? -1 : 0));
+                if (c2 < 0) {
+                    pi++;
+                    iPP = iPPN;
+                } else {
+                    break;
+                }
+            }
+            if (iPP->first == iPN->first) {
+                bool eqIP = (llabs(iPP->term->nTerm->node) == llabs(iPN->adjNode)) ? 0 : 1;
+                double nWL = iPP->edgeWeight; /* == refAdjList_getWeight(aL, iPP->adjNode, n) */
+                double nWR = iPN->edgeWeight; /* == refAdjList_getWeight(aL, -n, iPN->adjNode) */
+                bool left = nWL > nWR;
+                if (eqIP) {
+                    assert(iPP->term->nTerm != NULL);
+                    assert(iPN->term->pTerm != NULL);
+                    double eWL = refAdjList_getWeight(dAL, iPP->adjNode, iPP->term->nTerm->node);
+                    double eWR = refAdjList_getWeight(dAL, -iPN->term->pTerm->node, iPN->adjNode);
+                    if (eWL == 0) {
+                        left = eWR > 0 || nWL > nWR;
+                    } else {
+                        left = !(nWR == 0 || nWR > nWL);
+                    }
+                }
+                long double totScore = iPP->score + iPN->score;
+                if (left) {
+                    considerBestIP(hasBest, best, n, iPP->adjNode, true, totScore, eqIP);
+                } else {
+                    considerBestIP(hasBest, best, n, iPN->adjNode, false, totScore, eqIP);
+                }
+            }
+            pi++;
+            ni++;
+        } else {
+            ni++;
+        }
+    }
+}
+
+static bool getABestInsertNodeFlat(int64_t n, refAdjList *aL, refAdjList *dAL, refOrdering *ref, insertPoint *outBest) {
+    assert(!reference_inGraph(ref, n));
+    FlatRelEdge prevStack[256], nextStack[256];
+    FlatRelEdge *prevEdges = NULL, *nextEdges = NULL;
+    bool prevHeap = false, nextHeap = false;
+    size_t nPrev = collectRelevantEdgesFlat(aL, ref, n, prevStack, 256, &prevEdges, &prevHeap);
+    size_t nNext = collectRelevantEdgesFlat(aL, ref, -n, nextStack, 256, &nextEdges, &nextHeap);
+    if (nPrev == 0 && nNext == 0) {
+        if (prevHeap) free(prevEdges);
+        if (nextHeap) free(nextEdges);
+        return false;
+    }
+
+    size_t maxSide = nPrev > nNext ? nPrev : nNext;
+    FlatInsertPoint ipStackA[256], ipStackB[256];
+    FlatInsertPoint *ipA = ipStackA, *ipB = ipStackB;
+    bool ipHeap = false;
+    if (maxSide > 256) {
+        ipA = (FlatInsertPoint *) st_malloc(maxSide * sizeof(FlatInsertPoint));
+        ipB = (FlatInsertPoint *) st_malloc(maxSide * sizeof(FlatInsertPoint));
+        ipHeap = true;
+    }
+
+    bool hasBest = false;
+    evalInsertionPointsHalf(n, prevEdges, nPrev, nextEdges, nNext, dAL, ipA, ipB, &hasBest, outBest);
+    evalInsertionPointsHalf(-n, nextEdges, nNext, prevEdges, nPrev, dAL, ipA, ipB, &hasBest, outBest);
+
+    if (ipHeap) { free(ipA); free(ipB); }
+    if (prevHeap) free(prevEdges);
+    if (nextHeap) free(nextEdges);
+    return hasBest;
 }
 
 static insertPoint *getABestInsertNode(int64_t n, refAdjList *aL, refAdjList *dAL, refOrdering *ref) {
-    assert(!reference_inGraph(ref, n));
-    insertPoint *bestIP = NULL;
-    //Get list of edges to nodes already in the reference
-    stList *previousEdges = getRelevantEdges(aL, ref, n);
-    stList *nextEdges = getRelevantEdges(aL, ref, -n);
-    //Now do the hardwork of determining the best insertion point
-    stList *insertPoints = stList_construct3(0, free);
-    getInsertionPoints(n, previousEdges, nextEdges, ref, aL, dAL, insertPoints);
-    getInsertionPoints(-n, nextEdges, previousEdges, ref, aL, dAL, insertPoints);
-    //Get best insertion point
-    for (int64_t i = 0; i < stList_length(insertPoints); i++) {
-        insertPoint *iP = stList_get(insertPoints, i);
-        if (bestIP == NULL || insertPoint_score(iP) > insertPoint_score(bestIP) || (insertPoint_score(iP)
-                == insertPoint_score(bestIP) && !iP->equivalentInsertPoints)) {
-            bestIP = iP;
-        }
+    insertPoint best;
+    if (!getABestInsertNodeFlat(n, aL, dAL, ref, &best)) {
+        return NULL;
     }
-    if (bestIP != NULL) { //Clone it so we can clean everything else up.
-        bestIP = insertPoint_construct(bestIP->node, bestIP->adjNode, bestIP->previous, bestIP->score,
-                bestIP->equivalentInsertPoints);
-    }
-    //Cleanup
-    stList_destruct(previousEdges);
-    stList_destruct(nextEdges);
-    stList_destruct(insertPoints);
-    return bestIP;
+    return insertPoint_construct(best.node, best.adjNode, best.previous, best.score, best.equivalentInsertPoints);
 }
 
 static void insertNode(int64_t n, refAdjList *aL, refAdjList *dAL, refOrdering *ref) {
     if (!reference_inGraph(ref, n)) { //Have a node to add
-        insertPoint *bestIP = getABestInsertNode(n, aL, dAL, ref);
-        if (bestIP == NULL) { //Make up a location
+        insertPoint best;
+        if (!getABestInsertNodeFlat(n, aL, dAL, ref, &best)) { //Make up a location
             st_logDebug("Got a node with no edges linking it into the graph\n");
             reference_insertNode(ref, reference_getFirstOfInterval(ref, 0), n);
         } else {
-            reference_insertNode2(ref, bestIP);
-            free(bestIP);
+            reference_insertNode2(ref, &best);
         }
     }
 }

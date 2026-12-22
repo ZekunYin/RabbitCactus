@@ -1399,7 +1399,7 @@ void cactus_make_reference(stList *flowers, char *referenceEventString,
      */
     int64_t flowerNumber = stList_length(flowers);
     int64_t *nameOffsets = st_malloc(sizeof(int64_t) * (flowerNumber + 1));
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) if(flowerNumber > 1)
     for (int64_t i = 0; i < flowerNumber; i++) {
         Flower *flower = stList_get(flowers, i);
         nameOffsets[i] = 8 * (flower_getEndNumber(flower) + flower_getBlockNumber(flower) +
@@ -1414,7 +1414,7 @@ void cactus_make_reference(stList *flowers, char *referenceEventString,
     nameOffsets[flowerNumber] = nameTotal;
     Name nameBase = cactusDisk_reserveNames(cactusDisk, nameTotal);
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) if(flowerNumber > 1)
     for(int64_t i=0; i<flowerNumber; i++) {
         Flower *flower = stList_get(flowers, i);
         st_logDebug("Processing flower %" PRIi64 "\n", flower_getName(flower));

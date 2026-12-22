@@ -24,8 +24,9 @@ struct _refEdge {
 };
 
 struct _refAdjListIt {
-    stHash *hash;
-    stHashIterator *it;
+    const refEdge *edges;
+    uint32_t idx;
+    uint32_t len;
 };
 
 /*

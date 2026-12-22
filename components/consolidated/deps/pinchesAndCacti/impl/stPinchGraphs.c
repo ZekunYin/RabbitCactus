@@ -1621,18 +1621,27 @@ static int64_t *stPinchThreadSet_resetThreadComponentParent(stPinchThreadSet *th
  * in the union-find, which spares stPinchThreadSet_getThreadComponents a second pass over them.
  */
 static inline void threadComponentUnionAtomic(int64_t *parent, int64_t a, int64_t b) {
+    int64_t pa = __atomic_load_n(&parent[a], __ATOMIC_RELAXED);
+    int64_t pb = __atomic_load_n(&parent[b], __ATOMIC_RELAXED);
+    if (pa == pb) {
+        return;
+    }
     while (1) {
-        int64_t pa = __atomic_load_n(&parent[a], __ATOMIC_RELAXED);
+        pa = __atomic_load_n(&parent[a], __ATOMIC_RELAXED);
         while (pa != a) {
             int64_t gpa = __atomic_load_n(&parent[pa], __ATOMIC_RELAXED);
-            __atomic_store_n(&parent[a], gpa, __ATOMIC_RELAXED);
+            if (gpa != pa) {
+                __atomic_store_n(&parent[a], gpa, __ATOMIC_RELAXED);
+            }
             a = gpa;
             pa = __atomic_load_n(&parent[a], __ATOMIC_RELAXED);
         }
-        int64_t pb = __atomic_load_n(&parent[b], __ATOMIC_RELAXED);
+        pb = __atomic_load_n(&parent[b], __ATOMIC_RELAXED);
         while (pb != b) {
             int64_t gpb = __atomic_load_n(&parent[pb], __ATOMIC_RELAXED);
-            __atomic_store_n(&parent[b], gpb, __ATOMIC_RELAXED);
+            if (gpb != pb) {
+                __atomic_store_n(&parent[b], gpb, __ATOMIC_RELAXED);
+            }
             b = gpb;
             pb = __atomic_load_n(&parent[b], __ATOMIC_RELAXED);
         }
@@ -2421,7 +2430,6 @@ int64_t stPinchSortedSegmentsCache_getBlockReads(void) {
 
 static void stPinchKeyRun_fill(stPinchKeyRun *run, stPinchBlock *block) {
     int64_t n = 0;
-    __atomic_fetch_add(&stPinchKeyRun_fills, 1, __ATOMIC_RELAXED);
     stPinchKeyRun_reserve(run, stPinchBlock_getDegree(block));
     stPinchSegmentKey *keys = run->keys;
     stPinchBlockIt it = stPinchBlock_getSegmentIterator(block);
