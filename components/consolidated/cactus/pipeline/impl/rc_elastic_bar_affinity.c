@@ -17,6 +17,7 @@ typedef struct {
     int32_t post_threads;
     int32_t post_num_cpus;
     int32_t post_cpus[256];
+    int32_t bar_team_size; /* P0 Just-In-Time Dist-BAR team size (<= 1: local BAR, >= 2: Dist-BAR) */
 } RcConsBarGrant;
 
 typedef struct {
@@ -37,6 +38,11 @@ static int32_t g_last_applied_ncpus = -1;
 static int32_t g_post_bar_threads = 0;
 static int32_t g_post_bar_num_cpus = 0;
 static int32_t g_post_bar_cpus[256];
+static int32_t g_granted_bar_team_size = 1;
+
+int rc_cons_granted_bar_team_size(void) {
+    return (int)g_granted_bar_team_size;
+}
 
 static void rc_apply_threads_and_affinity(int32_t threads, int32_t num_cpus, const int32_t *cpus) {
     if (threads <= 0) return;
@@ -159,6 +165,7 @@ void rc_cons_elastic_bar_handshake(void) {
     if (rrc != 0 || grant.granted_threads <= 0) return;
 
     rc_apply_threads_and_affinity(grant.granted_threads, grant.num_cpus, grant.cpus);
+    g_granted_bar_team_size = (grant.bar_team_size >= 2) ? grant.bar_team_size : 1;
     g_post_bar_threads = grant.post_threads;
     g_post_bar_num_cpus = grant.post_num_cpus;
     if (grant.post_num_cpus > 0) {

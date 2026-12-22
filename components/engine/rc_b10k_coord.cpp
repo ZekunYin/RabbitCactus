@@ -186,6 +186,9 @@ void B10kDagCoordinator::init(const ProgressivePlan &plan,
     inFlightConsCount_  = 0;
     readyLocalAncLiveCount_ = 0;
     pendingBatchCount_  = 0;
+    nonConsAlignByDist_.clear();
+    nonConsLeafAlignCount_     = 0;
+    totalNonConsAlignInFlight_ = 0;
     fatalError_         = false;
     shutdownSent_       = false;
     stats_              = B10kCoordStats{};
@@ -580,6 +583,98 @@ void B10kDagCoordinator::completeAncestor(uint32_t ancIdx,
     }
 }
 
+void B10kDagCoordinator::syncRankAlignHist(int rank) {
+    auto &rs = ranks_[static_cast<size_t>(rank)];
+    const bool want = !(cfg_.dedicatedCoord && rank == 0) &&
+                      !rs.consBusy && rs.localAncCount == 0 && !rs.barHelperBusy &&
+                      (rs.alignBusy || rs.alignInGap);
+    const uint32_t newDist = rs.alignDistToRoot;
+    if (rs.inAlignHist && (!want || rs.histDist != newDist)) {
+        if (rs.histDist == UINT32_MAX) {
+            if (nonConsLeafAlignCount_ > 0) --nonConsLeafAlignCount_;
+        } else if (rs.histDist < nonConsAlignByDist_.size() && nonConsAlignByDist_[rs.histDist] > 0) {
+            --nonConsAlignByDist_[rs.histDist];
+        }
+        if (totalNonConsAlignInFlight_ > 0) --totalNonConsAlignInFlight_;
+        rs.inAlignHist = false;
+    }
+    if (want && !rs.inAlignHist) {
+        if (newDist == UINT32_MAX) {
+            ++nonConsLeafAlignCount_;
+        } else {
+            if (newDist >= nonConsAlignByDist_.size()) nonConsAlignByDist_.resize(newDist + 1u, 0u);
+            ++nonConsAlignByDist_[newDist];
+        }
+        ++totalNonConsAlignInFlight_;
+        rs.histDist    = newDist;
+        rs.inAlignHist = true;
+    }
+}
+
+bool B10kDagCoordinator::hasHigherOrEqualQueuedAlign(uint32_t reqDist) {
+    if (!leafQueue_.empty()) return true;
+    for (const auto &tt : trimQueue_) {
+        if (ancs_[tt.ancIdx].distToRoot >= reqDist) return true;
+    }
+    for (const auto &u : unmaskQueue_) {
+        if (ancs_[u.first].distToRoot >= reqDist) return true;
+    }
+    while (!batchHeap_.empty() && batches_[batchHeap_.top()].dispatched) {
+        batchHeap_.pop();
+    }
+    if (!batchHeap_.empty() && batches_[batchHeap_.top()].distToRoot >= reqDist) return true;
+
+    while (!readyLocalAncHeap_.empty()) {
+        uint32_t c = readyLocalAncHeap_.top();
+        if (ancs_[c].state == kAncWaiting && ancs_[c].inReadyLocalQ) {
+            if (ancs_[c].distToRoot >= reqDist) return true;
+            break;
+        }
+        readyLocalAncHeap_.pop();
+    }
+    while (!readyPartialAncHeap_.empty()) {
+        uint32_t c = readyPartialAncHeap_.top();
+        if (ancs_[c].state != kAncWaiting) {
+            readyPartialAncHeap_.pop();
+            continue;
+        }
+        if (ancs_[c].distToRoot < reqDist) break;
+        bool hasRunnable = false;
+        const auto &nd = ancs_[c];
+        for (const auto &pr : ingroupPairsMeta_[c]) {
+            if (eventReady_[pr.first] && eventReady_[pr.second]) { hasRunnable = true; break; }
+        }
+        if (!hasRunnable && !nd.ogEvIds.empty()) {
+            for (uint32_t igId : nd.igEvIds) {
+                if (eventReady_[igId] && eventReady_[nd.ogEvIds[0]]) { hasRunnable = true; break; }
+            }
+        }
+        if (hasRunnable) return true;
+        readyPartialAncHeap_.pop();
+    }
+    return false;
+}
+
+bool B10kDagCoordinator::shouldDeferAlignForBarPreempt(uint32_t candDist) {
+    if (pendingBarReqs_.empty() || effWorkerRanks_ < 2u) return false;
+    if (cfg_.forceDistBar) return (candDist != UINT32_MAX);
+    if (!cfg_.allowOppDistBar) return false;
+    const uint32_t reqDist = ancs_[pendingBarReqs_.front().ancIdx].distToRoot;
+    if (candDist >= reqDist) return false;
+    return !hasHigherOrEqualQueuedAlign(reqDist);
+}
+
+uint32_t B10kDagCoordinator::countInFlightEligibleForBar(uint32_t reqDist, bool includeAllNonCons) const {
+    if (includeAllNonCons) {
+        /* Exclude leaves from forced wait only if leafQueue_ not empty? No: leaves finish fast and then pull work! */
+        return totalNonConsAlignInFlight_;
+    }
+    uint32_t cnt = 0;
+    const size_t lim = std::min<size_t>(static_cast<size_t>(reqDist), nonConsAlignByDist_.size());
+    for (size_t d = 0; d < lim; ++d) cnt += nonConsAlignByDist_[d];
+    return cnt;
+}
+
 bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
     if (cfg_.dedicatedCoord && rank == 0) return false;
     auto &rs = ranks_[static_cast<size_t>(rank)];
@@ -590,7 +685,9 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         releasePrevWarmTarget(rank, UINT64_MAX);
         uint32_t leafIdx = leafQueue_.back();
         leafQueue_.pop_back();
-        rs.alignBusy = true;
+        rs.alignBusy       = true;
+        rs.alignDistToRoot = UINT32_MAX;
+        syncRankAlignHist(rank);
         ++inFlightAlignCount_;
         outMsg      = RcCtrlMsg{};
         outMsg.type = kCtrlAssignLeaf;
@@ -600,10 +697,15 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
 
     /* 2. High-priority fast pair post-processing (`trimIngroups` unlocking ogStage+1 / Cons!) */
     if (!trimQueue_.empty()) {
+        const TrimTask &frontTt = trimQueue_.front();
+        const uint32_t trimDist = (frontTt.ancIdx < ancs_.size()) ? ancs_[frontTt.ancIdx].distToRoot : 0u;
+        if (shouldDeferAlignForBarPreempt(trimDist)) return false;
         releasePrevWarmTarget(rank, UINT64_MAX);
         TrimTask tt = trimQueue_.front();
         trimQueue_.pop_front();
-        rs.alignBusy = true;
+        rs.alignBusy       = true;
+        rs.alignDistToRoot = trimDist;
+        syncRankAlignHist(rank);
         ++inFlightAlignCount_;
         if (tt.ancIdx < ancs_.size() && tt.ogSlot < ancs_[tt.ancIdx].igEvIds.size()) {
             recordEventTouch(ancs_[tt.ancIdx].igEvIds[tt.ogSlot], rank);
@@ -619,10 +721,16 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
 
     /* 3. Unmasking (only when --remask / unmaskAction != "none") */
     if (!unmaskQueue_.empty()) {
+        const uint32_t umDist = (unmaskQueue_.front().first < ancs_.size())
+                                    ? ancs_[unmaskQueue_.front().first].distToRoot
+                                    : 0u;
+        if (shouldDeferAlignForBarPreempt(umDist)) return false;
         releasePrevWarmTarget(rank, UINT64_MAX);
         auto [ai, igSlot] = unmaskQueue_.front();
         unmaskQueue_.pop_front();
-        rs.alignBusy = true;
+        rs.alignBusy       = true;
+        rs.alignDistToRoot = umDist;
+        syncRankAlignHist(rank);
         ++inFlightAlignCount_;
         if (ai < ancs_.size() && igSlot < ancs_[ai].igEvIds.size()) {
             recordEventTouch(ancs_[ai].igEvIds[igSlot], rank);
@@ -649,6 +757,7 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
     pruneBatchHeap();
     if (!batchHeap_.empty()) {
         const uint32_t topDist = batches_[batchHeap_.top()].distToRoot;
+        if (shouldDeferAlignForBarPreempt(topDist)) return false;
         uint32_t chosenBid = UINT32_MAX;
 
         if (rs.warmTargetEv != kNoEventId) {
@@ -701,9 +810,11 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         if (!rs.consBusy) {
             targetWarmOwner_[chosenTKey] = rank;
         }
-        rs.alignBusy    = true;
-        rs.warmTargetEv = bi.tgtEvId;
-        rs.warmChunkA   = bi.chunkA;
+        rs.alignBusy       = true;
+        rs.alignDistToRoot = bi.distToRoot;
+        rs.warmTargetEv    = bi.tgtEvId;
+        rs.warmChunkA      = bi.chunkA;
+        syncRankAlignHist(rank);
         ++inFlightAlignCount_;
 
         recordEventTouch(bi.tgtEvId, rank);
@@ -769,6 +880,13 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
     };
 
     uint32_t nextAnc = UINT32_MAX;
+    if (!pendingBarReqs_.empty()) {
+        /* If a critical-path BAR helper gather is active, avoid launching lower-priority new ancestors! */
+        const uint32_t reqDist = ancs_[pendingBarReqs_.front().ancIdx].distToRoot;
+        if (cfg_.forceDistBar || (cfg_.allowOppDistBar && !hasHigherOrEqualQueuedAlign(reqDist))) {
+            return false;
+        }
+    }
     if (wantLevel1 && popReadyFullAnc(nextAnc)) {
         releasePrevWarmTarget(rank, UINT64_MAX);
         auto &nd = ancs_[nextAnc];
@@ -776,8 +894,10 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
         nd.ownerRank = rank;
         ++activeL1Count_;
         ++stats_.level1AncestorsRun;
-        rs.alignBusy = true;
+        rs.alignBusy       = true;
+        rs.alignDistToRoot = nd.distToRoot;
         ++rs.localAncCount;
+        syncRankAlignHist(rank);
         acquireNodeConsSlot(rank);
         ++inFlightAlignCount_;
 
@@ -838,6 +958,13 @@ bool B10kDagCoordinator::tryDispatchCons(int rank, RcCtrlMsg &outMsg) {
     auto &rs = ranks_[static_cast<size_t>(rank)];
     if (rs.consBusy || rs.localAncCount > 0 || rs.barHelperBusy) return false;
     if (consHeap_.empty()) return false;
+    if (!pendingBarReqs_.empty()) {
+        const uint32_t barDist  = ancs_[pendingBarReqs_.front().ancIdx].distToRoot;
+        const uint32_t consDist = ancs_[consHeap_.top()].distToRoot;
+        if (cfg_.forceDistBar || (cfg_.allowOppDistBar && consDist < barDist)) {
+            return false;
+        }
+    }
     if (!nodeCanAcquireCons(rank)) {
         ++stats_.nodeConsThrottles;
         return false;
@@ -852,6 +979,7 @@ bool B10kDagCoordinator::tryDispatchCons(int rank, RcCtrlMsg &outMsg) {
     nd.state     = kAncConsRun;
     nd.ownerRank = rank;
     rs.consBusy  = true;
+    syncRankAlignHist(rank);
     acquireNodeConsSlot(rank);
     ++inFlightConsCount_;
 
@@ -883,35 +1011,83 @@ void B10kDagCoordinator::tryServePendingBarReqs(std::vector<std::pair<int, RcCtr
     while (!pendingBarReqs_.empty()) {
         PendingBarReq req = pendingBarReqs_.front();
 
-        const bool alignDrained = (leafQueue_.empty() && unmaskQueue_.empty() && trimQueue_.empty() &&
-                                   pendingBatchCount_ == 0 && readyLocalAncLiveCount_ == 0 &&
-                                   inFlightAlignCount_ == 0);
-        const bool wantHelpers = cfg_.forceDistBar || (cfg_.allowOppDistBar && alignDrained && consHeap_.empty());
+        if (fatalError_ || isAllDone()) {
+            pendingBarReqs_.pop_front();
+            RcCtrlMsg gm{};
+            gm.type = kCtrlGrantBarHelpers;
+            gm.a    = req.ancIdx;
+            std::vector<int> emptyH;
+            packBarHelperRanksSlice(gm, emptyH, 0u);
+            replies.emplace_back(req.ownerRank, gm);
+            continue;
+        }
 
-        std::vector<int> helpers;
-        if (wantHelpers && effWorkerRanks_ >= 2u) {
-            const uint32_t cap = std::min<uint32_t>(req.maxHelpers, std::min<uint32_t>(cfg_.maxBarHelpers, kMaxBarHelpers));
-            for (int r : parkedAlignList_) {
-                if (helpers.size() >= cap) break;
-                if (r == req.ownerRank || (cfg_.dedicatedCoord && r == 0)) continue;
+        const uint32_t reqDist = ancs_[req.ancIdx].distToRoot;
+        const bool noQueuedAlignWork = (leafQueue_.empty() && unmaskQueue_.empty() && trimQueue_.empty() &&
+                                        pendingBatchCount_ == 0 && readyLocalAncLiveCount_ == 0);
+        const bool highPriBar = !hasHigherOrEqualQueuedAlign(reqDist);
+        /* P0 Critical-Path Preemptive Dist-BAR:
+         * Grant idle helpers whenever (a) RC_MPI_DIST_BAR=1 is forced, (b) no align work is queued
+         * (even if 1-2 ranks are still draining in-flight align!), or (c) this BAR ancestor is on the
+         * strict critical path (distToRoot strictly exceeds all queued align work)! */
+        const bool wantHelpers = (effWorkerRanks_ >= 2u) &&
+                                 (cfg_.forceDistBar || (cfg_.allowOppDistBar && (noQueuedAlignWork || highPriBar)));
+
+        const uint32_t cap = std::min<uint32_t>(req.maxHelpers, std::min<uint32_t>(cfg_.maxBarHelpers, kMaxBarHelpers));
+
+        /* Compact parkedAlignList_ and count currently eligible idle peers without committing yet. */
+        uint32_t parkedEligible = 0u;
+        if (wantHelpers && cap > 0u) {
+            size_t keep = 0;
+            for (size_t i = 0; i < parkedAlignList_.size(); ++i) {
+                int r = parkedAlignList_[i];
                 auto &rs = ranks_[static_cast<size_t>(r)];
-                if (rs.alignWaiting && !rs.alignBusy && !rs.consBusy && rs.localAncCount == 0 && !rs.barHelperBusy) {
-                    releasePrevWarmTarget(r, UINT64_MAX);
-                    rs.alignWaiting  = false;
-                    rs.barHelperBusy = true;
-                    helpers.push_back(r);
+                if (!rs.alignWaiting) continue;
+                parkedAlignList_[keep++] = r;
+                if (r != req.ownerRank && !(cfg_.dedicatedCoord && r == 0) &&
+                    !rs.alignBusy && !rs.consBusy && rs.localAncCount == 0 && !rs.barHelperBusy) {
+                    ++parkedEligible;
                 }
+            }
+            parkedAlignList_.resize(keep);
+        }
+
+        if (wantHelpers && parkedEligible < cap) {
+            const bool includeAllNonCons = cfg_.forceDistBar || noQueuedAlignWork;
+            const uint32_t inFlightEligible = countInFlightEligibleForBar(reqDist, includeAllNonCons);
+            if (inFlightEligible > 0u) {
+                /* Wait briefly (~1 microbatch) for active lower-priority/draining non-cons peers
+                 * to finish their single in-flight task and join this critical-path BAR team! */
+                break;
+            }
+            const size_t activeNonBlockedCons = (inFlightConsCount_ > pendingBarReqs_.size())
+                                                    ? (inFlightConsCount_ - pendingBarReqs_.size())
+                                                    : 0u;
+            if (cfg_.forceDistBar && parkedEligible == 0u && activeNonBlockedCons > 0u) {
+                break;
             }
         }
 
-        /* When RC_MPI_DIST_BAR=1 is explicitly forced and no helper is parked yet, only wait if
-         * at least one OTHER rank is actively making progress (not also blocked in pendingBarReqs_!). */
-        const size_t activeNonBlockedCons = (inFlightConsCount_ > pendingBarReqs_.size())
-                                                ? (inFlightConsCount_ - pendingBarReqs_.size())
-                                                : 0u;
-        if (cfg_.forceDistBar && helpers.empty() && effWorkerRanks_ >= 2u &&
-            (inFlightAlignCount_ > 0 || activeNonBlockedCons > 0)) {
-            break;
+        std::vector<int> helpers;
+        if (wantHelpers && cap > 0u && parkedEligible > 0u) {
+            helpers.reserve(std::min<uint32_t>(cap, parkedEligible));
+            size_t keep = 0;
+            for (size_t i = 0; i < parkedAlignList_.size(); ++i) {
+                int r = parkedAlignList_[i];
+                auto &rs = ranks_[static_cast<size_t>(r)];
+                if (!rs.alignWaiting) continue;
+                if (helpers.size() < cap && r != req.ownerRank && !(cfg_.dedicatedCoord && r == 0) &&
+                    !rs.alignBusy && !rs.consBusy && rs.localAncCount == 0 && !rs.barHelperBusy) {
+                    releasePrevWarmTarget(r, UINT64_MAX);
+                    rs.alignWaiting  = false;
+                    rs.barHelperBusy = true;
+                    syncRankAlignHist(r);
+                    helpers.push_back(r);
+                    continue;
+                }
+                parkedAlignList_[keep++] = r;
+            }
+            parkedAlignList_.resize(keep);
         }
 
         pendingBarReqs_.pop_front();
@@ -1064,8 +1240,10 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
             const uint32_t track = msg.a;
             if (msg.d > 0) rs.cores = msg.d;
             if (track == kTrackAlign) {
+                rs.alignInGap   = false;
                 rs.warmTargetEv = msg.b;
                 rs.warmChunkA   = msg.c;
+                syncRankAlignHist(srcRank);
                 if (fatalError_ || isAllDone()) {
                     RcCtrlMsg sm{};
                     sm.type  = kCtrlAssignShutdown;
@@ -1083,6 +1261,7 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
                         parkedAlignList_.push_back(srcRank);
                     }
                     tryServePendingBarReqs(replies);
+                    if (pendingBarReqs_.empty()) wakeWaitingWorkers(replies);
                 }
             } else {
                 if (fatalError_ || isAllDone()) {
@@ -1106,14 +1285,18 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
             return replies;
         }
         case kCtrlLeafDone: {
-            rs.alignBusy = false;
+            rs.alignBusy  = false;
+            rs.alignInGap = true;
+            syncRankAlignHist(srcRank);
             if (inFlightAlignCount_ > 0) --inFlightAlignCount_;
             ++stats_.totalLeavesDone;
             onEventReady(msg.a, std::max<uint32_t>(1u, msg.b));
             break;
         }
         case kCtrlUnmaskDone: {
-            rs.alignBusy = false;
+            rs.alignBusy  = false;
+            rs.alignInGap = true;
+            syncRankAlignHist(srcRank);
             if (inFlightAlignCount_ > 0) --inFlightAlignCount_;
             auto &nd = ancs_[msg.a];
             const uint32_t k = msg.b;
@@ -1137,6 +1320,7 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
                     rs.consBusy = true;
                     ++inFlightConsCount_;
                 }
+                syncRankAlignHist(srcRank);
             }
             if (msg.flags & 2u) {
                 auto &nd = ancs_[msg.a];
@@ -1158,13 +1342,16 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
                 rs.alignBusy = false;
                 if (inFlightAlignCount_ > 0) --inFlightAlignCount_;
             }
+            syncRankAlignHist(srcRank);
             releaseNodeConsSlotIfIdle(srcRank);
             stats_.totalChunkPairs += msg.c;
             completeAncestor(msg.a, srcRank, msg.b, outGcEvents, replies);
             break;
         }
         case kCtrlBatchDone: {
-            rs.alignBusy = false;
+            rs.alignBusy  = false;
+            rs.alignInGap = true;
+            syncRankAlignHist(srcRank);
             if (inFlightAlignCount_ > 0) --inFlightAlignCount_;
             stats_.totalChunkPairs += msg.b;
 
@@ -1224,7 +1411,9 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
             break;
         }
         case kCtrlPairTrimDone: {
-            rs.alignBusy = false;
+            rs.alignBusy  = false;
+            rs.alignInGap = true;
+            syncRankAlignHist(srcRank);
             if (inFlightAlignCount_ > 0) --inFlightAlignCount_;
             auto &nd = ancs_[msg.a];
             auto &oc = nd.ogChains[msg.b];
@@ -1254,6 +1443,7 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
                 rs.consBusy = false;
                 if (inFlightConsCount_ > 0) --inFlightConsCount_;
             }
+            syncRankAlignHist(srcRank);
             releaseNodeConsSlotIfIdle(srcRank);
             completeAncestor(msg.a, srcRank, msg.b, outGcEvents, replies);
             break;
@@ -1261,10 +1451,14 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
         case kCtrlReqBarHelpers: {
             pendingBarReqs_.push_back(PendingBarReq{srcRank, msg.a, msg.b});
             tryServePendingBarReqs(replies);
+            if (pendingBarReqs_.empty()) {
+                wakeWaitingWorkers(replies);
+            }
             return replies;
         }
         case kCtrlBarHelperDone: {
             rs.barHelperBusy = false;
+            syncRankAlignHist(srcRank);
             break;
         }
         default:

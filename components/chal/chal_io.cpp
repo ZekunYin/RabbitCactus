@@ -1492,6 +1492,159 @@ void ChalAlignment::save(const std::string &outPath, bool updateInPlace, int num
     }
 }
 
+void ChalAlignment::buildCompressedTopAndBotBlobs(int32_t gIdx,
+                                                  int numThreads,
+                                                  int zstdLevel,
+                                                  std::vector<uint8_t> &outTopComp,
+                                                  uint64_t &outTopRawSize,
+                                                  std::vector<uint8_t> &outBotComp,
+                                                  uint64_t &outBotRawSize) {
+    outTopComp.clear();
+    outBotComp.clear();
+    outTopRawSize = 0;
+    outBotRawSize = 0;
+
+    loadGenomeTop(gIdx, numThreads);
+    loadGenomeBot(gIdx, numThreads);
+    ChalGenome &g = genomes[static_cast<size_t>(gIdx)];
+    if (g.needsParseCrossLink && g.topLoaded && g.botLoaded) {
+        updateGenomeParseInfo(g, numThreads);
+        g.needsParseCrossLink = false;
+    }
+
+    if (g.numTopSegs > 0) {
+        std::vector<uint8_t> rawTop = serializeTopSoA(g);
+        outTopRawSize = rawTop.size();
+        if (!rawTop.empty()) {
+            outTopComp = compressParallelZstd(rawTop.data(), rawTop.size(), numThreads, zstdLevel);
+        }
+    }
+    if (g.numBotSegs > 0) {
+        std::vector<uint8_t> rawBot = serializeBotSoA(g);
+        outBotRawSize = rawBot.size();
+        if (!rawBot.empty()) {
+            outBotComp = compressParallelZstd(rawBot.data(), rawBot.size(), numThreads, zstdLevel);
+        }
+    }
+
+    /* Release uncompressed segment arrays immediately to keep peak RAM bounded. */
+    std::vector<hal_index_t>().swap(g.topStart);
+    std::vector<hal_index_t>().swap(g.topParent);
+    std::vector<hal_index_t>().swap(g.topBottomParse);
+    std::vector<hal_index_t>().swap(g.topNextParalogy);
+    std::vector<uint8_t>().swap(g.topParentRev);
+    g.topLoaded = false;
+
+    std::vector<hal_index_t>().swap(g.botStart);
+    std::vector<hal_index_t>().swap(g.botTopParse);
+    std::vector<hal_index_t>().swap(g.botChildIdx);
+    std::vector<uint8_t>().swap(g.botChildRev);
+    g.botLoaded = false;
+}
+
+void ChalAlignment::copyBlobRangeToFd(const std::string &srcPath,
+                                      const BlobLoc &srcLoc,
+                                      int dstFd,
+                                      uint64_t dstOffset) {
+    if (srcLoc.rawSize == 0 || srcLoc.compSize == 0) return;
+    int sfd = ::open(srcPath.c_str(), O_RDONLY);
+    if (sfd < 0) {
+        throw chal_exception("Unable to open shard blob source " + srcPath + ": " + std::strerror(errno));
+    }
+    try {
+        constexpr size_t kChunk = 8ULL << 20;
+        std::vector<uint8_t> buf(std::min<size_t>(kChunk, static_cast<size_t>(srcLoc.compSize)));
+        uint64_t done = 0;
+        while (done < srcLoc.compSize) {
+            size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size(), srcLoc.compSize - done));
+            preadFull(sfd, buf.data(), n, srcLoc.offset + done);
+            pwriteFull(dstFd, buf.data(), n, dstOffset + done);
+            done += n;
+        }
+    } catch (...) {
+        ::close(sfd);
+        throw;
+    }
+    ::close(sfd);
+}
+
+void ChalAlignment::writeBufferToFd(int dstFd, const uint8_t *data, size_t len, uint64_t dstOffset) {
+    if (len == 0) return;
+    pwriteFull(dstFd, data, len, dstOffset);
+}
+
+void ChalAlignment::writeMonolithicTocAndHeader(const std::string &outPath,
+                                                uint64_t tocOffset,
+                                                int numThreads,
+                                                int zstdLevel) {
+    int fd = ::open(outPath.c_str(), O_RDWR);
+    if (fd < 0) {
+        throw chal_exception("Unable to open " + outPath + " for TOC finalize: " + std::strerror(errno));
+    }
+    try {
+        ByteWriter tw;
+        tw.writePod<int32_t>(rootGenomeIdx);
+        tw.writeMap(metaData);
+        tw.writePod<uint32_t>(static_cast<uint32_t>(genomes.size()));
+        for (const ChalGenome &g : genomes) {
+            tw.writeStr(g.name);
+            tw.writePod<int32_t>(g.genomeIdx);
+            tw.writePod<int32_t>(g.parentGenomeIdx);
+            tw.writePod<double>(g.branchLength);
+            tw.writePod<uint32_t>(static_cast<uint32_t>(g.childGenomeIdxs.size()));
+            for (int32_t c : g.childGenomeIdxs) {
+                tw.writePod<int32_t>(c);
+            }
+            tw.writePod<uint64_t>(g.totalSequenceLength);
+            tw.writePod<uint64_t>(g.numTopSegs);
+            tw.writePod<uint64_t>(g.numBotSegs);
+            tw.writePod<uint32_t>(g.botNumChildren);
+            tw.writeMap(g.metaData);
+            tw.writePod<BlobLoc>(g.dnaBlob);
+            tw.writePod<BlobLoc>(g.topBlob);
+            tw.writePod<BlobLoc>(g.botBlob);
+
+            tw.writePod<uint32_t>(static_cast<uint32_t>(g.sequences.size()));
+            for (const ChalSequence &seq : g.sequences) {
+                tw.writeStr(seq.name);
+                tw.writePod<hal_index_t>(seq.startPos);
+                tw.writePod<hal_size_t>(seq.length);
+                tw.writePod<hal_index_t>(seq.topSegStart);
+                tw.writePod<hal_size_t>(seq.numTopSegs);
+                tw.writePod<hal_index_t>(seq.botSegStart);
+                tw.writePod<hal_size_t>(seq.numBotSegs);
+            }
+        }
+
+        std::vector<uint8_t> tocComp = compressParallelZstd(tw.buf.data(), tw.buf.size(), numThreads, zstdLevel);
+        pwriteFull(fd, tocComp.data(), tocComp.size(), tocOffset);
+        uint64_t finalEnd = tocOffset + tocComp.size();
+        if (::ftruncate(fd, static_cast<off_t>(finalEnd)) != 0) {
+            throw chal_exception(std::string("ftruncate failed: ") + std::strerror(errno));
+        }
+
+        FileHeader hdr{};
+        std::memcpy(hdr.magic, CHAL_MAGIC, 8);
+        hdr.version = CHAL_VERSION;
+        hdr.flags = 1;
+        hdr.tocOffset = tocOffset;
+        hdr.tocRawSize = tw.buf.size();
+        hdr.tocCompSize = tocComp.size();
+        hdr.numGenomes = genomes.size();
+        pwriteFull(fd, &hdr, sizeof(hdr), 0);
+
+        filePath = outPath;
+        isSharded = false;
+        existingTocOffset = tocOffset;
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+    if (::close(fd) != 0) {
+        throw chal_exception("Failed closing " + outPath + ": " + std::strerror(errno));
+    }
+}
+
 namespace {
 
 std::string dirnameOfPath(const std::string &p) {

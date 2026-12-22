@@ -2484,6 +2484,7 @@ EngineRunStats executeProgressiveWorkflow(const EngineRunOptions &opts, const En
         int32_t post_threads    = 0;
         int32_t post_num_cpus   = 0;
         int32_t post_cpus[256]  = {0};
+        int32_t bar_team_size   = 0;
     };
 
     struct RcConsLiveLeaseWire {

@@ -320,11 +320,15 @@ private:
         bool     alignWaiting      = false;
         bool     consWaiting       = false;
         bool     alignBusy         = false;
+        bool     alignInGap        = false; /* ~5us gap between *Done and next kCtrlPullWork(ALIGN) */
         bool     consBusy          = false;
         bool     ownsNodeConsSlot  = false;
         uint8_t  localAncCount     = 0; /* Up to 2 pipelined L1 ancestors (1 in cons + 1 in align!) */
         uint8_t  localConsInFlight = 0;
         bool     barHelperBusy     = false;
+        bool     inAlignHist       = false;
+        uint32_t alignDistToRoot   = 0;
+        uint32_t histDist          = 0;
         uint32_t warmTargetEv      = kNoEventId;
         uint32_t warmChunkA        = 0;
         uint32_t cores             = 1;
@@ -370,6 +374,10 @@ private:
     bool nodeCanAcquireCons(int rank) const;
     void acquireNodeConsSlot(int rank);
     void releaseNodeConsSlotIfIdle(int rank);
+    void syncRankAlignHist(int rank);
+    bool hasHigherOrEqualQueuedAlign(uint32_t reqDist);
+    bool shouldDeferAlignForBarPreempt(uint32_t candDist);
+    uint32_t countInFlightEligibleForBar(uint32_t reqDist, bool includeAllNonCons) const;
 
     bool tryDispatchAlign(int rank, RcCtrlMsg &outMsg);
     bool tryDispatchCons(int rank, RcCtrlMsg &outMsg);
@@ -429,6 +437,9 @@ private:
     std::unordered_map<uint32_t, uint32_t> nodeConsOwners_;
 
     std::deque<PendingBarReq>             pendingBarReqs_;
+    std::vector<uint32_t>                 nonConsAlignByDist_;
+    uint32_t                              nonConsLeafAlignCount_    = 0;
+    uint32_t                              totalNonConsAlignInFlight_ = 0;
     B10kCoordStats                        stats_{};
 };
 

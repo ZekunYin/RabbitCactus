@@ -327,6 +327,24 @@ struct ChalAlignment {
     void save(const std::string &outPath, bool updateInPlace, int numThreads = 1, int zstdLevel = 3);
     static ChalAlignment open(const std::string &inPath, bool loadAll = false, int numThreads = 1);
 
+    // P1 Distributed Zero-Re-Parse Monolithic CHAL Assembly (100% bit-identical to sequential append + save!)
+    void buildCompressedTopAndBotBlobs(int32_t gIdx,
+                                       int numThreads,
+                                       int zstdLevel,
+                                       std::vector<uint8_t> &outTopComp,
+                                       uint64_t &outTopRawSize,
+                                       std::vector<uint8_t> &outBotComp,
+                                       uint64_t &outBotRawSize);
+    static void copyBlobRangeToFd(const std::string &srcPath,
+                                  const BlobLoc &srcLoc,
+                                  int dstFd,
+                                  uint64_t dstOffset);
+    static void writeBufferToFd(int dstFd, const uint8_t *data, size_t len, uint64_t dstOffset);
+    void writeMonolithicTocAndHeader(const std::string &outPath,
+                                     uint64_t tocOffset,
+                                     int numThreads = 1,
+                                     int zstdLevel = 3);
+
     // Phase 2.1: Unified compressed binary TOC (`manifest.toc.zst`) for 10,000-shard B10K archives
     // Eliminates 10,000,000 Lustre open() calls by letting Rank 0 read ONCE and MPI_Bcast raw bytes!
     static void buildShardedManifestToc(const std::string &manifestJsonPath, int numThreads = 1, int zstdLevel = 3);

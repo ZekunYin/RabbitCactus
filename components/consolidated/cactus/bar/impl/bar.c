@@ -547,22 +547,25 @@ void bar(stList *flowers, CactusParams *params, CactusDisk *cactusDisk, stList *
         .flowersInFlight = &flowersInFlight
     };
 
+    extern int rc_cons_granted_bar_team_size(void);
     int barTeamSize   = 1;
     int barCoordInFd  = -1;
     int barCoordOutFd = -1;
     {
+        const int jitTs    = rc_cons_granted_bar_team_size();
         const char *tsEnv  = getenv("RC_BAR_TEAM_SIZE");
         const char *inEnv  = getenv("RC_BAR_COORD_IN_FD");
         const char *outEnv = getenv("RC_BAR_COORD_OUT_FD");
-        if (tsEnv && inEnv && outEnv) {
-            int ts = atoi(tsEnv);
-            int ifd = atoi(inEnv);
-            int ofd = atoi(outEnv);
-            if (ts >= 2 && ifd >= 0 && ofd >= 0) {
-                barTeamSize   = ts;
-                barCoordInFd  = ifd;
-                barCoordOutFd = ofd;
-            }
+        const int ts       = (jitTs >= 2) ? jitTs : (tsEnv ? atoi(tsEnv) : 1);
+        const int ifd      = inEnv ? atoi(inEnv) : -1;
+        const int ofd      = outEnv ? atoi(outEnv) : -1;
+        if (ts >= 2 && ifd >= 0 && ofd >= 0) {
+            barTeamSize   = ts;
+            barCoordInFd  = ifd;
+            barCoordOutFd = ofd;
+        } else {
+            if (ifd >= 0) close(ifd);
+            if (ofd >= 0) close(ofd);
         }
     }
     const int64_t stageAMinFlowerBp = rcBar_defaultStageAMinBp(barTeamSize);
