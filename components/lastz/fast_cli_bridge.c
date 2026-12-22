@@ -859,7 +859,7 @@ alignel *fast_lastz_cli_gapped_extend_mt(
 // 3. Multi-ISA Parameterized Seed + X-Drop Engine (AVX-512 & AVX2+BMI2)
 // ============================================================================
 
-#if !((defined(__AVX512BW__) && defined(__AVX512VBMI__) && defined(__BMI2__)) || (defined(__AVX2__) && defined(__BMI2__)))
+#if !((defined(__AVX512BW__) && defined(__BMI2__)) || (defined(__AVX2__) && defined(__BMI2__)))
 
 typedef struct {
     int   tid;
@@ -3574,7 +3574,8 @@ static void cli_stats_report_dtor(void) {
         (unsigned long long)tot.need_left_hist[4]);
 }
 
-#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+#if defined(__AVX512BW__)
+#if defined(__AVX512VBMI__)
 static const uint8_t g_tcls4_lperm_tab[2][64] __attribute__((aligned(64))) = {
     {
          0,64,  1,65,  2,66,  3,67,  4,68,  5,69,  6,70,  7,71,
@@ -3604,6 +3605,59 @@ static const uint8_t g_tcls4_rperm_tab[2][64] __attribute__((aligned(64))) = {
        120, 57,121, 58,122, 59,123, 60,124, 61,125, 62,126, 63,127, 64
     }
 };
+#else
+static const int64_t g_tcls4_bw_r32_qidx[8] __attribute__((aligned(64))) = {
+    4, 5, 12, 13, 12, 13, 6, 7
+};
+static const int64_t g_tcls4_bw_l64_qidx[8] __attribute__((aligned(64))) = {
+    0, 1, 8, 9, 2, 3, 10, 11
+};
+static const int64_t g_tcls4_bw_l64_nxt_qidx[8] __attribute__((aligned(64))) = {
+    8, 9, 2, 3, 10, 11, 4, 5
+};
+#endif
+
+// Unpack 32 rightward bases [pos1 .. pos1+31] from 64-byte nibbles (v_even, v_odd) loaded at (pos1-64)>>1.
+static inline __attribute__((always_inline)) __m256i cli_unpack_eo_r32(
+    __m512i v_even, __m512i v_odd, uint32_t p1_odd
+) {
+#if defined(__AVX512VBMI__)
+    __m512i v_rperm = _mm512_load_si512((const void *)g_tcls4_rperm_tab[p1_odd]);
+    return _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, v_rperm, v_odd));
+#else
+    __m512i u_lo   = _mm512_unpacklo_epi8(v_even, v_odd);
+    __m512i u_hi   = _mm512_unpackhi_epi8(v_even, v_odd);
+    __m512i r_both = _mm512_permutex2var_epi64(
+        u_lo, _mm512_load_si512((const void *)g_tcls4_bw_r32_qidx), u_hi);
+    __m256i r_p0   = _mm512_castsi512_si256(r_both);
+    __m256i r_next = _mm512_extracti64x4_epi64(r_both, 1);
+    __m256i r_p1   = _mm256_alignr_epi8(r_next, r_p0, 1);
+#if defined(__AVX512VL__)
+    return _mm256_mask_mov_epi8(r_p0, (__mmask32)(0u - p1_odd), r_p1);
+#else
+    return _mm256_blendv_epi8(r_p0, r_p1, _mm256_set1_epi8((char)(0u - p1_odd)));
+#endif
+#endif
+}
+
+// Unpack 64 leftward bases [pos1-64 .. pos1-1] from 64-byte nibbles (v_even, v_odd) loaded at (pos1-64)>>1.
+static inline __attribute__((always_inline)) __m512i cli_unpack_eo_l64(
+    __m512i v_even, __m512i v_odd, uint32_t p1_odd
+) {
+#if defined(__AVX512VBMI__)
+    __m512i v_lperm = _mm512_load_si512((const void *)g_tcls4_lperm_tab[p1_odd]);
+    return _mm512_permutex2var_epi8(v_even, v_lperm, v_odd);
+#else
+    __m512i u_lo   = _mm512_unpacklo_epi8(v_even, v_odd);
+    __m512i u_hi   = _mm512_unpackhi_epi8(v_even, v_odd);
+    __m512i z_l64  = _mm512_permutex2var_epi64(
+        u_lo, _mm512_load_si512((const void *)g_tcls4_bw_l64_qidx), u_hi);
+    __m512i z_next = _mm512_permutex2var_epi64(
+        u_lo, _mm512_load_si512((const void *)g_tcls4_bw_l64_nxt_qidx), u_hi);
+    __m512i z_sh1  = _mm512_alignr_epi8(z_next, z_l64, 1);
+    return _mm512_mask_mov_epi8(z_l64, (__mmask64)(0ULL - (uint64_t)p1_odd), z_sh1);
+#endif
+}
 
 static inline __m512i cli_load_tcls64_4b(
     const u8 * restrict t_cls4, uint32_t p,
@@ -3612,19 +3666,34 @@ static inline __m512i cli_load_tcls64_4b(
     __m512i vraw   = _mm512_loadu_si512((const void *)(t_cls4 + (p >> 1)));
     __m512i v_even = _mm512_slli_epi16(_mm512_and_si512(vraw, v_0f), 3);
     __m512i v_odd  = _mm512_and_si512(_mm512_srli_epi16(vraw, 1), v_38);
-    __m512i v_perm = _mm512_load_si512((const void *)g_tcls4_lperm_tab[p & 1u]);
-    return _mm512_permutex2var_epi8(v_even, v_perm, v_odd);
+    return cli_unpack_eo_l64(v_even, v_odd, p & 1u);
 }
 
 static inline __m256i cli_load_tcls32_4b(
     const u8 * restrict t_cls4, uint32_t p,
     __m512i v_0f, __m512i v_38
 ) {
+#if defined(__AVX512VBMI__)
     __m512i vraw   = _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)(t_cls4 + (p >> 1))));
     __m512i v_even = _mm512_slli_epi16(_mm512_and_si512(vraw, v_0f), 3);
     __m512i v_odd  = _mm512_and_si512(_mm512_srli_epi16(vraw, 1), v_38);
     __m512i v_perm = _mm512_load_si512((const void *)g_tcls4_lperm_tab[p & 1u]);
     return _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, v_perm, v_odd));
+#else
+    __m256i vraw   = _mm256_loadu_si256((const __m256i *)(t_cls4 + (p >> 1)));
+    __m256i v_even = _mm256_slli_epi16(_mm256_and_si256(vraw, _mm512_castsi512_si256(v_0f)), 3);
+    __m256i v_odd  = _mm256_and_si256(_mm256_srli_epi16(vraw, 1), _mm512_castsi512_si256(v_38));
+    __m256i ulo    = _mm256_unpacklo_epi8(v_even, v_odd);
+    __m256i uhi    = _mm256_unpackhi_epi8(v_even, v_odd);
+    __m256i p0     = _mm256_permute2x128_si256(ulo, uhi, 0x20);
+    __m256i p_next = _mm256_permute2x128_si256(uhi, ulo, 0x30);
+    __m256i p1     = _mm256_alignr_epi8(p_next, p0, 1);
+#if defined(__AVX512VL__)
+    return _mm256_mask_mov_epi8(p0, (__mmask32)(0u - (p & 1u)), p1);
+#else
+    return _mm256_blendv_epi8(p0, p1, _mm256_set1_epi8((char)(0u - (p & 1u))));
+#endif
+#endif
 }
 
 #if defined(RC_DEBUG_VERIFY_LEFT_UB) && RC_DEBUG_VERIFY_LEFT_UB
@@ -3649,10 +3718,70 @@ static void cli_dbg_ub_verify_report_dtor(void) {
 }
 #endif
 
+#if defined(__AVX512VBMI__)
+#define CLI_P15_LUT_PARAMS __m512i v_sub8,
+#define CLI_P15_LUT_ARGS   v_sub8,
+#define CLI_P15_LUT_INIT(msub8_ptr) \
+    const __m512i v_sub8 = _mm512_load_si512((const void *)(msub8_ptr));
+#else
+#define CLI_P15_LUT_PARAMS __m512i v_s8_0, __m512i v_s8_1, __m512i v_s8_2, __m512i v_s8_3,
+#define CLI_P15_LUT_ARGS   v_s8_0, v_s8_1, v_s8_2, v_s8_3,
+#if defined(__GNUC__)
+#define CLI_P15_LUT_INIT(msub8_ptr) \
+    __m512i v_s8_0 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)((msub8_ptr) +  0))); \
+    __m512i v_s8_1 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)((msub8_ptr) + 16))); \
+    __m512i v_s8_2 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)((msub8_ptr) + 32))); \
+    __m512i v_s8_3 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)((msub8_ptr) + 48))); \
+    __asm__("" : "+v"(v_s8_0), "+v"(v_s8_1), "+v"(v_s8_2), "+v"(v_s8_3));
+#else
+#define CLI_P15_LUT_INIT(msub8_ptr) \
+    const __m512i v_s8_0 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)((msub8_ptr) +  0))); \
+    const __m512i v_s8_1 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)((msub8_ptr) + 16))); \
+    const __m512i v_s8_2 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)((msub8_ptr) + 32))); \
+    const __m512i v_s8_3 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)((msub8_ptr) + 48)));
+#endif
+#endif
+
 #if defined(__AVX512VNNI__)
+#define CLI_P15_DP_PARAMS __m512i v_w1, __m512i v_w2, __m512i v_w3, __m512i v_w4,
+#define CLI_P15_DP_ARGS   v_w1, v_w2, v_w3, v_w4,
+#if defined(__GNUC__)
+#define CLI_P15_DP_INIT() \
+    __m512i v_w1 = _mm512_set1_epi32(0x01000000); \
+    __m512i v_w2 = _mm512_set1_epi32(0x01010000); \
+    __m512i v_w3 = _mm512_set1_epi32(0x01010100); \
+    __m512i v_w4 = _mm512_set1_epi32(0x01010101); \
+    __asm__("" : "+v"(v_w1), "+v"(v_w2), "+v"(v_w3), "+v"(v_w4));
+#else
+#define CLI_P15_DP_INIT() \
+    const __m512i v_w1 = _mm512_set1_epi32(0x01000000); \
+    const __m512i v_w2 = _mm512_set1_epi32(0x01010000); \
+    const __m512i v_w3 = _mm512_set1_epi32(0x01010100); \
+    const __m512i v_w4 = _mm512_set1_epi32(0x01010101);
+#endif
+#else
+#define CLI_P15_DP_PARAMS
+#define CLI_P15_DP_ARGS
+#define CLI_P15_DP_INIT()
+#endif
+
+#define CLI_P15_PARAMS \
+    __m512i v_rev16_32, CLI_P15_LUT_PARAMS __m512i v_neg128, __m512i v_xdrop32, CLI_P15_DP_PARAMS
+#define CLI_P15_ARGS \
+    v_rev16_32, CLI_P15_LUT_ARGS v_neg128, v_xdrop32, CLI_P15_DP_ARGS
+#define CLI_P15_INIT_LOCALS(msub8_ptr, xDrop_val) \
+    static const int32_t rev16_32_arr[16] __attribute__((aligned(64))) = { \
+        15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0}; \
+    const __m512i v_rev16_32 = _mm512_load_si512((const void *)rev16_32_arr); \
+    CLI_P15_LUT_INIT(msub8_ptr) \
+    const __m512i v_neg128   = _mm512_set1_epi8((char)-128); \
+    const __m512i v_xdrop32  = _mm512_set1_epi32((int32_t)(xDrop_val)); \
+    CLI_P15_DP_INIT()
+
 /*
  * ==========================================================================================================
- * P1-5: Zero-Slack (+0) Exact 4-Prefix VNNI Leftward X-Drop Upper-Bound & Branchless Lowercase Hard-Stop
+ * P1-5: Zero-Slack (+0) Exact 4-Prefix Leftward X-Drop Upper-Bound & Branchless Lowercase Hard-Stop
+ *       Supports ALL AVX-512BW tiers: Skylake (BW+VL), Cascade Lake (BW+VL+VNNI), Ice Lake/Zen 4 (+VBMI).
  * ==========================================================================================================
  * Mathematical Equivalence Proof (100% Bit-Exact Mode 1A):
  *
@@ -3732,9 +3861,8 @@ static void cli_dbg_ub_verify_report_dtor(void) {
 static inline __attribute__((always_inline)) int cli_vnni_left64_exact4_from_eo(
     __m512i v_even, __m512i v_odd, uint32_t pos1_odd,
     const u8 * restrict q_cls, uint32_t pos2,
-    __m512i v_rev16_32,
-    __m512i v_sub8, __m512i v_neg128, __m512i v_zero, __m512i v_xdrop32,
-    __m512i v_w1, __m512i v_w2, __m512i v_w3, __m512i v_w4,
+    __m512i v_zero,
+    CLI_P15_PARAMS
     const int hard_stop_exact, int32_t max_sub,
     score need_left,
     int32_t * restrict out_lscore64,
@@ -3746,10 +3874,17 @@ static inline __attribute__((always_inline)) int cli_vnni_left64_exact4_from_eo(
 #endif
 ) {
     (void)max_sub;
-    __m512i v_lperm = _mm512_load_si512((const void *)g_tcls4_lperm_tab[pos1_odd]);
-    __m512i vl64    = _mm512_or_si512(_mm512_permutex2var_epi8(v_even, v_lperm, v_odd),
-                                      _mm512_loadu_si512((const void *)(q_cls + pos2 - 64u)));
+    __m512i vl64 = _mm512_or_si512(cli_unpack_eo_l64(v_even, v_odd, pos1_odd),
+                                   _mm512_loadu_si512((const void *)(q_cls + pos2 - 64u)));
+#if defined(__AVX512VBMI__)
     __m512i vs8 = _mm512_permutexvar_epi8(vl64, v_sub8);
+#else
+    __mmask64 kl16 = _mm512_test_epi8_mask(vl64, _mm512_set1_epi8(16));
+    __mmask64 kl32 = _mm512_test_epi8_mask(vl64, _mm512_set1_epi8(32));
+    __m512i rl01   = _mm512_mask_shuffle_epi8(_mm512_shuffle_epi8(v_s8_0, vl64), kl16, v_s8_1, vl64);
+    __m512i rl23   = _mm512_mask_shuffle_epi8(_mm512_shuffle_epi8(v_s8_2, vl64), kl16, v_s8_3, vl64);
+    __m512i vs8    = _mm512_mask_mov_epi8(rl01, kl32, rl23);
+#endif
     uint64_t hard_stop64 = (uint64_t)_mm512_cmpeq_epi8_mask(vs8, v_neg128);
     uint32_t hd_bit = 0u;
     uint32_t hd_rem = 3u;
@@ -3774,10 +3909,21 @@ static inline __attribute__((always_inline)) int cli_vnni_left64_exact4_from_eo(
     }
 
     __m512i vs8_r = _mm512_permutexvar_epi32(v_rev16_32, vs8);
+#if defined(__AVX512VNNI__)
     __m512i p1 = _mm512_dpbusd_epi32(v_zero, v_w1, vs8_r);
     __m512i p2 = _mm512_dpbusd_epi32(v_zero, v_w2, vs8_r);
     __m512i p3 = _mm512_dpbusd_epi32(v_zero, v_w3, vs8_r);
     __m512i p4 = _mm512_dpbusd_epi32(v_zero, v_w4, vs8_r);
+#else
+    // Pure AVX-512BW 4-prefix sums on Port 0/1 (0 Port-5 shuffles, bit-exact to vpdpbusd):
+    // Dword j holds [byte0=e_{4j+3}, byte1=e_{4j+2}, byte2=e_{4j+1}, byte3=e_{4j+0}] (all in [-127,+127]).
+    __m512i p1     = _mm512_srai_epi32(vs8_r, 24);
+    __m512i ps_l   = _mm512_maddubs_epi16(_mm512_set1_epi8(1), vs8_r);
+    __m512i p2     = _mm512_srai_epi32(ps_l, 16);
+    __m512i p4     = _mm512_madd_epi16(ps_l, _mm512_set1_epi16(1));
+    __m512i e3_l   = _mm512_srai_epi32(_mm512_slli_epi32(vs8_r, 24), 24);
+    __m512i p3     = _mm512_sub_epi32(p4, e3_l);
+#endif
 
     __m512i s = p4;
     s = _mm512_add_epi32(s, _mm512_alignr_epi32(s, v_zero, 15));
@@ -3843,7 +3989,6 @@ static inline __attribute__((always_inline)) int cli_vnni_left64_exact4_from_eo(
     return 2;
 }
 #endif
-#endif
 
 // RC_P16_FLAGS bitmask:
 //   bit 0 (1):  16-hit batch diag_tab vpgatherdq + vpconflictd + 3x vpcompressd uncovered queue
@@ -3864,7 +4009,7 @@ static inline int cli_get_p16_flags(void) {
 }
 
 // Parameterized zero-call leaf SIMD X-drop batch kernel (AVX-512BW+VBMI+VNNI / AVX-512BW / AVX2)
-#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+#if defined(__AVX512BW__)
 static inline __attribute__((always_inline)) int cli_eval_uncovered_hit_avx512(
     uint64_t * restrict diag_tab,
     uint32_t ep,
@@ -3885,10 +4030,7 @@ static inline __attribute__((always_inline)) int cli_eval_uncovered_hit_avx512(
     __m512i v_idx_c02, __m512i v_idx_c1, __m512i v_rev32,
     __m512i v_nib_0f, __m512i v_nib_38, __m512i v_zero,
     __m512i v_xdrop16, __m512i v_neg_xdrop16, __m512i v_sent_thr,
-#if defined(__AVX512VNNI__)
-    __m512i v_rev16_32, __m512i v_sub8, __m512i v_neg128, __m512i v_xdrop32,
-    __m512i v_w1, __m512i v_w2, __m512i v_w3, __m512i v_w4,
-#endif
+    CLI_P15_PARAMS
     uint32_t * restrict out_stop_l,
     uint32_t * restrict out_stop_r
 ) {
@@ -3903,15 +4045,12 @@ static inline __attribute__((always_inline)) int cli_eval_uncovered_hit_avx512(
 
     if (__builtin_expect((max_right >= 32u) & (max_left >= 64u), 1)) {
         // Single 64-byte load unpacks ALL 96 target bases [pos1-64 .. pos1+31] (48-49 bytes)!
-        // Branchless L1d-indexed g_tcls4_rperm_tab[p1_odd] / g_tcls4_lperm_tab[p1_odd] eliminates two 50/50
-        // random `je` jumps on `pos1 & 1` AND frees 4 ZMM registers so all VNNI weights stay in registers!
         const uint32_t p1_odd = pos1 & 1u;
         __m512i vraw96  = _mm512_loadu_si512((const void *)(t_cls + ((pos1 - 64u) >> 1)));
         __m512i v_even  = _mm512_slli_epi16(_mm512_and_si512(vraw96, v_nib_0f), 3);
         __m512i v_odd   = _mm512_and_si512(_mm512_srli_epi16(vraw96, 1), v_nib_38);
-        __m512i v_rperm = _mm512_load_si512((const void *)g_tcls4_rperm_tab[p1_odd]);
 
-        __m256i vr_t = _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, v_rperm, v_odd));
+        __m256i vr_t = cli_unpack_eo_r32(v_even, v_odd, p1_odd);
         score rightScore;
         uint32_t rightScanned;
         int32_t rel0 = 0;
@@ -4027,7 +4166,6 @@ static inline __attribute__((always_inline)) int cli_eval_uncovered_hit_avx512(
         score leftScore = 0;
         int32_t lrel    = 0;
         __m256i vl0_8, vl1_8;
-#if defined(__AVX512VNNI__)
         if (__builtin_expect(xdrop8_safe != 0, 1)) {
             __m512i vl64_pre = v_zero;
             int32_t lscore64 = 0, lrel64 = 0;
@@ -4035,17 +4173,13 @@ static inline __attribute__((always_inline)) int cli_eval_uncovered_hit_avx512(
             int32_t dbg_ub = 0;
             int dbg_stage  = 0;
             int vr = cli_vnni_left64_exact4_from_eo(
-                v_even, v_odd, p1_odd, q_cls, pos2,
-                v_rev16_32,
-                v_sub8, v_neg128, v_zero, v_xdrop32,
-                v_w1, v_w2, v_w3, v_w4, hard_stop_exact, max_sub, need_left,
+                v_even, v_odd, p1_odd, q_cls, pos2, v_zero,
+                CLI_P15_ARGS hard_stop_exact, max_sub, need_left,
                 &lscore64, &lrel64, &vl64_pre, &dbg_ub, &dbg_stage);
 #else
             int vr = cli_vnni_left64_exact4_from_eo(
-                v_even, v_odd, p1_odd, q_cls, pos2,
-                v_rev16_32,
-                v_sub8, v_neg128, v_zero, v_xdrop32,
-                v_w1, v_w2, v_w3, v_w4, hard_stop_exact, max_sub, need_left,
+                v_even, v_odd, p1_odd, q_cls, pos2, v_zero,
+                CLI_P15_ARGS hard_stop_exact, max_sub, need_left,
                 &lscore64, &lrel64, &vl64_pre);
 #endif
             if (__builtin_expect(vr == 0, 1)) {
@@ -4083,20 +4217,25 @@ static inline __attribute__((always_inline)) int cli_eval_uncovered_hit_avx512(
             }
             vl0_8 = _mm512_extracti64x4_epi64(vl64_pre, 1);
             vl1_8 = _mm512_castsi512_si256(vl64_pre);
-        } else
-#endif
-        {
-            __m512i v_lp    = _mm512_load_si512((const void *)g_tcls4_lperm_tab[p1_odd]);
-            __m512i vl64_fb = _mm512_or_si512(_mm512_permutex2var_epi8(v_even, v_lp, v_odd),
+        } else {
+            __m512i vl64_fb = _mm512_or_si512(cli_unpack_eo_l64(v_even, v_odd, p1_odd),
                                               _mm512_loadu_si512((const void *)(q_cls + pos2 - 64u)));
             vl0_8 = _mm512_extracti64x4_epi64(vl64_fb, 1);
             vl1_8 = _mm512_castsi512_si256(vl64_fb);
         }
 
-        // Rare (!vnni_ok / !xdrop8_safe) fallback: exact in-register 32-lane reverse Kogge-Stone scan
+        // Exact in-register 32-lane reverse Kogge-Stone scan (+0-slack hard-stop prefilter on pure AVX-512BW)
         __m512i v_l0 = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vl0_8), v_sub_hi);
         if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_l0, v_sent_thr) != 0u)
             goto sentinel_fallback;
+        {
+            uint32_t hs32 = (uint32_t)_mm512_cmplt_epi16_mask(v_l0, v_neg_xdrop16);
+            if (hs32 != 0u) {
+                uint32_t u_stop = (uint32_t)__builtin_clz(hs32);
+                if (__builtin_expect((int64_t)u_stop * (int64_t)max_sub < (int64_t)need_left, 1))
+                    return 0;
+            }
+        }
 
         __m512i v_lp0 = _mm512_permutexvar_epi16(v_rev32, v_l0);
         v_lp0 = _mm512_adds_epi16(v_lp0, _mm512_bslli_epi128(v_lp0, 2));
@@ -4130,6 +4269,14 @@ static inline __attribute__((always_inline)) int cli_eval_uncovered_hit_avx512(
         __m512i v_l1  = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vl1_8), v_sub_hi);
         if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_l1, v_sent_thr) != 0u)
             goto sentinel_fallback;
+        {
+            uint32_t hs32_1 = (uint32_t)_mm512_cmplt_epi16_mask(v_l1, v_neg_xdrop16);
+            if (hs32_1 != 0u) {
+                uint32_t u1 = (uint32_t)__builtin_clz(hs32_1);
+                if (__builtin_expect((int64_t)lm31 + (int64_t)lrel + (int64_t)u1 * (int64_t)max_sub < (int64_t)need_left, 1))
+                    return 0;
+            }
+        }
         __m512i v_lp1 = _mm512_permutexvar_epi16(v_rev32, v_l1);
         v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_bslli_epi128(v_lp1, 2));
         v_lp1 = _mm512_adds_epi16(v_lp1, _mm512_bslli_epi128(v_lp1, 4));
@@ -4347,24 +4494,9 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
     const __m512i v_neg_xdrop16 = _mm512_set1_epi16((int16_t)(-xDrop));
     const __m512i v_sent_thr    = _mm512_set1_epi16(16384);
     const uint64_t ep_hi        = (uint64_t)ep << 32;
-#if defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
-    static const int32_t rev16_32_arr[16] __attribute__((aligned(64))) = {
-        15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0};
-    const __m512i v_rev16_32 = _mm512_load_si512((const void *)rev16_32_arr);
-    const __m512i v_sub8     = _mm512_load_si512((const void *)msub8);
-    const __m512i v_neg128   = _mm512_set1_epi8((char)-128);
-    const __m512i v_xdrop32  = _mm512_set1_epi32((int32_t)xDrop);
-    __m512i v_w1             = _mm512_set1_epi32(0x01000000);
-    __m512i v_w2             = _mm512_set1_epi32(0x01010000);
-    __m512i v_w3             = _mm512_set1_epi32(0x01010100);
-    __m512i v_w4             = _mm512_set1_epi32(0x01010101);
-#if defined(__GNUC__)
-    // Pin VNNI prefix weights in ZMM registers outside the hot loop so GCC does not rematerialize
-    // 4x Port-5 `vpbroadcastd` + 4x `mov imm32` on every hit!
-    __asm__("" : "+v"(v_w1), "+v"(v_w2), "+v"(v_w3), "+v"(v_w4));
-#endif
-#else
-    (void)xdrop8_safe; (void)msub8; (void)batch_mode;
+    CLI_P15_INIT_LOCALS(msub8, xDrop)
+#if !defined(__AVX512CD__)
+    (void)batch_mode;
 #endif
 
     uint32_t n_cand = 0;
@@ -4373,7 +4505,7 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
     const CliPackedHit *hend_pf28 = (n_hits > 28u) ? (sorted + (n_hits - 28u)) : sorted;
     const CliPackedHit *hend_pf8  = (n_hits > 8u)  ? (sorted + (n_hits - 8u))  : sorted;
 
-#if defined(__AVX512CD__) && defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
+#if defined(__AVX512CD__) && defined(__AVX512BW__)
     if (!has_sentinel && xdrop8_safe == 2 && batch_mode != 0) {
         static const int32_t perm_even32_arr[16] __attribute__((aligned(64))) = {
              0, 2, 4, 6, 8,10,12,14, 16,18,20,22,24,26,28,30};
@@ -4492,7 +4624,7 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
                         v_sub_lo, v_sub_hi, v_idx_c02, v_idx_c1, v_rev32,
                         v_nib_0f, v_nib_38, v_zero,
                         v_xdrop16, v_neg_xdrop16, v_sent_thr,
-                        v_rev16_32, v_sub8, v_neg128, v_xdrop32, v_w1, v_w2, v_w3, v_w4,
+                        CLI_P15_ARGS
                         &stop_l_pos, &stop_r_pos), 0)) {
                     uint32_t lane = (uint32_t)__builtin_ctz(_pdep_u32(1u << j, (uint32_t)munc));
                     cand_buf[n_cand].pos1       = pos1;
@@ -4549,9 +4681,7 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
                 v_sub_lo, v_sub_hi, v_idx_c02, v_idx_c1, v_rev32,
                 v_nib_0f, v_nib_38, v_zero,
                 v_xdrop16, v_neg_xdrop16, v_sent_thr,
-#if defined(__AVX512VNNI__)
-                v_rev16_32, v_sub8, v_neg128, v_xdrop32, v_w1, v_w2, v_w3, v_w4,
-#endif
+                CLI_P15_ARGS
                 &stop_l_pos, &stop_r_pos)) {
             continue;
         }
@@ -4792,7 +4922,7 @@ static inline uint32_t cli_run_xdrop_batch_leaf(
     uint32_t * restrict cur_h,
     CliHspCand * restrict cand_buf
 ) {
-#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+#if defined(__AVX512BW__)
     if (__builtin_expect(!has_sentinel && xdrop8_safe == 2, 1)) {
         int fl = cli_get_p16_flags() & 7;
         if (__builtin_expect(n_hits - (*cur_h) < 16u, 0)) fl &= 4;
@@ -5837,7 +5967,7 @@ static CliPackedHit *cli_gather_and_sort_outbox(
     return cli_radix_sort_hits(a, b, tot_in, max_key);
 }
 
-#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+#if defined(__AVX512BW__)
 // Pass A of Virtual Target L3 Tiling:
 // All socket threads evaluate one 8 MiB t_cls4 tile at a time (100% L3 + STLB hit rate!).
 // Writes xres[h] in [1..32] (= exact rightScanned) when rightward X-drop drops within 32 bp AND
@@ -5876,29 +6006,12 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
     const __m512i v_rev32    = _mm512_load_si512((const void *)rev32_idx_arr);
     const __m512i v_nib_0f   = _mm512_set1_epi8(0x0F);
     const __m512i v_nib_38   = _mm512_set1_epi8(0x38);
-    const __m512i v_zero     = _mm512_setzero_si512();
-    const __m512i v_xdrop16  = _mm512_set1_epi16((int16_t)xDrop);
-    const __m512i v_sent_thr = _mm512_set1_epi16(16384);
-#if defined(__AVX512VNNI__)
-    static const int32_t rev16_32_arr[16] __attribute__((aligned(64))) = {
-        15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0};
-    const __m512i v_rev16_32 = _mm512_load_si512((const void *)rev16_32_arr);
-    const __m512i v_sub8     = _mm512_load_si512((const void *)msub8);
-    const __m512i v_neg128   = _mm512_set1_epi8((char)-128);
-    const __m512i v_xdrop32  = _mm512_set1_epi32((int32_t)xDrop);
-    __m512i v_w1             = _mm512_set1_epi32(0x01000000);
-    __m512i v_w2             = _mm512_set1_epi32(0x01010000);
-    __m512i v_w3             = _mm512_set1_epi32(0x01010100);
-    __m512i v_w4             = _mm512_set1_epi32(0x01010101);
-#if defined(__GNUC__)
-    // Pin VNNI prefix weights in ZMM registers outside the hot loop so GCC does not rematerialize
-    // 4x Port-5 `vpbroadcastd` + 4x `mov imm32` on every hit!
-    __asm__("" : "+v"(v_w1), "+v"(v_w2), "+v"(v_w3), "+v"(v_w4));
-#endif
+    const __m512i v_zero        = _mm512_setzero_si512();
+    const __m512i v_xdrop16     = _mm512_set1_epi16((int16_t)xDrop);
+    const __m512i v_neg_xdrop16 = _mm512_set1_epi16((int16_t)(-xDrop));
+    const __m512i v_sent_thr    = _mm512_set1_epi16(16384);
+    CLI_P15_INIT_LOCALS(msub8, xDrop)
     const int hard_stop_exact = (xdrop8_safe == 2) && !has_sentinel;
-#else
-    (void)max_sub; (void)xdrop8_safe; (void)msub8;
-#endif
 
     for (uint32_t i = 0; i < n_tile_hits; i++) {
         if (__builtin_expect(i + 12u < n_tile_hits, 1)) {
@@ -5925,9 +6038,8 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
         __m512i vraw96  = _mm512_loadu_si512((const void *)(t_cls + ((pos1 - 64u) >> 1)));
         __m512i v_even  = _mm512_slli_epi16(_mm512_and_si512(vraw96, v_nib_0f), 3);
         __m512i v_odd   = _mm512_and_si512(_mm512_srli_epi16(vraw96, 1), v_nib_38);
-        __m512i v_rperm = _mm512_load_si512((const void *)g_tcls4_rperm_tab[p1_odd]);
 
-        __m256i vr_t = _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_even, v_rperm, v_odd));
+        __m256i vr_t = cli_unpack_eo_r32(v_even, v_odd, p1_odd);
         __m256i vr8  = _mm256_or_si256(vr_t, _mm256_loadu_si256((const __m256i *)(q_cls + pos2)));
         __m512i v_p  = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vr8), v_sub_hi);
         if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_p, v_sent_thr) != 0u) {
@@ -5965,7 +6077,6 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
         }
 
         __m256i vl0_8, vl1_8;
-#if defined(__AVX512VNNI__)
         if (__builtin_expect(xdrop8_safe != 0, 1)) {
             __m512i vl64 = v_zero;
             int32_t lscore64 = 0, lrel64 = 0;
@@ -5973,18 +6084,14 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
             int32_t dbg_ub = 0;
             int dbg_stage  = 0;
             int vr = cli_vnni_left64_exact4_from_eo(
-                v_even, v_odd, p1_odd, q_cls, pos2,
-                v_rev16_32,
-                v_sub8, v_neg128, v_zero, v_xdrop32,
-                v_w1, v_w2, v_w3, v_w4, hard_stop_exact, max_sub, need_left,
+                v_even, v_odd, p1_odd, q_cls, pos2, v_zero,
+                CLI_P15_ARGS hard_stop_exact, max_sub, need_left,
                 &lscore64, &lrel64, &vl64, &dbg_ub, &dbg_stage);
             (void)dbg_ub; (void)dbg_stage;
 #else
             int vr = cli_vnni_left64_exact4_from_eo(
-                v_even, v_odd, p1_odd, q_cls, pos2,
-                v_rev16_32,
-                v_sub8, v_neg128, v_zero, v_xdrop32,
-                v_w1, v_w2, v_w3, v_w4, hard_stop_exact, max_sub, need_left,
+                v_even, v_odd, p1_odd, q_cls, pos2, v_zero,
+                CLI_P15_ARGS hard_stop_exact, max_sub, need_left,
                 &lscore64, &lrel64, &vl64);
 #endif
             if (__builtin_expect(vr == 0, 1)) {
@@ -5997,11 +6104,8 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
             }
             vl0_8 = _mm512_extracti64x4_epi64(vl64, 1);
             vl1_8 = _mm512_castsi512_si256(vl64);
-        } else
-#endif
-        {
-            __m512i v_lp    = _mm512_load_si512((const void *)g_tcls4_lperm_tab[p1_odd]);
-            __m512i vl64_fb = _mm512_or_si512(_mm512_permutex2var_epi8(v_even, v_lp, v_odd),
+        } else {
+            __m512i vl64_fb = _mm512_or_si512(cli_unpack_eo_l64(v_even, v_odd, p1_odd),
                                               _mm512_loadu_si512((const void *)(q_cls + pos2 - 64u)));
             vl0_8 = _mm512_extracti64x4_epi64(vl64_fb, 1);
             vl1_8 = _mm512_castsi512_si256(vl64_fb);
@@ -6011,6 +6115,16 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
         if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_l0, v_sent_thr) != 0u) {
             xres[h] = 0xFFFFu;
             continue;
+        }
+        {
+            uint32_t hs32 = (uint32_t)_mm512_cmplt_epi16_mask(v_l0, v_neg_xdrop16);
+            if (hs32 != 0u) {
+                uint32_t u_stop = (uint32_t)__builtin_clz(hs32);
+                if (__builtin_expect((int64_t)u_stop * (int64_t)max_sub < (int64_t)need_left, 1)) {
+                    xres[h] = rightScanned;
+                    continue;
+                }
+            }
         }
 
         __m512i v_lp0 = _mm512_permutexvar_epi16(v_rev32, v_l0);
@@ -6048,6 +6162,16 @@ static __attribute__((noinline)) void cli_eval_virtual_tile_unblocked_avx512(
         if (__builtin_expect(has_sentinel, 0) && _mm512_cmpgt_epi16_mask(v_l1, v_sent_thr) != 0u) {
             xres[h] = 0xFFFFu;
             continue;
+        }
+        {
+            uint32_t hs32_1 = (uint32_t)_mm512_cmplt_epi16_mask(v_l1, v_neg_xdrop16);
+            if (hs32_1 != 0u) {
+                uint32_t u1 = (uint32_t)__builtin_clz(hs32_1);
+                if (__builtin_expect((int64_t)lm31 + (int64_t)lrel + (int64_t)u1 * (int64_t)max_sub < (int64_t)need_left, 1)) {
+                    xres[h] = rightScanned;
+                    continue;
+                }
+            }
         }
 
         __m512i v_lp1 = _mm512_permutexvar_epi16(v_rev32, v_l1);
@@ -7037,7 +7161,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
         my_hsps->len = 0;
 
         uint32_t n_l3_tiles = 0u;
-#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+#if defined(__AVX512BW__)
         uint32_t l3_tile_bp = cli_get_l3_tile_bases(sh->t_len);
         n_l3_tiles = (l3_tile_bp > 0u && sh->t_cls != NULL && ctx->xdrop16_safe && sh->t_len > l3_tile_bp)
                      ? ((sh->t_len + l3_tile_bp - 1u) / l3_tile_bp) : 0u;
@@ -7195,7 +7319,7 @@ static __attribute__((hot, noinline)) void cli_csr_mt_run_job(int tid, MtCsrShar
             }
         }
 
-#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+#if defined(__AVX512BW__)
         if (n_l3_tiles > 1u) {
             const int is_pow2   = ((l3_tile_bp & (l3_tile_bp - 1u)) == 0u);
             const uint32_t tsh  = is_pow2 ? (uint32_t)__builtin_ctz(l3_tile_bp) : 0u;
