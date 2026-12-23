@@ -1,0 +1,106 @@
+[rabbit-cactus +0.062307s] Starting progressive workflow: 10 leaves, 9 ancestors, sockets=2 (36C/72T per socket, dualSub=2, stage=/home/user_home/yzk/workspace/rc_v11_p3_smt144_bench/run/work/rc_engine_576666_10915561439)
+[rabbit-cactus +0.062485s] Leaf preprocessing streaming via manager pid 576676 (10 genomes)
+[rabbit-cactus +104.006s] Leaf genome geoFor1 preprocessed (1/10)
+[rabbit-cactus +106.373s] Leaf genome falChe1 preprocessed (2/10)
+[rabbit-cactus +111.385s] Leaf genome falPer1 preprocessed (3/10)
+[rabbit-cactus +120.781s] Enqueued 169 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +120.8s] Leaf genome aquChr2 preprocessed (4/10)
+[rabbit-cactus +143.43s] Enqueued 338 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +143.43s] Leaf genome melUnd1 preprocessed (5/10)
+[rabbit-cactus +158.065s] Enqueued 156 chunk-pairs (12 target batches across 2 NUMA socket workers)
+[rabbit-cactus +191.797s] Leaf genome galGal6 preprocessed (6/10)
+[rabbit-cactus +198.046s] Leaf genome ficAlb2 preprocessed (7/10)
+[rabbit-cactus +218.985s] Enqueued 264 chunk-pairs (23 target batches across 2 NUMA socket workers)
+[rabbit-cactus +218.985s] Leaf genome taeGut2 preprocessed (8/10)
+[rabbit-cactus +242.824s] Enqueued 299 chunk-pairs (23 target batches across 2 NUMA socket workers)
+[rabbit-cactus +294.126s] Leaf genome cotJap2 preprocessed (9/10)
+[rabbit-cactus +313.552s] Enqueued 99 chunk-pairs (11 target batches across 2 NUMA socket workers)
+[rabbit-cactus +346.883s] Leaf genome melGal5 preprocessed (10/10)
+[rabbit-cactus +346.883s] Leaf preprocessing (Red masking) finished in 346.820657s
+[rabbit-cactus +388.229s] Enqueued 363 chunk-pairs (35 target batches across 2 NUMA socket workers)
+[rabbit-cactus +845.228s] Enqueued 36 chunk-pairs (12 target batches across 2 NUMA socket workers)
+[rabbit-cactus +848.705s] Enqueued 24 chunk-pairs (12 target batches across 2 NUMA socket workers)
+[rabbit-cactus +933.717s] Enqueued 26 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +936.19s] Enqueued 26 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +979.337s] Reconstructing ancestor Anc8 (1/9, ingroups=2, outgroups=3, consCores=36, elasticCAF->BAR, socket=1)...
+[rabbit-cactus +1224.67s] BAR phase lease for Anc8: granted 36 cores (socket 1)
+[rabbit-cactus +1229.03s] Enqueued 24 chunk-pairs (12 target batches across 2 NUMA socket workers)
+[rabbit-cactus +1233.5s] Enqueued 24 chunk-pairs (12 target batches across 2 NUMA socket workers)
+[rabbit-cactus +1402.01s] Enqueued 13 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +1407.62s] Enqueued 13 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +1826.49s] Enqueued 253 chunk-pairs (23 target batches across 2 NUMA socket workers)
+[rabbit-cactus +1826.49s] Early reference release for Anc8: downstream LASTZ staged during c2h
+[rabbit-cactus +1830.74s] [M::rc_cons_timing] {"event":"Anc8","total_wall_s":798.482,"total_cpu_s":20386.345,"total_avg_cores":25.53,"setup_wall_s":3.903,"setup_cpu_s":18.708,"setup_avg_cores":4.79,"caf_wall_s":190.387,"caf_cpu_s":394.069,"caf_avg_cores":2.07,"bar_wall_s":541.685,"bar_cpu_s":18740.587,"bar_avg_cores":34.60,"bar_extend_wall_s":3.547,"bar_core_wall_s":538.052,"ref_wall_s":45.144,"ref_cpu_s":855.628,"ref_avg_cores":18.95,"ref_make_wall_s":26.789,"ref_bu_layers_wall_s":6.272,"ref_bu_root_wall_s":8.659,"ref_td_wall_s":1.782,"c2h_wall_s":16.483,"c2h_cpu_s":377.197,"c2h_avg_cores":22.88,"c2h_layers_wall_s":6.821,"c2h_root_wall_s":6.309,"c2h_halfa_wall_s":3.354,"c2h_refseq_wall_s":0.499}
+[rabbit-cactus +1831.1s] Ancestor Anc8 (1/9) completed in 851.719429s
+[rabbit-cactus +3211.58s] Enqueued 39 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +3217.52s] Enqueued 52 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +4160.26s] Enqueued 26 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +4164.25s] Enqueued 26 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +4224.6s] Enqueued 26 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +4228.32s] Enqueued 26 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +4229.49s] Reconstructing ancestor Anc6 (2/9, ingroups=2, outgroups=3, consCores=36, elasticCAF->BAR, socket=1)...
+[rabbit-cactus +4463.37s] BAR phase lease for Anc6: granted 36 cores (socket 1)
+[rabbit-cactus +4463.37s] Reconstructing ancestor Anc3 (3/9, ingroups=2, outgroups=3, consCores=36, elasticCAF->BAR, socket=1)...
+[rabbit-cactus +4756.32s] [M::rc_cons_timing] {"event":"Anc6","total_wall_s":492.558,"total_cpu_s":9003.063,"total_avg_cores":18.28,"setup_wall_s":2.482,"setup_cpu_s":11.911,"setup_avg_cores":4.80,"caf_wall_s":191.583,"caf_cpu_s":371.982,"caf_avg_cores":1.94,"bar_wall_s":221.955,"bar_cpu_s":7513.010,"bar_avg_cores":33.85,"bar_extend_wall_s":4.654,"bar_core_wall_s":217.217,"ref_wall_s":53.084,"ref_cpu_s":706.220,"ref_avg_cores":13.30,"ref_make_wall_s":22.440,"ref_bu_layers_wall_s":5.627,"ref_bu_root_wall_s":21.427,"ref_td_wall_s":1.694,"c2h_wall_s":13.940,"c2h_cpu_s":399.745,"c2h_avg_cores":28.68,"c2h_layers_wall_s":5.579,"c2h_root_wall_s":3.837,"c2h_halfa_wall_s":4.524,"c2h_refseq_wall_s":0.622}
+[rabbit-cactus +4756.6s] Enqueued 360 chunk-pairs (36 target batches across 2 NUMA socket workers)
+[rabbit-cactus +4756.6s] Early reference release for Anc6: downstream LASTZ staged during c2h
+[rabbit-cactus +4756.85s] BAR phase lease for Anc3: granted 36 cores (socket 1)
+[rabbit-cactus +4756.92s] Ancestor Anc6 (2/9) completed in 527.359014s
+[rabbit-cactus +4857.11s] Reconstructing ancestor Anc7 (4/9, ingroups=2, outgroups=3, consCores=36, elasticCAF->BAR, socket=1)...
+[rabbit-cactus +5154.76s] Enqueued 264 chunk-pairs (24 target batches across 2 NUMA socket workers)
+[rabbit-cactus +5154.76s] Early reference release for Anc3: downstream LASTZ staged during c2h
+[rabbit-cactus +5155.06s] [M::rc_cons_timing] {"event":"Anc3","total_wall_s":614.610,"total_cpu_s":12146.045,"total_avg_cores":19.76,"setup_wall_s":4.851,"setup_cpu_s":24.152,"setup_avg_cores":4.98,"caf_wall_s":175.981,"caf_cpu_s":339.856,"caf_avg_cores":1.93,"bar_wall_s":306.870,"bar_cpu_s":10486.131,"bar_avg_cores":34.17,"bar_extend_wall_s":3.039,"bar_core_wall_s":303.778,"ref_wall_s":70.865,"ref_cpu_s":833.757,"ref_avg_cores":11.77,"ref_make_wall_s":45.255,"ref_bu_layers_wall_s":5.332,"ref_bu_root_wall_s":16.746,"ref_td_wall_s":1.799,"c2h_wall_s":16.989,"c2h_cpu_s":461.880,"c2h_avg_cores":27.19,"c2h_layers_wall_s":5.605,"c2h_root_wall_s":4.799,"c2h_halfa_wall_s":6.585,"c2h_refseq_wall_s":0.580}
+[rabbit-cactus +5155.25s] Ancestor Anc3 (3/9) completed in 691.807175s
+[rabbit-cactus +5214.22s] BAR phase lease for Anc7: granted 36 cores (socket 1)
+[rabbit-cactus +5864.04s] Enqueued 132 chunk-pairs (11 target batches across 2 NUMA socket workers)
+[rabbit-cactus +5864.04s] Early reference release for Anc7: downstream LASTZ staged during c2h
+[rabbit-cactus +5869.94s] [M::rc_cons_timing] {"event":"Anc7","total_wall_s":909.755,"total_cpu_s":21562.841,"total_avg_cores":23.70,"setup_wall_s":4.598,"setup_cpu_s":22.382,"setup_avg_cores":4.87,"caf_wall_s":242.566,"caf_cpu_s":467.820,"caf_avg_cores":1.93,"bar_wall_s":567.845,"bar_cpu_s":19429.838,"bar_avg_cores":34.22,"bar_extend_wall_s":5.344,"bar_core_wall_s":562.420,"ref_wall_s":65.451,"ref_cpu_s":1158.130,"ref_avg_cores":17.69,"ref_make_wall_s":33.669,"ref_bu_layers_wall_s":8.736,"ref_bu_root_wall_s":18.171,"ref_td_wall_s":2.607,"c2h_wall_s":19.094,"c2h_cpu_s":484.484,"c2h_avg_cores":25.37,"c2h_layers_wall_s":8.938,"c2h_root_wall_s":6.688,"c2h_halfa_wall_s":3.467,"c2h_refseq_wall_s":0.596}
+[rabbit-cactus +5870.37s] Ancestor Anc7 (4/9) completed in 1013.217185s
+[rabbit-cactus +6283.82s] Enqueued 33 chunk-pairs (11 target batches across 2 NUMA socket workers)
+[rabbit-cactus +6365.21s] Enqueued 33 chunk-pairs (11 target batches across 2 NUMA socket workers)
+[rabbit-cactus +6556.52s] Enqueued 22 chunk-pairs (11 target batches across 2 NUMA socket workers)
+[rabbit-cactus +6562.75s] Enqueued 22 chunk-pairs (11 target batches across 2 NUMA socket workers)
+[rabbit-cactus +6656.89s] Reconstructing ancestor Anc4 (5/9, ingroups=2, outgroups=3, consCores=36, elasticCAF->BAR, socket=1)...
+[rabbit-cactus +7129.14s] BAR phase lease for Anc4: granted 36 cores (socket 1)
+[rabbit-cactus +7803.6s] Enqueued 299 chunk-pairs (13 target batches across 2 NUMA socket workers)
+[rabbit-cactus +7803.6s] Early reference release for Anc4: downstream LASTZ staged during c2h
+[rabbit-cactus +7811.47s] [M::rc_cons_timing] {"event":"Anc4","total_wall_s":1037.026,"total_cpu_s":22061.685,"total_avg_cores":21.27,"setup_wall_s":6.870,"setup_cpu_s":26.474,"setup_avg_cores":3.85,"caf_wall_s":337.743,"caf_cpu_s":612.630,"caf_avg_cores":1.81,"bar_wall_s":579.745,"bar_cpu_s":19460.834,"bar_avg_cores":33.57,"bar_extend_wall_s":7.787,"bar_core_wall_s":571.830,"ref_wall_s":76.856,"ref_cpu_s":1387.983,"ref_avg_cores":18.06,"ref_make_wall_s":39.795,"ref_bu_layers_wall_s":10.828,"ref_bu_root_wall_s":20.352,"ref_td_wall_s":3.090,"c2h_wall_s":21.555,"c2h_cpu_s":573.565,"c2h_avg_cores":26.61,"c2h_layers_wall_s":10.669,"c2h_root_wall_s":7.173,"c2h_halfa_wall_s":3.713,"c2h_refseq_wall_s":0.712}
+[rabbit-cactus +7811.86s] Ancestor Anc4 (5/9) completed in 1154.722737s
+[rabbit-cactus +10972.1s] Enqueued 36 chunk-pairs (12 target batches across 2 NUMA socket workers)
+[rabbit-cactus +11030.5s] Enqueued 48 chunk-pairs (12 target batches across 2 NUMA socket workers)
+[rabbit-cactus +11196.4s] Enqueued 48 chunk-pairs (12 target batches across 2 NUMA socket workers)
+[rabbit-cactus +11211.1s] Enqueued 24 chunk-pairs (12 target batches across 2 NUMA socket workers)
+[rabbit-cactus +11410.8s] Reconstructing ancestor Anc1 (6/9, ingroups=2, outgroups=3, consCores=72)...
+[rabbit-cactus +11558s] BAR phase lease for Anc1: granted 72 cores (full node critical path!)
+[rabbit-cactus +11849.7s] Enqueued 176 chunk-pairs (22 target batches across 2 NUMA socket workers)
+[rabbit-cactus +11849.7s] Early reference release for Anc1: downstream LASTZ staged during c2h (Socket 0 freed for LASTZ, Socket 1 finishing c2h)
+[rabbit-cactus +11857.9s] [M::rc_cons_timing] {"event":"Anc1","total_wall_s":408.831,"total_cpu_s":15590.810,"total_avg_cores":38.14,"setup_wall_s":1.513,"setup_cpu_s":12.402,"setup_avg_cores":8.20,"caf_wall_s":111.614,"caf_cpu_s":411.527,"caf_avg_cores":3.69,"bar_wall_s":200.109,"bar_cpu_s":13125.492,"bar_avg_cores":65.59,"bar_extend_wall_s":6.553,"bar_core_wall_s":193.516,"ref_wall_s":77.300,"ref_cpu_s":1439.241,"ref_avg_cores":18.62,"ref_make_wall_s":48.816,"ref_bu_layers_wall_s":4.408,"ref_bu_root_wall_s":19.744,"ref_td_wall_s":2.116,"c2h_wall_s":18.294,"c2h_cpu_s":602.140,"c2h_avg_cores":32.92,"c2h_layers_wall_s":8.193,"c2h_root_wall_s":7.287,"c2h_halfa_wall_s":2.814,"c2h_refseq_wall_s":0.629}
+[rabbit-cactus +11859.2s] Ancestor Anc1 (6/9) completed in 447.386442s
+[rabbit-cactus +11899s] Reconstructing ancestor Anc5 (7/9, ingroups=2, outgroups=2, consCores=36, elasticCAF->BAR, socket=1)...
+[rabbit-cactus +12393.1s] BAR phase lease for Anc5: granted 36 cores (socket 1)
+[rabbit-cactus +12976.8s] Enqueued 288 chunk-pairs (24 target batches across 2 NUMA socket workers)
+[rabbit-cactus +12976.8s] Early reference release for Anc5: downstream LASTZ staged during c2h
+[rabbit-cactus +12987.6s] [M::rc_cons_timing] {"event":"Anc5","total_wall_s":968.300,"total_cpu_s":19901.189,"total_avg_cores":20.55,"setup_wall_s":2.968,"setup_cpu_s":14.602,"setup_avg_cores":4.92,"caf_wall_s":366.805,"caf_cpu_s":667.753,"caf_avg_cores":1.82,"bar_wall_s":508.310,"bar_cpu_s":17711.849,"bar_avg_cores":34.84,"bar_extend_wall_s":5.314,"bar_core_wall_s":502.923,"ref_wall_s":67.176,"ref_cpu_s":1063.872,"ref_avg_cores":15.84,"ref_make_wall_s":36.059,"ref_bu_layers_wall_s":6.866,"ref_bu_root_wall_s":19.440,"ref_td_wall_s":2.476,"c2h_wall_s":15.709,"c2h_cpu_s":442.939,"c2h_avg_cores":28.20,"c2h_layers_wall_s":7.993,"c2h_root_wall_s":4.956,"c2h_halfa_wall_s":2.761,"c2h_refseq_wall_s":0.648}
+[rabbit-cactus +12988.2s] Ancestor Anc5 (7/9) completed in 1088.887332s
+[rabbit-cactus +14550.9s] Reconstructing ancestor Anc2 (8/9, ingroups=2, outgroups=1, consCores=72)...
+[rabbit-cactus +14657.5s] BAR phase lease for Anc2: granted 72 cores (full node critical path!)
+[rabbit-cactus +14808.8s] Enqueued 143 chunk-pairs (11 target batches across 2 NUMA socket workers)
+[rabbit-cactus +14808.8s] Early reference release for Anc2: downstream LASTZ staged during c2h (Socket 0 freed for LASTZ, Socket 1 finishing c2h)
+[rabbit-cactus +14820s] [M::rc_cons_timing] {"event":"Anc2","total_wall_s":237.513,"total_cpu_s":7457.724,"total_avg_cores":31.40,"setup_wall_s":0.836,"setup_cpu_s":9.940,"setup_avg_cores":11.89,"caf_wall_s":79.449,"caf_cpu_s":323.952,"caf_avg_cores":4.08,"bar_wall_s":81.048,"bar_cpu_s":5045.469,"bar_avg_cores":62.25,"bar_extend_wall_s":6.164,"bar_core_wall_s":74.863,"ref_wall_s":58.934,"ref_cpu_s":1488.907,"ref_avg_cores":25.26,"ref_make_wall_s":26.076,"ref_bu_layers_wall_s":3.858,"ref_bu_root_wall_s":20.806,"ref_td_wall_s":3.954,"c2h_wall_s":17.244,"c2h_cpu_s":589.449,"c2h_avg_cores":34.18,"c2h_layers_wall_s":9.067,"c2h_root_wall_s":5.494,"c2h_halfa_wall_s":2.682,"c2h_refseq_wall_s":0.665}
+[rabbit-cactus +14820.6s] Ancestor Anc2 (8/9) completed in 269.225985s
+[rabbit-cactus +15680.1s] Reconstructing ancestor Anc0 (9/9, ingroups=2, outgroups=0, consCores=72)...
+[rabbit-cactus +15737.3s] BAR phase lease for Anc0: granted 72 cores (full node critical path!)
+[rabbit-cactus +15835.8s] [M::rc_cons_timing] {"event":"Anc0","total_wall_s":138.562,"total_cpu_s":3977.337,"total_avg_cores":28.70,"setup_wall_s":0.610,"setup_cpu_s":8.807,"setup_avg_cores":14.43,"caf_wall_s":41.536,"caf_cpu_s":158.455,"caf_avg_cores":3.81,"bar_wall_s":45.734,"bar_cpu_s":2903.837,"bar_avg_cores":63.49,"bar_extend_wall_s":3.347,"bar_core_wall_s":42.359,"ref_wall_s":42.092,"ref_cpu_s":621.100,"ref_avg_cores":14.76,"ref_make_wall_s":17.424,"ref_bu_layers_wall_s":1.442,"ref_bu_root_wall_s":20.548,"ref_td_wall_s":1.329,"c2h_wall_s":8.588,"c2h_cpu_s":285.133,"c2h_avg_cores":33.20,"c2h_layers_wall_s":3.449,"c2h_root_wall_s":2.783,"c2h_halfa_wall_s":2.356,"c2h_refseq_wall_s":0.534}
+[rabbit-cactus +15836.3s] Ancestor Anc0 (9/9) completed in 155.787044s
+[rabbit-cactus +15849.1s] [export] appendCactusSubtree Anc0 9.193834s
+[rabbit-cactus +15865.7s] [export] appendCactusSubtree Anc1 15.839112s
+[rabbit-cactus +15880.5s] [export] appendCactusSubtree Anc2 13.926564s
+[rabbit-cactus +15902.6s] [export] appendCactusSubtree Anc3 21.294319s
+[rabbit-cactus +15937.8s] [export] appendCactusSubtree Anc4 34.491279s
+[rabbit-cactus +15955.4s] [export] appendCactusSubtree Anc5 17.033185s
+[rabbit-cactus +15978.4s] [export] appendCactusSubtree Anc6 21.700301s
+[rabbit-cactus +16010.4s] [export] appendCactusSubtree Anc7 31.400259s
+[rabbit-cactus +16035.7s] [export] appendCactusSubtree Anc8 24.803723s
+[rabbit-cactus +16062.1s] [export] save 25.627444s
+[rabbit-cactus +16090.7s] [export] validate 27.397178s
+[rabbit-cactus] Finished 9 ancestors (4250 chunk pairs) in 16090.7s (plan=0.0520527s, pp=346.821s, dag=15839.8s, hal=250.787s)

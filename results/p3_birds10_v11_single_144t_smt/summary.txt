@@ -1,0 +1,15 @@
+label=v11_p3_single_144t_lastz_smt
+commit=b8ae56c
+tag=v11
+host=p3 (2x Xeon Platinum 8373C 72C/144T, RC_LASTZ_SMT=1 RC_BAR_SMT=0, GCC 14.2 zmm=4974)
+align_sec=16097
+maf_sec=82
+total_sec=16179
+align_wall=4:28:16
+maf_wall=1:21.77
+hal_bytes=10825339935
+maf_bytes=2706643652
+hal_sha256=04bc9363916ee1c0edf96cd2aca0376ff9e7c45189b2777f436b08dddaa243f4 exact=true
+maf_sha256=c6719ae11165da5cd1b581d9da43b9770ceb649dca748a6490fd5037e7a23f9c exact=true
+shm_leaks=0
+finished=2026-12-24T04:10:21+08:00
