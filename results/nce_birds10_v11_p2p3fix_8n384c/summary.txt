@@ -1,0 +1,13 @@
+label=v11_p2p3fix_nce_8n384c
+commit=79cca0b
+cluster=nc-e (8x [2x Xeon Platinum 8163 48C] = 384C physical, no-SMT, AVX512BW+P15 zmm=4145+NumaCaf+Slice1+2+P0+P1+P2+P3fix)
+job_id=5040921
+nodes=ic[0303-0305,0408-0409,0412,0508,0512]
+align_sec=6078
+maf_sec=29
+total_sec=6107
+shm_leaks=0
+hal_bytes=10825339935
+maf_bytes=2706643652
+hal_sha256=04bc9363916ee1c0edf96cd2aca0376ff9e7c45189b2777f436b08dddaa243f4 exact=true
+maf_sha256=c6719ae11165da5cd1b581d9da43b9770ceb649dca748a6490fd5037e7a23f9c exact=true

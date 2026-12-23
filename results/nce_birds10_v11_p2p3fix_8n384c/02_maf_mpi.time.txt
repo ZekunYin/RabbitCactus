@@ -1,0 +1,23 @@
+	Command being timed: "srun -N 8 -n 8 --ntasks-per-node=1 -c 48 --mpi=pmi2 /publicfs01/fs1-e/home/scfa6801/workspace/rabbit-cactus/bin/rabbit-cactus-hal2maf-mpi /publicfs01/fs1-e/home/scfa6801/workspace/runs/birds10_nce_v11_p2p3fix_8n384c/work/js-maf /publicfs01/fs1-e/home/scfa6801/workspace/runs/birds10_nce_v11_p2p3fix_8n384c/outputs/birds10.hal /publicfs01/fs1-e/home/scfa6801/workspace/runs/birds10_nce_v11_p2p3fix_8n384c/outputs/chicken.maf.gz --maxCores 48 --refGenome galGal6 --noAncestors --outType norm --chunkSize 1000000 --batchCount 12 --logFile /publicfs01/fs1-e/home/scfa6801/workspace/runs/birds10_nce_v11_p2p3fix_8n384c/02_maf_mpi.log"
+	User time (seconds): 0.03
+	System time (seconds): 0.02
+	Percent of CPU this job got: 0%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:28.51
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 6692
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 1922
+	Voluntary context switches: 325
+	Involuntary context switches: 1
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
