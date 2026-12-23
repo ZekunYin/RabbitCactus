@@ -1,0 +1,33 @@
+=== [RabbitCactus-MPI v11 Full (Slice1+2 + P0 + P1 + P2 + P3) | nc-e 8N x 48C = 384C] ===
+Start    : 2026-12-23T05:16:35+0800
+JobID    : 5040428
+Nodes    : ic[0503-0505,0507-0508,0512,0514,0516]
+Filesystem      Size  Used Avail Use% Mounted on
+tmpfs            94G     0   94G   0% /dev/shm
+publicfs01      6.4P  4.5P  1.9P  71% /publicfs01
+The number of states is: 38
+The number of states is: 38
+The number of states is: 38
+The number of states is: 36
+The number of states is: 32
+The number of states is: 38
+The number of states is: 38
+The number of states is: 38
+The number of states is: 44
+The number of states is: 34
+[rabbit-cactus-mpi] Progressive alignment across 8 MPI ranks (8 nodes) finished in 7320.6s (plan=0.0149524s, preprocess=0s, align+cons=7283.61s, hal_export=36.9277s; ancestors=9, chunk_pairs=4250)
+=== [Stage 1 Align-MPI Done in 7322s | Starting Stage 2 hal2maf-mpi] ===
+label=v11_p2p3_nce_8n384c
+commit=74f494c
+cluster=nc-e (8x [2x Xeon Platinum 8163 48C] = 384C physical, no-SMT, AVX512BW+P15 zmm=4145+NumaCaf+Slice1+2+P0+P1+P2+P3)
+job_id=5040428
+nodes=ic[0503-0505,0507-0508,0512,0514,0516]
+align_sec=7322
+maf_sec=37
+total_sec=7359
+shm_leaks=0
+hal_bytes=10825339935
+maf_bytes=2706643652
+hal_sha256=04bc9363916ee1c0edf96cd2aca0376ff9e7c45189b2777f436b08dddaa243f4 exact=true
+maf_sha256=c6719ae11165da5cd1b581d9da43b9770ceb649dca748a6490fd5037e7a23f9c exact=true
+=== [ALL DONE — 100% Mode 1A BIT-EXACT] 2026-12-23T07:19:54+0800 ===
