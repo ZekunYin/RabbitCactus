@@ -321,7 +321,7 @@ void B10kDagCoordinator::enqueuePairMicroBatches(uint32_t ancIdx,
         const uint32_t effW    = std::max<uint32_t>(1u, (W + effAncs - 1u) / effAncs);
         const uint32_t desiredTotalBatches = std::max<uint32_t>(effW * 3u, numChunksA);
         const uint32_t batchesPerA = std::max<uint32_t>(1u, (desiredTotalBatches + numChunksA - 1u) / numChunksA);
-        const uint32_t qCap = (effAncs >= 16u && effW <= 2u) ? 8u : ((numChunksA >= effW) ? 6u : 4u);
+        const uint32_t qCap = (effAncs >= 16u && effW <= 2u) ? 8u : 4u;
         qPerBatch = std::max<uint32_t>(1u, (numChunksB + batchesPerA - 1u) / batchesPerA);
         qPerBatch = std::min<uint32_t>(qPerBatch, qCap);
     }
@@ -691,6 +691,12 @@ bool B10kDagCoordinator::tryDispatchAlign(int rank, RcCtrlMsg &outMsg) {
     if (cfg_.dedicatedCoord && rank == 0) return false;
     auto &rs = ranks_[static_cast<size_t>(rank)];
     if (rs.alignBusy || rs.barHelperBusy) return false;
+    /* Isolate active CAF/BAR/Ref on `consBusy` ranks from full-node LASTZ contention whenever
+     * at least one other non-`consBusy` worker rank exists (prevents 2x Socket-0 oversubscription,
+     * NUMA memory spill, and waitUntilAlignIdleForBar stalls before Dist-BAR). */
+    if (rs.consBusy && effWorkerRanks_ >= 2u && inFlightConsCount_ < effWorkerRanks_) {
+        return false;
+    }
 
     /* 1. Leaf preprocessing (LPT largest-first) */
     if (!leafQueue_.empty()) {
@@ -1219,10 +1225,24 @@ void B10kDagCoordinator::wakeWaitingWorkers(std::vector<std::pair<int, RcCtrlMsg
         return;
     }
 
-    /* 1. Wake parked CONS threads in O(woken) amortized time (critical for W = 10,000 ranks!) */
+    /* 1. Wake parked CONS threads in O(woken) amortized time (critical for W = 10,000 ranks!).
+     *    Bounded O(1) lookahead (<=32) prefers a rank that is not mid-LASTZ (`!alignBusy`) so CAF
+     *    starts immediately with full dedicated NUMA-0 cores and zero LASTZ/CAF overlap. */
     if (!consHeap_.empty() && !parkedConsList_.empty()) {
         size_t keep = 0;
         for (size_t i = 0; i < parkedConsList_.size(); ++i) {
+            if (!consHeap_.empty() && ranks_[static_cast<size_t>(parkedConsList_[i])].alignBusy) {
+                const size_t scanEnd = std::min<size_t>(parkedConsList_.size(), i + 32u);
+                for (size_t j = i + 1u; j < scanEnd; ++j) {
+                    const auto &cand = ranks_[static_cast<size_t>(parkedConsList_[j])];
+                    if (cand.consWaiting && !cand.alignBusy && !cand.consBusy &&
+                        cand.localAncCount == 0 && !cand.barHelperBusy &&
+                        nodeCanAcquireCons(parkedConsList_[j])) {
+                        std::swap(parkedConsList_[i], parkedConsList_[j]);
+                        break;
+                    }
+                }
+            }
             int r = parkedConsList_[i];
             auto &rs = ranks_[static_cast<size_t>(r)];
             if (!rs.consWaiting) continue;
@@ -1344,6 +1364,9 @@ std::vector<std::pair<int, RcCtrlMsg>> B10kDagCoordinator::handleMessage(
                 RcCtrlMsg assign{};
                 if (tryDispatchCons(srcRank, assign)) {
                     replies.emplace_back(srcRank, assign);
+                    if (inFlightConsCount_ >= effWorkerRanks_) {
+                        wakeWaitingWorkers(replies);
+                    }
                 } else {
                     if (!rs.consWaiting) {
                         rs.consWaiting = true;
